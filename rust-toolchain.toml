@@ -2,7 +2,7 @@
 # from here). The weekly pin check (cargo xtask check-pins, .github/workflows/pin-check.yml) moves it to
 # each new stable release once the full build and check passes with it.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 # The NGX wrapper DLL is built for Windows (crates/ngx-wrapper, cargo xtask build-ngx-wrapper).
 targets = ["x86_64-pc-windows-gnu"]

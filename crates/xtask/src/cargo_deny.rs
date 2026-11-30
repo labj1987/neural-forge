@@ -11,8 +11,8 @@ use std::process::{Command, ExitCode};
 use crate::fetch;
 use crate::sh::{self, Res};
 
-const CARGO_DENY_VERSION: &str = "0.22.0";
-const SHA: &str = "98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786";
+const CARGO_DENY_VERSION: &str = "0.22.2";
+const SHA: &str = "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf";
 
 fn run(args: &[String]) -> Res<ExitCode> {
     sh::trap_signals();
