@@ -465,7 +465,9 @@ fn resolve(this: Handle, forward_only: bool) -> Result<String, String> {
         log(&format!("WARNING: {warning}"));
         source = format!("{source}; WARNING: {warning}");
     }
-    crate::modules::set_core_load(format!("{loaded} ({source})"));
+    if !forward_only {
+        crate::modules::set_core_load(format!("{loaded} ({source})"));
+    }
     let lookup = |name: &str| -> *const c_void {
         let cname: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
         unsafe { GetProcAddress(core, cname.as_ptr()) }
@@ -523,7 +525,7 @@ fn forward_all(lookup: &dyn Fn(&str) -> *const c_void, core: &str) -> String {
         }
     };
     for (i, name) in PASSTHROUGH.iter().enumerate() {
-        let p = target(*name);
+        let p = target(name);
         // SAFETY: written here only, under the loader lock, before any export can be called.
         unsafe {
             (*core::ptr::addr_of_mut!(REAL_TARGETS))[i] = p;
@@ -531,7 +533,7 @@ fn forward_all(lookup: &dyn Fn(&str) -> *const c_void, core: &str) -> String {
         }
     }
     for (i, name) in HOOKED.iter().enumerate() {
-        let p = target(*name);
+        let p = target(name);
         // SAFETY: as above.
         unsafe { (*core::ptr::addr_of_mut!(crate::hooks::HOOK_JUMPS))[i] = p };
     }

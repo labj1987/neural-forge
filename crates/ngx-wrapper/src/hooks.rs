@@ -529,7 +529,7 @@ macro_rules! entries {
         const ENTRY_NAMES: &[&str] = &[$(stringify!($name)),*];
         /// The hooks, in [`HOOKED`]'s order.
         pub(crate) fn hooks() -> [usize; HOOKED.len()] {
-            [$(hook::$name as usize),*]
+            [$(hook::$name as *const () as usize),*]
         }
     };
 }
