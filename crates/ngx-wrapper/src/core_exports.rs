@@ -9,7 +9,7 @@ pub const CHECKED_DRIVER: &str = "620.73.04";
 pub const CHECKED_CORE_SHA256: &str = "637a9390855b16c7f6c6a723e5fc97ab11bca20224064780f25dcff8b774892a";
 
 /// Every name the core exports, sorted: a name's ordinal is its index here plus 1 (the core numbers its exports in
-/// alphabetical order from 1, and the linker gives the wrapper's the same; `scripts/build-ngx-wrapper.sh` compares
+/// alphabetical order from 1, and the linker gives the wrapper's the same; `cargo xtask build-ngx-wrapper` compares
 /// both DLLs).
 pub const CORE_EXPORTS: &[&str] = &[
     "NVSDK_NGX_CUDA_AllocateParameters",

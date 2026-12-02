@@ -3,7 +3,7 @@
 > **Note (2026-10-07, 3.0.0):** the namespace, installation and target-ownership sections are
 > current for 3.0, which has no Windows helper, Wine prefix or runner. The Phase 1 benchmark plan
 > moved to [history/phase1-benchmark-plan.md](history/phase1-benchmark-plan.md); benchmarks now run
-> unattended with `scripts/gta-bench.sh` ([RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md)), and
+> unattended with `cargo xtask gta-bench` ([RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md)), and
 > the matched comparator is 2.0.10 against the native backend ([NATIVE_BACKEND.md](NATIVE_BACKEND.md),
 > Phase 3).
 
@@ -36,7 +36,7 @@ External `nvngx_dlssnr.dll`, other NVIDIA DLL names, exported NGX functions,
 
 ## Installation
 
-Build with `bash build-appimage.sh` (after `bash scripts/fetch-native-tools.sh` once). The
+Build with `bash build-appimage.sh` (after `cargo xtask fetch-native-tools` once). The
 AppImage launches the GUI directly and, each time it starts, installs its layer into persistent
 user storage, since Steam games launched later cannot see inside an AppImage mount. It installs from
 `APPDIR` only when the running GUI is inside it: the installed GUI started from another AppImage
@@ -44,7 +44,7 @@ inherits that AppImage's `APPDIR` and installs nothing. From a
 source build, install the extracted AppDir the same way:
 
 ```sh
-python3 scripts/install.py install --appdir build-appimage/AppDir
+build-appimage/AppDir/usr/bin/neural-forge-cli install --appdir build-appimage/AppDir
 ```
 
 The installer places the binaries under `$XDG_DATA_HOME/neural-forge/bin` and the layer under
@@ -54,7 +54,7 @@ integration belongs to whatever integrated the AppImage. It refuses unknown or m
 destinations (naming the file and what to do: move it aside, or uninstall first when the install
 record is missing), replaces files atomically (running processes keep their mapped copies), and removes
 files a previous version installed that this one no longer ships, if they are unchanged.
-`python3 scripts/install.py uninstall` removes only unchanged, hash-recorded files; it keeps
+`neural-forge-cli uninstall` removes only unchanged, hash-recorded files; it keeps
 config, the extracted model, an imported DLL and runtime data (`neural-forge-cli uninstall --purge`
 removes those too, after taking Neural Forge's variables out of every game's Steam launch options and
 removing its `localconfig.vdf.neural-forge.*` files; it refuses, removing nothing, while Steam runs). It

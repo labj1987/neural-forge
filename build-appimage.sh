@@ -26,13 +26,13 @@ APPDIR="$BUILD_DIR/AppDir"
 # ── Build dependencies ────────────────────────────────────────────────
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]]; then SUDO="sudo"; fi
-# Every tool the build runs (here, in scripts/fetch-native-tools.sh, the crates' build scripts and the
-# Python generators), so a missing one is installed before the long release build, not found after it.
+# Every tool the build runs (here, in cargo xtask fetch-native-tools and the crates' build scripts), so a missing
+# one is installed before the long release build, not found after it.
 missing_deps() {
     local tool
-    # x86_64-w64-mingw32-gcc: the NGX wrapper's linker (scripts/build-ngx-wrapper.sh); its package also brings the
+    # x86_64-w64-mingw32-gcc: the NGX wrapper's linker (cargo xtask build-ngx-wrapper); its package also brings the
     # mingw-w64 runtime notices copied into the AppImage below.
-    for tool in g++ curl patch python3 pkg-config desktop-file-validate zsyncmake x86_64-w64-mingw32-gcc; do
+    for tool in g++ curl patch pkg-config desktop-file-validate zsyncmake x86_64-w64-mingw32-gcc; do
         command -v "$tool" >/dev/null 2>&1 || { echo "$tool"; return 0; }
     done
     # The GUI's toolkit (GPUI) links libxcb, libxkbcommon and libxkbcommon-x11, and one of its crates probes
@@ -43,7 +43,7 @@ missing_deps() {
 if [ "${1:-}" = "--self-test" ]; then
     stubs="$(mktemp -d)"
     trap 'rm -rf "$stubs"' EXIT
-    for tool in g++ curl patch python3 pkg-config desktop-file-validate zsyncmake; do
+    for tool in g++ curl patch pkg-config desktop-file-validate zsyncmake; do
         printf '#!/bin/sh\nexit 0\n' > "$stubs/$tool"
         chmod +x "$stubs/$tool"
     done
@@ -61,11 +61,11 @@ if missing="$(missing_deps)"; then
     # for that repo and still refreshes everything else; only `apt-get install`
     # failing on a package we actually need should be fatal.
     $SUDO apt-get update -qq || true
-    # g++ brings the static libstdc++ that crates/native links; curl, patch and python3 are what
-    # scripts/fetch-native-tools.sh and the crate's build script run; the -dev packages are the GUI toolkit's.
+    # g++ brings the static libstdc++ that crates/native links; curl and patch are what cargo xtask fetch-native-tools
+    # runs; the -dev packages are the GUI toolkit's.
     # gcc-mingw-w64-x86-64 links the NGX wrapper (a Windows DLL) and brings mingw-w64-common and gcc-mingw-w64-base,
     # whose copyright files ship as its runtime notices.
-    $SUDO apt-get install -y -qq g++ curl patch python3 pkg-config desktop-file-utils zsync \
+    $SUDO apt-get install -y -qq g++ curl patch pkg-config desktop-file-utils zsync \
         libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev gcc-mingw-w64-x86-64
     if missing="$(missing_deps)"; then
         echo "error: $missing is still missing after installing the build dependencies" >&2
@@ -87,13 +87,13 @@ rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1 || rustup toolchain inst
 rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnu
 # The pinned glslang, Vulkan-Headers and volk that crates/native builds with (SHA-256-checked,
 # skipped when already in tools/native/).
-bash scripts/fetch-native-tools.sh
+cargo xtask fetch-native-tools
 # ── Release build ─────────────────────────────────────────────────────
 echo "==> cargo build --release (protocol/layer/native/gui/cli)"
-cargo build --release --locked
+cargo build --release --locked --workspace --exclude xtask
 
 # The NGX wrapper for Proton (docs/PROTON_NGX.md): a Windows DLL, stamped as a Wine builtin.
-bash scripts/build-ngx-wrapper.sh "${CARGO_TARGET_DIR:-target}/ngx-wrapper/_nvngx.dll"
+cargo xtask build-ngx-wrapper "${CARGO_TARGET_DIR:-target}/ngx-wrapper/_nvngx.dll"
 
 # ── AppDir layout ─────────────────────────────────────────────────────
 rm -rf "$BUILD_DIR"
@@ -119,7 +119,7 @@ cp data/io.github.labj1987.NeuralForge.desktop                               "$A
 cp data/icon.svg                                   "$APPDIR/usr/share/icons/hicolor/scalable/apps/$NAME.svg"
 # The <releases> list is generated from CHANGELOG.md's version headings, and fails the
 # build if the newest one is not this workspace version.
-python3 scripts/sync_appdata_releases.py
+cargo xtask sync-appdata-releases
 cp data/io.github.labj1987.NeuralForge.appdata.xml       "$APPDIR/usr/share/metainfo/"
 
 # Licence notices that must ship with any build: this project's own AGPL text, the GPL-3.0 text
@@ -131,8 +131,8 @@ cp data/io.github.labj1987.NeuralForge.appdata.xml       "$APPDIR/usr/share/meta
 # and the Vulkan-Headers compiled into the layer, collected from their sources.
 DOCDIR="$APPDIR/usr/share/doc/$NAME"
 mkdir -p "$DOCDIR"
-python3 scripts/gen_third_party_crates.py
-python3 scripts/gen_third_party_crates.py --licences "$DOCDIR/THIRD_PARTY_LICENSES.txt"
+cargo xtask gen-third-party-crates
+cargo xtask gen-third-party-crates --licences "$DOCDIR/THIRD_PARTY_LICENSES.txt"
 cp LICENSE ATTRIBUTION.md THIRD_PARTY_CRATES.md "$DOCDIR/"
 mkdir -p "$DOCDIR/third_party/opendlss-nr" "$DOCDIR/third_party/vk-layer-for-rust"
 cp -r third_party/optiscaler "$DOCDIR/third_party/"
@@ -152,14 +152,14 @@ cp data/icon.svg "$APPDIR/$NAME.svg"
 
 # ── AppRun ────────────────────────────────────────────────────────────
 # data/AppRun: checks that the system has the libraries the GUI takes from it (a dialog says which are missing),
-# then starts the GUI with the environment unchanged (scripts/test_apprun.sh).
+# then starts the GUI with the environment unchanged (cargo xtask test-apprun).
 cp data/AppRun "$APPDIR/AppRun"
 chmod 755 "$APPDIR/AppRun"
 
 # ── appimagetool ──────────────────────────────────────────────────────
 # Pinned to a released version and verified by checksum (the `continuous` tag moves
 # under us, so two builds of the same commit could use different tools). The weekly pin
-# check (scripts/check_pins.py --bump) moves the version and its sha256 to each new release.
+# check (cargo xtask check-pins --bump) moves the version and its sha256 to each new release.
 APPIMAGETOOL_VERSION="1.9.1"
 APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 # Kept in .cache/, outside the build directory this script wipes, so a second build reuses it.
@@ -180,7 +180,7 @@ fi
 
 # The runtime appimagetool puts in front of the squashfs. Without --runtime-file it downloads
 # the moving `continuous` build at pack time, so it is pinned and checked the same way.
-# The weekly pin check (scripts/check_pins.py --bump) moves the version and the sha256 of the
+# The weekly pin check (cargo xtask check-pins --bump) moves the version and the sha256 of the
 # runtime-x86_64 asset to each new release.
 RUNTIME_VERSION="20251108"
 RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"

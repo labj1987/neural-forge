@@ -12,7 +12,7 @@ that measured it say so.
 Once, the pinned tools the native backend (`crates/native`) builds with:
 
 ```bash
-bash scripts/fetch-native-tools.sh
+cargo xtask fetch-native-tools
 ```
 
 Every crate (protocol, layer, native, GUI, CLI, supervisor):
@@ -31,32 +31,34 @@ Checks, in the order CI runs them (`.github/workflows/check.yml`, on every push 
 and again for a release tag):
 
 ```bash
-bash scripts/fetch-native-tools.sh
+cargo xtask fetch-native-tools
 VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:) cargo test --locked
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo build --locked -p neural-forge-cli && python3 scripts/test_install.py
 ```
 
 ```bash
-for t in release_notes.py bench-iq.py bench-report.py agreement.py gen_third_party_crates.py check_pins.py; do
-    python3 scripts/$t --self-test
+for task in release-notes bench-iq bench-report agreement gen-third-party-crates check-pins check-proton-scripts; do
+    cargo xtask $task --self-test
 done
-python3 scripts/hdr_encode.py selftest && python3 scripts/test_cache_replay.py
-bash scripts/gta-bench.sh --self-test
-python3 scripts/check_shaders.py && python3 scripts/sync_appdata_releases.py --check
-python3 scripts/gen_third_party_crates.py --check && python3 scripts/check_namespace.py
+cargo xtask hdr-encode selftest
+cargo xtask gta-bench --self-test
+cargo xtask build-ngx-wrapper --self-test && cargo xtask game-sweep --self-test && cargo xtask smoke-gui --self-test
+cargo xtask test-apprun && cargo xtask test-game-reg
+cargo xtask check-shaders && cargo xtask sync-appdata-releases --check
+cargo xtask gen-third-party-crates --check && cargo xtask check-namespace
 cargo fmt --all --check && (cd third_party/vk-layer-for-rust && cargo fmt --all --check)
-bash scripts/cargo-deny.sh
-bash scripts/vk-layer-codegen.sh --check
-bash scripts/smoke-test.sh
+cargo xtask cargo-deny
+cargo xtask vk-layer-codegen --check
+cargo xtask smoke-test
 ```
 
 Then the AppImage (`bash build-appimage.sh`), its glibc baseline, and its layer installed with its
 own CLI into scratch XDG directories and run through the Vulkan loader
-(`NEURAL_FORGE_SMOKE_SO=<installed .so> bash scripts/smoke-test.sh`). The self-tests need
-`python3-numpy` and `python3-pil` (Pillow 10.2 or newer); the shader check needs `spirv-val`.
+(`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). The shader check needs `spirv-val`.
+`cargo xtask` (the alias in `.cargo/config.toml`) runs the repository's development tasks, `crates/xtask`;
+`cargo xtask` alone lists them.
 
-- `scripts/smoke-test.sh` runs `crates/layer/examples/smoke.rs` through the real Vulkan loader
+- `cargo xtask smoke-test` runs `crates/layer/examples/smoke.rs` through the real Vulkan loader
   with the layer enabled, in a debug build. Run it after any change near device creation: it
   caught a null-pointer slice and a panicking loader helper that validation layers and unit tests
   missed (EXTERNAL_MEMORY_HOST_DESIGN.md). It also checks that `NEURAL_FORGE_PREUPSCALE=off` logs
@@ -78,7 +80,7 @@ own CLI into scratch XDG directories and run through the Vulkan loader
 ## 2. Deploy to a test machine
 
 ```bash
-scripts/deploy-rig.sh <host>
+cargo xtask deploy-rig <host>
 ```
 
 It builds the AppImage from the working tree, copies it to `~/AppImages/neural-forge.appimage` on
@@ -98,8 +100,9 @@ commands below assumes that directory is on the PATH.)
 
 ## 3. The unattended GTA benchmark
 
-`scripts/gta-bench.sh` runs GTA V Enhanced's built-in benchmark with a chosen layer environment,
-with no one at the machine. It runs on the host, or from the dev machine with `--host`. Steam must
+`cargo xtask gta-bench` runs GTA V Enhanced's built-in benchmark with a chosen layer environment,
+with no one at the machine. It runs on the host, or from the dev machine with `--host` (which copies the
+xtask binary to the host over ssh, runs it there and removes it: the host needs no checkout and no cargo). Steam must
 be running on the host. The game is launched through the same Steam Linux Runtime entry point and
 the Proton Steam has for it (`config.vdf`'s `CompatToolMapping`: a Neural Forge Proton copy when the game is
 switched on in Neural Forge; `NF_BENCH_PROTON` overrides it), with only the environment given (Steam's launch
@@ -109,8 +112,8 @@ the last layer and its own process group to classify and relaunch a failed attem
 launches through Steam.
 
 ```text
-gta-bench.sh [--host HOST] [--tries N] [--set key=value]... <label> <VK layers above MangoHud> [env...]
-gta-bench.sh --self-test
+cargo xtask gta-bench [--host HOST] [--tries N] [--set key=value]... <label> <VK layers above MangoHud> [env...]
+cargo xtask gta-bench --self-test
 ```
 
 A launch that ends without a result is classified and launched again, up to `--tries` launches
@@ -133,24 +136,24 @@ processes of GTA's prefix that the launch started.
 Effect off (no Neural Forge layer), then on, both with GTA's script mods off:
 
 ```bash
-scripts/gta-bench.sh --host <host> nroff-1 '' 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> nroff-1 '' 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 ```bash
-scripts/gta-bench.sh --host <host> nron-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> nron-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 The 1.x path (the model on the finished frame, placement `present`) for comparison.
 `NEURAL_FORGE_PREUPSCALE=off` is not this: it loads no network, so it measures the layer with the model off.
 
 ```bash
-scripts/gta-bench.sh --host <host> --set placement=present post-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> --set placement=present post-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 Summarise, and average three runs of one configuration:
 
 ```bash
-scripts/bench-report.py --host <host> --mean nron-1 nron-2 nron-3
+cargo xtask bench-report --host <host> --mean nron-1 nron-2 nron-3
 ```
 
 **What the numbers are.** The long free-roam pass is GTA's fifth, about 117 s; GTA numbers its
@@ -160,7 +163,7 @@ MangoHud's per-frame log counted over pass 4's wall-clock window; MangoHud is al
 layer, so it sits below any frame generator and counts generated frames. GPU utilisation and
 power come from `nvidia-smi` over the same window. The report also gives the median of every
 field of the layer's `[sync]` lines, and "held before upscaler/s" (from `holds_per_s`) when the
-model ran before the upscaler. `scripts/bench-report.py --self-test` checks its parsing.
+model ran before the upscaler. `cargo xtask bench-report --self-test` checks its parsing.
 
 **Rules that matter for the numbers:**
 
@@ -193,22 +196,22 @@ model ran before the upscaler. `scripts/bench-report.py --self-test` checks its 
   with and without Neural Forge, and in launches through Steam with the maintainer's own launch options
   as much as through this runner (docs/LESSONS.md, October 20), so a run is never repeated for it. The
   runner prints "frame generation stopped at about N s" when it sees the displayed rate fall to a third
-  of its best for 20 s (written to `<label>/fg`); `bench-report.py` gives each run's multiplier, and
+  of its best for 20 s (written to `<label>/fg`); `cargo xtask bench-report` gives each run's multiplier, and
   `--fg` names a run where it did not engage and leaves it out of `--mean`. Whether frame generation
   works and how the game feels is the maintainer's check, playing.
 
 **Resolution.** Never change the desktop's display mode for a run (it stays at 2560x1440, 288 Hz, VRR,
 HDR); set the game's own resolution instead: `ScreenWidth` and `ScreenHeight` in GTA's `settings.xml`
-(the game sweep sets 2560x1440 and puts the file back; `gta-bench.sh` uses the file as found), checked
+(the game sweep sets 2560x1440 and puts the file back; `cargo xtask gta-bench` uses the file as found), checked
 afterwards with `sha256sum` against the value taken before. The layer's log names the size the game
 renders at (`DLSS's output: image ... (2560x1440 ...)`); check it after a change.
 
 **Flicker and added detail.** `NEURAL_FORGE_CAPTURE_AT=<resume>:<ms>:<frames>` makes the layer
 capture `<frames>` consecutive presented frames as a series, `<ms>` after the `<resume>`-th time
 DLSS's frames resumed after a pause (a loading screen, the start of a benchmark pass), so every run
-captures the same moment; gta-bench.sh moves the series into the run's directory.
-`scripts/bench-iq.py RUN_DIR [--baseline MODEL_OFF_RUN_DIR] [--fg N]` measures it, and
-`bench-report.py` prints the same beside the fps (`--baseline LABEL`), passing the run's measured
+captures the same moment; cargo xtask gta-bench moves the series into the run's directory.
+`cargo xtask bench-iq RUN_DIR [--baseline MODEL_OFF_RUN_DIR] [--fg N]` measures it, and
+`cargo xtask bench-report` prints the same beside the fps (`--baseline LABEL`), passing the run's measured
 frame generation multiplier:
 
 - *Flicker*: the mean frame-to-frame change of log luma (`log2(Y + 0.05 x geomean)`) over the
@@ -222,10 +225,10 @@ above) at about 70.5 s: a cut from a
 crane shot over the pavement to people standing beside a parked car, the camera still for about a
 second (median motion 0.001 px a frame; at least 0.16 px at every other moment sampled every 2 to
 3 s). The camera starts a pass up to about a second earlier or later from run to run, so the series
-is captured across the cut and bench-iq.py takes the window from the new shot's 31st rendered frame
+is captured across the cut and `cargo xtask bench-iq` takes the window from the new shot's 31st rendered frame
 (the first frames after a cut are DLSS's history converging; their change decays over about 30
 rendered frames). The series holds presented frames, so with frame generation the 30 rendered
-frames are 30 x the multiplier presented ones (`--fg N`; bench-report.py passes the run's measured
+frames are 30 x the multiplier presented ones (`--fg N`; `cargo xtask bench-report` passes the run's measured
 ratio). A series without a cut is measured from its first frame, and the output says "no cut".
 Until 2026-10-11 the window started on the 41st frame: in the slower runs GTA's camera starts
 moving again 47-56 frames after the cut, inside that window (interval 1 read x1.133 and x1.172
@@ -244,7 +247,7 @@ apart), 0.325 / 0.310 / 0.320% over 5 frames (5%) and 0.318 / 0.306 / 0.329% ove
 frame generation on, the window must cover whole cycles: the default is 9 frames (8 pairs, two cycles;
 the handoff that introduced this metric asked for 6); in general the window's pair count is the
 smallest multiple of the multiplier that is at least 8 (9 frames at 1x, 2x and 4x, 10 at 3x). A
-flicker difference under 10% is noise. Added detail between two model-off runs: x0.97 and x0.98. `bench-iq.py --scan RUN_DIR` lists the change of every pair of a longer
+flicker difference under 10% is noise. Added detail between two model-off runs: x0.97 and x0.98. `cargo xtask bench-iq --scan RUN_DIR` lists the change of every pair of a longer
 series and its stillest window, for choosing another moment.
 
 Results land in `$NF_BENCH_DIR/<label>` on the host (default `~/nf-spike/gta`): GTA's Benchmark
@@ -276,17 +279,17 @@ Other flags: `--contrast C`, `--present-mode fifo|immediate|mailbox`, `--frames 
 closed), `--save DIR` (every frame as a PNG). `--capture-at`/`--capture-frames` make pan request a
 capture series right before a given frame, so every run captures the same frames.
 
-`scripts/agreement.py` (needs Pillow) matches two runs' frames by their stamped number and reports
+`cargo xtask agreement` matches two runs' frames by their stamped number and reports
 the correlation of the two edit fields (`composited - original`; 1.0 means the same edit in the
 same place) and the test run's edit strength on the original's sharpest 10% of pixels, as a
 percentage of the reference's:
 
 ```bash
-python3 scripts/agreement.py REF_SERIES_DIR TEST_SERIES_DIR
+cargo xtask agreement REF_SERIES_DIR TEST_SERIES_DIR
 ```
 
 ```bash
-python3 scripts/agreement.py --runs ref1:test1 ref2:test2 ref3:test3
+cargo xtask agreement --runs ref1:test1 ref2:test2 ref3:test3
 ```
 
 Two synchronous runs may not score exactly 1.0 if the model's answer to the same frame varies.
@@ -313,7 +316,7 @@ inside the launch-bearing buffer. Set GTA to DLSS Quality or Balanced (not DLAA)
 generation off:
 
 ```bash
-scripts/gta-bench.sh --host <host> probe-ngx-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_PROBE_NGX=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> probe-ngx-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_PROBE_NGX=1 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 ```bash
@@ -336,7 +339,7 @@ once on any new game before claiming the model before the upscaler works there.
 | `roundtrip` | The HDR encode and decode with the encoded frame as the answer; no network. | That the transform alone leaves the picture unchanged. |
 
 ```bash
-scripts/gta-bench.sh --host <host> pu-identity-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_PREUPSCALE=identity 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> pu-identity-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_PREUPSCALE=identity 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 `NEURAL_FORGE_PREUPSCALE_PAPER_WHITE=2.5` (or 4) tries another paper white in `model` or
@@ -352,19 +355,19 @@ The layer logs `edit cache off` when it is set, and the `[preupscale]` summaries
 (`cached=0` with it off).
 
 ```bash
-scripts/gta-bench.sh --host <host> cache-off-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_EDIT_CACHE=off 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
+cargo xtask gta-bench --host <host> cache-off-1 VK_LAYER_neuralforge_neural NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_EDIT_CACHE=off 'WINEDLLOVERRIDES=xinput1_4=b;dinput8=b'
 ```
 
 ### Offline tools
 
-`scripts/hdr_encode.py` (numpy, Pillow) encodes a `dump` for the model and judges an answer
+`cargo xtask hdr-encode` encodes a `dump` for the model and judges an answer
 (`info`, `encode`, `judge`, `montage`); it is how E1b chose the encode. `crates/native/tests/rig.rs`
 runs the network on a dumped frame on the real device (`NEURAL_FORGE_NATIVE_RIG=<dump dir>`,
 `NEURAL_FORGE_NATIVE_MODEL` for another model directory) and compares the head with a reference.
 
 ### Fault injection
 
-Set in the game's launch environment (for `gta-bench.sh`, as extra arguments):
+Set in the game's launch environment (for `cargo xtask gta-bench`, as extra arguments):
 
 - `NEURAL_FORGE_FAIL_CREATE=N[@K]`: let K network builds through, then fail the next N. Exercises
   the retry schedule and the network's re-initialisation; frames go to DLSS untouched meanwhile.
@@ -391,9 +394,9 @@ its compute state cannot be put back ...`, once). `NEURAL_FORGE_INLINE=off` turn
 ## 6. Reading the logs
 
 **Where they are.** Transitions and errors only (never per-frame lines) also go to the state log, `$XDG_STATE_HOME/neural-forge/layer.log`, which `neural-forge-cli doctor` reads. The full log goes to `NEURAL_FORGE_LOG` if set, otherwise to the game's stderr
-(the Proton log; in `gta-bench.sh` runs, `launch.log`). `NEURAL_FORGE_LOG_TIME=1` puts a Unix
+(the Proton log; in `cargo xtask gta-bench` runs, `launch.log`). `NEURAL_FORGE_LOG_TIME=1` puts a Unix
 timestamp on every line (to match them with `journalctl -k`).
-`scripts/check-stalls.sh [LOG]` checks a layer log for fence-wait timeouts and breadcrumb dumps
+`cargo xtask check-stalls [LOG]` checks a layer log for fence-wait timeouts and breadcrumb dumps
 and summarises engage/disengage transitions and the frame rate.
 
 ### Layer lines
@@ -485,12 +488,12 @@ of play at DLSS Frame Generation 4x, "everything is working beautifully" (HARDWA
 1. Bump `version` in the workspace `Cargo.toml` (`[workspace.package]`); `Cargo.lock` follows on
    the next build.
 2. Add a `## X.Y.Z — YYYY-MM-DD` heading to `CHANGELOG.md`, with an em dash (`—`), not a hyphen:
-   `scripts/sync_appdata_releases.py` only recognises that form. Move the release's entries out of
+   `cargo xtask sync-appdata-releases` only recognises that form. Move the release's entries out of
    "Unreleased".
 3. Regenerate the AppStream releases list from the changelog, and check it:
 
    ```bash
-   python3 scripts/sync_appdata_releases.py && python3 scripts/sync_appdata_releases.py --check
+   cargo xtask sync-appdata-releases && cargo xtask sync-appdata-releases --check
    ```
 
 4. Run the checks in section 1.
@@ -537,22 +540,22 @@ Notes:
 
 ## 11. The pre-release game sweep
 
-`scripts/game-sweep.sh` runs the tested games installed on the test machine, one after another, each through
+`cargo xtask game-sweep` runs the tested games installed on the test machine, one after another, each through
 its built-in benchmark, and prints a pass/fail table. What it runs is `scripts/game-sweep.toml` (one `[[run]]` per
 run: the game's app id, its arguments, its recording window and recorder, frame generation, how long to watch, HDR and Ray Reconstruction, and the game
 settings the run sets); what each run must show comes from the game's entry in `data/games.toml` (its placement,
 or `placement_rr` with Ray Reconstruction on; HDR10 for a run with `hdr = true`, SDR otherwise). The work is
-done by `crates/supervisor/examples/game_sweep.rs`, which the script builds; its unit tests run in `cargo test`.
+done by `crates/supervisor/examples/game_sweep.rs`, which the task builds; its unit tests run in `cargo test`.
 
 ```bash
 # on the test machine, in tmux; the release build under test in place of the installed layer:
-scripts/game-sweep.sh --layer target/release/libneural_forge_layer.so --cli target/release/neural-forge-cli
-scripts/game-sweep.sh --dry-run            # each run's launch options, settings edits and expectations
-scripts/game-sweep.sh --only cyberpunk,gta # some runs
+cargo xtask game-sweep --layer target/release/libneural_forge_layer.so --cli target/release/neural-forge-cli
+cargo xtask game-sweep --dry-run            # each run's launch options, settings edits and expectations
+cargo xtask game-sweep --only cyberpunk,gta # some runs
 ```
 
 Every run is started by Steam (`steam steam://rungameid/<appid>`), on the Proton Steam has for the game; a game is
-never launched around Steam (a direct launch through `scripts/gta-bench.sh` once ran GTA on that script's default
+never launched around Steam (a direct launch through `cargo xtask gta-bench` once ran GTA on that script's default
 Proton, without Neural Forge's NGX wrapper). The launch options carry Neural Forge (`NEURAL_FORGE_ENABLE=1`, the
 game's executables), the run's log (`NEURAL_FORGE_LOG`), `PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1` for an HDR
 run, and the run's arguments after `%command%`, each switch with its values as one unit (Cyberpunk 2077:

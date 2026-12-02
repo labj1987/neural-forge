@@ -33,7 +33,7 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   order says builtin, maps the builtin of that name instead (`dlls/ntdll/unix/loader.c`, `load_builtin`). The module
   keeps the requested path. So `WinVerifyTrust` reads NVIDIA's unchanged signed file, and `LoadLibrary` of that path
   returns the wrapper. A PE is a builtin when the 32 bytes at file offset 0x40 read `Wine builtin DLL`
-  (`server/mapping.c`), which `scripts/build-ngx-wrapper.sh` writes after the build, as `winebuild --builtin` does.
+  (`server/mapping.c`), which `cargo xtask build-ngx-wrapper` writes after the build, as `winebuild --builtin` does.
 - **Loading NVIDIA's core.** The wrapper copies `Z:<NVIDIA_WINE_DLL_DIR>/_nvngx.dll` to
   `C:\windows\system32\neural-forge\_nvngx.dll` (a folder that holds only that file) and loads the copy
   (`crates/ngx-wrapper/src/core_copy.rs`), so the core runs, as under stock Proton, from a folder without DLSS feature
@@ -437,11 +437,11 @@ run the audit again. A core that cannot be read is reported as "could not audit"
 - GE-Proton releases about three times a month (GE-Proton11-1 2026-06-24 to 11-12 2026-11-03: twelve). A copy is made
   again in seconds. The wrapper needs Wine 10 or newer (`ProcessWineUnixPid`), nothing else of the Wine version.
 - What can break: Valve rewrites the `NVIDIA_WINE_DLL_DIR` block (its TODO says the copies into `system32` go once
-  NGXCore's `NGXPath` is set): the patch then refuses, and the anchor needs updating. `scripts/check_proton_scripts.py` (weekly, `proton-script-check.yml`) runs
+  NGXCore's `NGXPath` is set): the patch then refuses, and the anchor needs updating. `cargo xtask check-proton-scripts` (weekly, `proton-script-check.yml`) runs
   the patch on the newest Proton Experimental and proton-cachyos scripts and keeps one standing issue open while it does not apply. NVIDIA adds an export to its core:
   the wrapper lacks it and NGX's loader may refuse the core, so the game runs without DLSS. NVIDIA's core lacks one of
   the wrapper's exports (an older driver): a passthrough one answers `NVSDK_NGX_Result_Fail`, a hooked one fails the
-  wrapper's load, so the game runs without DLSS (see "Exports the core lacks"). `build-ngx-wrapper.sh` compares the
+  wrapper's load, so the game runs without DLSS (see "Exports the core lacks"). `cargo xtask build-ngx-wrapper` compares the
   wrapper's exports (names and ordinals) with the driver's DLL wherever one is installed, `ngx-audit` checks a new
   driver's core against every assumption the wrapper makes of it (below), and `doctor` compares the exports
   with the user's driver both ways: a core export the wrapper does not forward, or one the wrapper hooks that the core

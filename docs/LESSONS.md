@@ -126,7 +126,7 @@ otherwise. "History" means [history/development-before-neuralforge.md](history/d
   layer adds the extension at `vkCreateDevice`.
 - **Result:** worked, but two real bugs were found only after everything had "validated clean": a
   null-pointer slice in device creation (undefined behaviour) and a panicking `ash` loader helper.
-  Both were caught by `scripts/smoke-test.sh`'s debug build, not by validation layers or `cargo test`.
+  Both were caught by `cargo xtask smoke-test`'s debug build, not by validation layers or `cargo test`.
 - **Evidence:** [EXTERNAL_MEMORY_HOST_DESIGN.md](EXTERNAL_MEMORY_HOST_DESIGN.md);
   HARDWARE_VALIDATION.md, Phase 3 entries.
 
@@ -337,7 +337,7 @@ The full record is [PRE_UPSCALER_DESIGN.md](PRE_UPSCALER_DESIGN.md); the probe i
   per-channel shoulder above 0.75, sRGB. Statistically indistinguishable from the 8-bit
   reference. Paper white 1 blew out a third of the pixels and lost 20-23% of mean luminance on
   write-back; `x/(1+x)` lost 6-10% and turned hazy.
-- **Evidence:** PRE_UPSCALER_DESIGN.md, "E1b"; `scripts/hdr_encode.py`.
+- **Evidence:** PRE_UPSCALER_DESIGN.md, "E1b"; `cargo xtask hdr-encode`.
 
 ### E2 and E3: the hold is cheap, but the gate failed at first
 
@@ -432,7 +432,8 @@ completes ("October 20", below).
 ### 3.3 edit cache: what was tried
 
 The edit cache (ARCHITECTURE.md 4.10) was ported from optiscaler-dlss5 with all of its anti-ghosting
-parts. Each part was then measured offline with `scripts/cache_replay.py` on three GTA V dumps (16
+parts. Each part was then measured offline with the replay tool (then `scripts/cache_replay.py`, now the
+`cache-replay` crate with the same command line) on three GTA V dumps (16
 holds each at 1485x836, the model on every hold: `gta-pan`, `gta-drive`, `gta-still`), the cache
 mode carried 2, 3 and 4 holds, each part switched off in turn. Cells are err / p99.5 / worse% /
 kept%: mean error and the per-hold 99.5th percentile (the strongest trails) in stops against the
@@ -480,7 +481,7 @@ how much of the model's effect is kept (100% = the model on every hold).
 - With both removed the shader still matches the tool (the shader-against-tool test, within 1e-3
   stop) and interval 1 is unchanged bit for bit.
 
-**Refresh crossfade and soft refresh: tried offline, removed after the live A/B below.** `cache_replay.py --cadence` runs the cache as the layer
+**Refresh crossfade and soft refresh: tried offline, removed after the live A/B below.** `cache-replay --cadence` runs the cache as the layer
 does, the model on one hold in N and the cached holds between, and measures over time: the numbers
 above for every hold after the first refresh (refresh holds included), p99.5 on the cached holds alone,
 upstream's pulse probe (`measure_pulse.py`: the regional light, a 12-pixel Gaussian of the shown
@@ -610,7 +611,7 @@ replay with and without the walk:
 | still | i4-xf-soft-guided | 0.0759/0.460/1.48/64.2 | 0.479 | 0.0046 / 0.0057 (0.0087) | -2.283 |
 
 **Live (GTA V Enhanced, 1440p, frame generation off, 2026-10-11).** The release build with all of the
-above, `gta-bench.sh`, against the gate's runs of the cache as first ported (context and Catmull-Rom
+above, `cargo xtask gta-bench`, against the gate's runs of the cache as first ported (context and Catmull-Rom
 in, no walk, no guided filter):
 
 | run | real fps (pass 4) | passes 1-5 | cache_gpu_ms median | rejected |
@@ -759,7 +760,7 @@ direction is the other way round, and of the rest only the regime itself stayed.
   more (the trails above), 3.6-6.3 ms gives 2 on every hold, a still view included, and more gives
   1 everywhere. It cannot meet the trail gate and the still gate at once; the regime does both.
 
-Offline, `cache_replay.py --cadence N --adaptive` (`--still-interval` for upstream's direction),
+Offline, `cache-replay --cadence N --adaptive` (`--still-interval` for upstream's direction),
 err / p99.5 / worse% / kept% and the share of holds the model ran on:
 
 | dump | fixed 2 | fixed 3 | adaptive, 2 in motion (shipped) | upstream's direction (8 still, 2 moving) |
@@ -776,7 +777,7 @@ The 64-hold dumps (`~/nf-spike/cache-dumps/gta-*-64` on the rig) are the bench's
 and pass 5 at 67.5 s and 70 s. Upstream's direction on `gta-still-64` ran with the still hold
 (below); the shipped column without it.
 
-Live, GTA V Enhanced (`gta-bench.sh`, `model_interval` 2, the other two builds by temporary
+Live, GTA V Enhanced (`cargo xtask gta-bench`, `model_interval` 2, the other two builds by temporary
 patches never committed). Real fps: GTA's pass 4 (the long free-roam pass, where the still shot
 is) and passes 1-3; p99 frame time over passes 1-3; the share of holds the network ran on and of
 holds in the still regime from the layer's summaries. Still moment: bench-iq's flicker and added
@@ -852,7 +853,7 @@ multiplied onto what the decode or the cached write-back wrote; the grid (28 byt
 texel) kept what was shown. The step was the rate times the smoothed hold time (0.9 / 0.1, each
 clamped to 1/500..1/10 s). The shaders matched the replay tool's shift within 1.2e-5 stop.
 
-Offline, `cache_replay.py --cadence 2 --adaptive` (the shipped cadence) and `--cadence 1` (the model
+Offline, `cache-replay --cadence 2 --adaptive` (the shipped cadence) and `--cadence 1` (the model
 on every hold), the hold times the dumps' own (22-59 ms: dumping slows the game, and the game's
 clock runs on). Jump: the regional light's step from the hold before along the motion (the pulse
 probe's 12-pixel Gaussian of the shown picture's log luma ratio to the untouched frame), mean / p99
@@ -1103,7 +1104,7 @@ as a setting with per-pass overrides, before and after the upscaler.
   and the edit cache compare the last answer with the game's own frame. After the upscaler the shared
   proxy is never overwritten (later passes read a scratch copy), so the composition compares the whole
   chain with the original. `pan` after the upscaler: the edit is 191% of one pass's at 2 passes and 273%
-  at 3 (agreement.py, ncc 0.96 / 0.93), so it grows instead of fading.
+  at 3 (`cargo xtask agreement`, ncc 0.96 / 0.93), so it grows instead of fading.
 - **Each pass needs its own history** (an idea from y4my4my4m/OptiScaler_DLSSNR_Multipass_MFG's notes,
   GPL-3.0, ideas only). With one shared history pass 1 blends toward the previous frame's multi-pass
   picture, which compounds frame after frame. Each later pass has its own pair of history images, built
@@ -1180,11 +1181,11 @@ pass feedback. Measured in GTA V Enhanced at 1440p, FG 4x, Preset C, mods off, p
   needs a change to OpenDLSS-NR's graph. Measured network times from this table; the per-launch profile
   (October 16, above) puts the encoder and the ViT together at 3.35 of the full network's 6.11 ms at
   1486x836.
-- **bench-iq.py's settle lands after the still shot when the capture slows the game.** The series capture
+- **bench-iq's settle lands after the still shot when the capture slows the game.** The series capture
   reads every presented frame back, which slows the game, so GTA's still shot (about a second) holds fewer
   rendered frames than the 30 the default settle skips at FG 4x, and the window measured the camera moving
   again (20% "flicker"). The numbers above put a 9-frame window 40 presented frames (settled) and 8 frames
-  (just after) after each series' own cut instead, with bench-iq.py's flicker and detail functions.
+  (just after) after each series' own cut instead, with bench-iq's flicker and detail functions.
 
 ## October 19: placement, model resolution and history after the upscaler (3.8.0)
 
@@ -1207,7 +1208,7 @@ pass feedback. Measured in GTA V Enhanced at 1440p, FG 4x, Preset C, mods off, p
 
 ## October 20: why the unattended GTA benchmark was unreliable
 
-Over 2026-10-19 and the morning of 2026-10-20 the agents' `gta-bench.sh` launches (120 of them, counted from
+Over 2026-10-19 and the morning of 2026-10-20 the agents' `cargo xtask gta-bench` launches (120 of them, counted from
 Steam's own "Adding process / Removing process" journal lines, which every launch produces) gave 108
 results, 8 early exits, 2 launches stuck for the runner's full 20 minutes, and 2 launches that lasted under
 70 s with no dump; and frame generation often missing. Each was traced on the rig (3.8.5, 1440p, frame
@@ -1304,7 +1305,7 @@ logs, Streamline's own log and the game's memory read while it ran.
 - **What the runner does:** frame generation is not retried (Alex, 2026-10-19). With frame generation on in
   `settings.xml` the runner prints "frame generation stopped at about N s" when the displayed rate falls to a
   third of its best for 20 s, about 125 s into the launch (the rule matched bench-report on all 26 runs
-  checked), and `bench-report.py --fg` flags the run.
+  checked), and `cargo xtask bench-report --fg` flags the run.
 
 ### The 20-minute wait
 
@@ -1322,7 +1323,7 @@ n-1 before overwriting the input, copy its result home, then hand frame n over) 
 60% to 98%. The 2.x helper was that shape (its own device under Wine, 5.9-6.1 ms of round trip per hold,
 PRE_UPSCALER_DESIGN.md, "Hand-off latency"), so the question was whether 3.x still is.
 
-It is not: since 3.0 there is one device. Measured with `scripts/gta-bench.sh`, 2560x1440, GTA V
+It is not: since 3.0 there is one device. Measured with `cargo xtask gta-bench`, 2560x1440, GTA V
 Enhanced, DLSS Balanced, settings as found (frame generation 4x, Preset C), script mods off, pass 4, one
 run each; GTA turned frame generation off by itself in the first three (1.0x), so those three compare
 directly. GPU from nvidia-smi each second, CPU per thread from `top -H` each second (100 = one core).
@@ -2041,6 +2042,106 @@ the fix (none reached a release):
 - **Decision:** no change; Neural Forge keeps leaving the SR preset to the game. Look at this again only with a game
   whose DLSS DLL has L and M, and with NGX's log confirming the override.
 
+## November 23: Barbatos Neural Sharpening on the finished frame (tried, not built)
+
+From the weekly survey: OptiScaler added "BaBa" neural sharpening, a port of Barbatos Neural Sharpening 2.1 (ReShade,
+`BaBa_Sharpen_Neural.fx`, network 2.8, MIT per its header; https://github.com/BarbatosAWLS/Reshade-Shaders, commit
+`1adf127`). Ported from the MIT original as a third filter beside CAS and Clarity: a 3x3 convolution of BT.601 luma
+to 12 channels, PReLU, 12 to 12, PReLU, 12 to 1 (Model A's weights unchanged), the residual clamped to +-0.5 and
+scaled by 0.22, the edge response and the cut on aliased edges and fireflies as the source, added to the three
+channels; with the network's answer for a flat patch at the mean subtracted (OptiScaler's idea, commit 71a71830: it
+answers about +0.007 on any flat area). The sharpen tests passed on lavapipe against a CPU reference.
+
+Measured offline on a GTA V Enhanced benchmark capture at 2560x1440 (presented frames, model before the upscaler,
+frame generation 4x): the still shot after the pass-4 cut (9 frames) and the crane shot before it (9 frames, camera
+moving), each frame through the present pass on the RTX 5070 (NVIDIA ICD, median of 200), then `cargo xtask bench-iq
+--start 0 --frames 9 --fg 4` against the pass off.
+
+| setting | GPU ms | still: flicker / added detail | moving: flicker / added detail |
+|---|---|---|---|
+| off | - | 0.306% / x1.000 | 6.61% / x1.000 |
+| CAS 0.25 | 0.287 | 0.340% / x1.135 | 6.72% / x1.100 |
+| CAS 0.5 | 0.289 | 0.406% / x1.356 | 6.97% / x1.252 |
+| CAS 0.75 | 0.287 | 0.538% / x1.742 | 7.59% / x1.599 |
+| Neural 0.5 | 0.443 | 0.424% / x1.165 | 7.15% / x1.035 |
+| Neural 1 (its default) | 0.442 | 0.554% / x1.319 | 7.81% / x1.078 |
+| Neural 1, edge response 1 | 0.441 | 0.653% / x1.379 | 8.18% / x1.088 |
+| Neural 2 | 0.441-0.454 | 0.811% / x1.498 | 9.34% / x1.120 |
+
+- **Worse than CAS at matched strength.** Neural 1 adds what CAS 0.5 adds on the still shot (x1.32 against x1.36)
+  with a third more flicker (0.554% against 0.406%); in motion it adds less than CAS 0.25 (x1.08 against x1.10) and
+  flickers more (7.81% against 6.72%). It also changes the frame more for its contrast: 3.91/255 mean change for
+  x1.31 fine local contrast against CAS 0.5's 2.14/255 for x1.19 (`sharpen::tests::cost_at_1440p_and_effect_on_a_still_frame`).
+- **What it looks like.** In crops at 2x, CAS 0.5 crisps outlines (shirts, tyres, the kerb); Neural 1 looks close to
+  off with more grain in the pavement and on the car's paint, and Neural 2 turns the asphalt and paint grainy. It
+  sharpens the noise the frame carries (the model's and DLSS's own fine texture) more than its edges. It was trained
+  for ReShade on a plain game frame; on this one there is nothing it does that CAS does not do better.
+- **Cost.** 0.44 ms a presented frame at 1440p against CAS's 0.29, both including the same 0.25 ms copy out and
+  back: the pass itself about 0.19 ms against CAS's 0.04, within the 0.3 ms budget but paid four times a rendered
+  frame with frame generation 4x. The decision rests on the picture, not the cost.
+- **Not built.** No motion-vector control was tried: the present pass has no motion vectors (the frame there is the
+  finished one, frame generation's included). The port itself (shader, CPU reference, settings) is about 500 lines
+  and would be a small job to redo if a better-trained network turns up.
+
+## November 23: NVIDIA's intensity clamp, and the model's size against the full-size picture
+
+From the week's survey of uzbekunknown/dlss-nr-on-intel (Apache-2.0; its notes `phase74-vendor-parity.md` and
+`phase76-render-scale-against-nvidia.md` were read for the method, no code taken), checked here on the test machine.
+
+- **NVIDIA's runtime stops intensity at 1; Neural Forge does not.** NGX with build 310.9.16 of the DLL (the 2.0.10
+  helper in its own XDG directories and channel, GE-Proton 11-6, no game running; `trigger_helper_roundtrip`
+  32 times, 2 s, once more, so each answer is the first after a reset), three 2560x1440 finished-frame captures
+  from games (RGBA8), both networks (preset 0 = small, 1 = full), one creation per setting, every answer a real
+  evaluation:
+
+  | Setting | NGX, small | NGX, full | Neural Forge |
+  |---|---|---|---|
+  | Intensity 0.99 | differs from 1.0 (change 0.99x) | the same | 0.99x |
+  | Intensity 1.001, 1.3, 1.5 | **1.0's bytes, all three frames** | **1.0's bytes, all three frames** | 1.001 within 8-bit rounding of 1.0; 1.3 and 1.5 change the frame 1.30x and 1.50x |
+  | Local tone 2 against 1.5 | differs (mean 0.7-2.0 levels) | differs (0.7-1.7) | not clamped either |
+  | Local structure 2 against 1.5 | differs (0.7-4.6 levels) | differs (0.6-3.4) | not clamped either |
+  | Skin structure 0 or 2, auto mask off | **the auto-mask-off bytes** | **the same** | ignored too (lanes 12-14 are structure, -1, -1) |
+  | Skin structure 2, auto mask on | differs (0.4-1.3 levels) | differs (0.9-1.2) | acts |
+
+  The Neural Forge column is the composite's blend (`native_composite.comp`: `proxy + intensity x (answer -
+  proxy)`, no clamp above 1) applied to the network's answer at intensity 1, which is NGX's byte for byte (NATIVE_BACKEND.md,
+  "Against NGX (3.5.2)"). So Overdrive's 1.30, and any intensity above 1, is a Neural Forge extra NVIDIA's runtime
+  never shows. Decision (2026-11-23): keep it as a Neural Forge extra rather than clamp at 1; the default stays 1.0
+  and the docs say plainly that anything above 1 goes beyond NVIDIA's runtime. The docs now say it
+  (DLSSNR_PARAMETERS.md, USER_GUIDE.md's strength presets, NATIVE_BACKEND.md 2.2, DLL_FINDINGS_AUDIT.md).
+- **The model's size against its full-size picture, on GTA V Enhanced.** phase76's method on three DLSS outputs from
+  the GTA benchmark at 2560x1440 with no model on them (Performance, and Balanced at two moments of pass 4): the
+  small network (NVIDIA's, through the same helper; Neural Forge's computes it identically) on the frame at full size is
+  the reference; at each smaller size the frame is taken down with an area mean, run, and its change enlarged
+  bilinearly. Correlation of the change, residual (mean |x - reference| over the reference's mean change), and the
+  change split by a 3 px Gaussian into coarse and fine; medians of the three, range in brackets. The in-game
+  timings are separate runs with Neural Forge's default full network, per evaluation: `server_eval_ms` is
+  finished-frame server wall time, while `network_gpu_ms` is GPU time before the upscaler, excluding cached frames.
+
+  | Size of the model's frame | Equivalent size in Neural Forge | Correlation | Residual | Coarse | Fine | Full network ms in game |
+  |---|---|---|---|---|---|---|
+  | 2560x1440 (100%) | finished frame, Composition tab Model resolution after the upscaler 100% | 1 | 0 | 1 | 1 | 22.5 (`server_eval_ms`, median of 97 samples) |
+  | 1920x1080 (75%) | finished frame, same setting at 75% | 0.942 [0.928-0.942] | 43% [40-44] | 0.956 | 0.793 | 14.0 (`server_eval_ms`, 7 samples) |
+  | 1708x960 (66.7%) | before the upscaler at DLSS Quality | 0.950 [0.938-0.951] | 33% [32-34] | 0.970 | 0.764 | not measured |
+  | 1486x836 (58%) | before the upscaler at DLSS Balanced | 0.921 [0.898-0.926] | 44% [41-45] | 0.940 | 0.712 | 7.0 (`network_gpu_ms`, per evaluation on about half the frames) |
+  | 1280x720 (50%) | before the upscaler at DLSS Performance, or finished frame at 50% | 0.898 [0.871-0.899] | 47% [46-47] | 0.922 | 0.651 | 7.2 (`server_eval_ms`, finished frame, 7 samples) |
+
+  The same picture as phase76 found on NVIDIA's own runs: a smaller frame gets a different change, mostly in its fine
+  detail, and no upscale brings it back. The small network's change at render sizes correlates 0.90-0.95 with
+  its full-size one, with a third to a half different. What this does not cover: the real before-the-upscaler input is DLSS's jittered, aliased render frame in HDR, not an area-reduced DLSS output, and
+  DLSS then upscales the edited frame; a `NEURAL_FORGE_PREUPSCALE=dump` run at the same moment would give it, but in
+  GTA dump mode refuses to hold (a same-layout barrier on DLSS's input) and with `NEURAL_FORGE_PREUPSCALE_DUMP_HAZARD=ignore`
+  the game stopped rendering at its first scene and exited after 125 s; that was not tried again. 75% scoring below
+  66.7% on residual was the same on all three frames and is not explained. Flicker (`cargo xtask bench-iq`, frame
+  generation 4x, DLSS Balanced, 9 frames at two fixed windows of pass 4): 1.4% and 6.5% with the model before the
+  upscaler, 6.0% and 22.0% with it on the finished frame (default zero-motion history, no motion reprojection;
+  no `NEURAL_FORGE_POST_MOTION` override).
+- **The game's own sharpening.** AMDLSS5's changelog (2.5) recommends the game's upscaler sharpening at 0 when the model
+  runs after the upscaler, because the model amplifies the noise sharpening adds. GTA V Enhanced has a DLSS sharpness
+  setting (`dlssSharpen`, 1.0 as found): with the model on the finished frame, 1.0 against 0 gave flicker 6.0% against
+  5.7% and 22.0% against 22.5% at the two windows, within the run-to-run spread: GTA's DLSS 310.4 shows no effect of
+  it. The user guide carries the tip as AMDLSS5's observation.
+
 ## Deliberately not done, or left open
 
 - **Phases 2 and 3 of the original 2.0 plan** (a cheaper model resolution on the zero-copy path,
@@ -2092,11 +2193,11 @@ the fix (none reached a release):
 - **Run with script mods off**, no remote-desktop session connected (it costs about 8 fps,
   according to the runner's own warning), and MangoHud as the last layer so it counts shown frames.
 - **Check what is deployed**, not what was built: compare hashes of the installed layer and helper
-  (`scripts/deploy-rig.sh` does this). Several early "the fix did nothing" results were stale
+  (`cargo xtask deploy-rig` does this). Several early "the fix did nothing" results were stale
   copies or a stale git clone on the rig.
 - **Restart Steam to change its environment.** A running Steam client keeps the environment it
   started with, and a game's saved launch options apply regardless.
-- **Run `scripts/smoke-test.sh` after touching device-creation code**; it caught what validation
+- **Run `cargo xtask smoke-test` after touching device-creation code**; it caught what validation
   layers and unit tests did not.
 - **Validation layers before any synchronization change**, and never reapply the reverted fence
   changes of 0.1.33-0.1.34.

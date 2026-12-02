@@ -129,8 +129,13 @@ path. The Model tab's tuning and the switch apply to both.
 | Light | 0.45 | 0.55 | 0.25 | 0.15 | A light touch. |
 | Moderate | 0.70 | 0.80 | 0.55 | 0.40 | In between. |
 | Reference | 1.00 | 1.00 | 1.00 | follows local structure | NVIDIA's own defaults for the network; Neural Forge's default. |
-| Overdrive | 1.30 | 1.25 | 1.45 | 1.20 | Stronger than NVIDIA's defaults. |
+| Overdrive | 1.30 | 1.25 | 1.45 | 1.20 | Stronger than NVIDIA's defaults, and stronger than NVIDIA's own runtime can go: it stops intensity at 1, so its intensity of 1.30 is Neural Forge's alone. |
 | Remix | 1.00 | 0.30 | 0.70 | 0.50 | RTX Remix's defaults for its DLSS neural rendering. |
+
+NVIDIA's own runtime stops intensity at 1: anything above it gives exactly the picture of 1. Neural Forge allows 0
+to 4, and above 1 it pushes the model's change further than NVIDIA's runtime ever shows it (1.5 changes the frame
+one and a half times as much). Local tone and local structure above 1 are NVIDIA's too: its runtime does not stop
+them at 1. Skin structure acts only with the auto mask on, in NVIDIA's runtime and here.
 
 **Keep the game's sky** (on by default) leaves the sky untouched before the upscaler: no edit where the
 game's depth is at the far plane, fading in over the distance just in front of it. **More mask rules** can
@@ -165,7 +170,12 @@ so the frame keeps its own detail; the model costs less GPU time and memory but 
 Before the upscaler the frame is already small (2228x1253 in GTA V at 4K with DLSS Balanced, 1486x836 at
 1440p) and the smaller sizes keep little of the model's detail; after DLSS, on the full output (with Ray
 Reconstruction), Performance keeps most of it for about a fifth more frames (Crimson Desert at 4K: 84 against
-70 fps shown; see [MEASURED_RESULTS.md](MEASURED_RESULTS.md)). Full is the frame exactly as
+70 fps shown; see [MEASURED_RESULTS.md](MEASURED_RESULTS.md)). A smaller size does not give a softer copy of the
+full-size change but a different one: on area-reduced GTA V Enhanced frames at 2560x1440, the small network's
+change enlarged bilinearly at 75% and 50% correlates 0.94 and 0.90 with its full-size change, with 43% and 47%
+different, mostly in fine detail. Separate game runs with the default full network on the finished frame took
+22.5, 14.0 and 7.2 ms of server wall time per evaluation (`server_eval_ms`) at 100%, 75% and 50% on the Composition
+tab's **Model resolution after the upscaler** ([LESSONS.md](LESSONS.md), November 23). Full is the frame exactly as
 without the setting. Each pass can have its own model resolution in the per-pass settings: a pass works
 on the previous pass's full-size picture at its own size. Changing it starts the model's history afresh
 and shows a moment of untouched frames while the model is prepared for the new size.
@@ -210,6 +220,23 @@ before it runs where that one does, and passes on the finished frame after passe
 run after DLSS instead (the model serves one of the two at a time); the log says when a placement is moved.
 `neural-forge-cli shmctl set placement auto|before|upscaled|present` (and `pass2_placement`, ...) does the
 same from a terminal.
+
+What the placement trades: before the upscaler the model works on DLSS's smaller render frame, so it costs much less,
+but on a smaller frame NVIDIA's network draws a different change from the one it draws on the full output. In GTA V
+Enhanced at 2560x1440, the default full network took 7.0 ms of GPU time per evaluation before the upscaler at DLSS
+Balanced, with the edit cache skipping about half the frames. On the finished frame at 100% working scale it took
+22.5 ms of server wall time per evaluation; these are different timing metrics. In a separate small-network test,
+area-reduced frames with bilinearly enlarged changes correlate about 0.95 (DLSS Quality size), 0.92 (Balanced)
+and 0.90 (Performance) with the full-size change, a third to a half different, mostly in fine detail
+([LESSONS.md](LESSONS.md), November 23). After DLSS at **Model resolution Full**, or on the finished frame at
+**Model resolution after the upscaler 100%** (Composition tab), is closest to the network's full-size picture,
+and slowest.
+
+**The game's own sharpening.** With the model after DLSS or on the finished frame, set the game's own
+upscaler sharpening (its DLSS, FSR or XeSS sharpness slider) to 0: the model takes the grain that sharpening adds
+for detail and strengthens it. This is a community observation from AMDLSS5, not a measurement of Neural Forge's; in
+GTA V Enhanced, whose DLSS sharpness slider made no measurable difference to flicker on the finished frame, it
+changes nothing. Before the upscaler it does not apply: the model runs before DLSS sharpens.
 
 **HUD on the finished frame** (Model tab): where the model runs on the finished frame, the game's HUD is in
 the picture. **Find the HUD** (on) keeps the model's change off what stays still and sharp while the
@@ -412,7 +439,7 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_PROBE_KERNEL=<name>` | layer | Testing aid: log every word of a named kernel's parameters. |
 | `NEURAL_FORGE_LOG_LAUNCH_QUEUES=1` | layer | Testing aid: log which queue each DLSS launch is submitted on. |
 | `NEURAL_FORGE_CAPTURE_AT=N:MS[:FRAMES][,...]` | layer | Testing aid: capture the presented frame (or FRAMES consecutive frames) MS milliseconds after DLSS's frames resumed (after a gap) for the Nth time; 1 is the first frames. Several entries, separated by commas, are each taken once. |
-| `NEURAL_FORGE_CACHE_DUMP_AT=N:MS[:K][,...]` | layer | Testing aid: dump K (default 16) consecutive holds before the upscaler for `scripts/cache_replay.py`, at the same moments `NEURAL_FORGE_CAPTURE_AT` names. `neural-forge-cli shmctl dump-cache [--holds K]` asks for one now. |
+| `NEURAL_FORGE_CACHE_DUMP_AT=N:MS[:K][,...]` | layer | Testing aid: dump K (default 16) consecutive holds before the upscaler for the offline replay (`cache-replay`, crates/cache-replay), at the same moments `NEURAL_FORGE_CAPTURE_AT` names. `neural-forge-cli shmctl dump-cache [--holds K]` asks for one now. |
 | `NEURAL_FORGE_WARMUP_SECS=N` | layer | Testing aid: seconds of steady rendering before the layer engages (default 5). |
 | `NEURAL_FORGE_INLINE=off` | layer | Testing aid: never hold inside DLSS's command buffer. |
 | `NEURAL_FORGE_NATIVE_CHAIN=0`, `NEURAL_FORGE_NATIVE_INLINE_CHAIN=1` | layer | Testing aids: barriers between the network's launches instead of counter chaining (before the upscaler), or counter chaining inside DLSS's buffer (where barriers are the default). |
@@ -436,11 +463,10 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_GUI_OPEN=<tab>`, `NEURAL_FORGE_GUI_SCROLL=<pixels>`, `NEURAL_FORGE_GUI_THEME=dark\|light` | GUI | Testing aids, for screenshots: open a tab (`model`, `composition`, `debug`, `status`, `setup`) or a dialog (`passes` for the per-pass dialog, `uninstall` for the Uninstall confirmation, `about`) at start; start the tab scrolled down that far; use the dark or light colours whatever the desktop prefers. |
 | `NEURAL_FORGE_GUI_LOG=info\|debug` | GUI | What the window's toolkit logs to stderr (default: warnings and errors). `info` shows which renderer draws the window (Vulkan or OpenGL ES, and the device). |
 | `NEURAL_FORGE_BENCH=1`, `NEURAL_FORGE_REQUIRE_VULKAN=1`, `NEURAL_FORGE_TEST_DISPLAY=:N` | layer tests | Testing aids: run the hot-path GPU benchmark; fail instead of skipping when no Vulkan device exists; run the present-fence test on a real swapchain in an X server (an Xvfb's display). |
-| `NEURAL_FORGE_CLI=/path` | `scripts/install.py`, `scripts/test_install.py` | The `neural-forge-cli` to use. |
-| `NEURAL_FORGE_NATIVE_TOOLS=<dir>`, `NEURAL_FORGE_PYTHON=<python>` | build | The native build tools' folder (default `tools/native`), and the Python 3.10+ the build runs. |
+| `NEURAL_FORGE_NATIVE_TOOLS=<dir>` | build | The native build tools' folder (default `tools/native`). |
 | `NEURAL_FORGE_NATIVE_RIG`, `NEURAL_FORGE_NATIVE_MODEL`, `NEURAL_FORGE_NATIVE_HEADS`, `NEURAL_FORGE_NATIVE_PROFILE=1` | native tests | Testing aids: run the network tests on a dumped frame, with a model folder, saving or comparing output heads, and timing each kernel. |
 | `NEURAL_FORGE_NR_NO_FUSE_PRE=1`, `_NO_FUSE_POOL=1`, `_NO_FUSE_UPRES=1`, `_NO_FUSE_POST=1`, `_NO_PTX_MLP=1`, `NEURAL_FORGE_NR_CHAIN=0`, `_VIT_CHAIN=0`, `_CHAIN_MASK=N`, `_DEFER_MAX=N`, `_PTX_GEMM=0`, `_PTX_GEMMT=0`, `_PTX_GEMMV=0`, `_PTX_QKV=0`, `_PTX_FFN=0`, `_PTX_ATTN=0`, `_PTX_BLOCK32=0`, `_SPLITK=N`, `_ATTN_STREAM=N` | network | Testing aids: turn off one of the network's fused kernels or PTX kernel families, or change how its launches are chained and split (`third_party/opendlss-nr/src/nr_graph.cpp`, `kernels.cpp`). A switch takes `1` or `0` and a number a whole number; anything else is reported once on the game's standard error and ignored. `NEURAL_FORGE_NR_VALIDATION=1` and `NEURAL_FORGE_NR_DEBUG=1` apply only to the network's own standalone Vulkan context (its tools), not inside a game. |
-| `NEURAL_FORGE_SMOKE_SO=/path` | `scripts/smoke-test.sh` | Test this layer library instead of building the debug one. |
+| `NEURAL_FORGE_SMOKE_SO=/path` | `cargo xtask smoke-test` | Test this layer library instead of building the debug one. |
 | `PROTON_NO_NEURAL_FORGE_NGX=1` | a Proton copy's `proton` script | The game runs without the NGX wrapper (NVIDIA's core directly), as with the original Proton. |
 | `NEURAL_FORGE_NGX_RING=off\|/path` | layer | `off`: the layer reads no NGX records, so nothing is held before or after DLSS (as without the wrapper). A path: read that ring file (left in place) instead of this process's. |
 | `NEURAL_FORGE_NGX_LOG=/path/ngx.log` | NGX wrapper | One line per DLSS creation, evaluate (every named image, the jitter, motion vector scale, exposure and reset) and release. Off by default. A Linux path is used through Wine's `Z:` drive; a Windows path works too, but in Steam's launch options quote it, or the backslashes are lost: `NEURAL_FORGE_NGX_LOG='Z:\home\you\ngx.log' %command%`. |
