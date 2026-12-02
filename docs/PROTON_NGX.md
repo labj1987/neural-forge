@@ -157,6 +157,24 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   slot's record is lost, never misread. A slot overwritten while copied fails the `seq` check after the copy and is
   skipped. Writers never wait on the reader.
 
+## Forward-only (`NEURAL_FORGE_NGX_FORWARD_ONLY=1`, `rules::forward_only`)
+
+For diagnosis (#51: a game that fails only with the wrapper in, before it ever creates a feature). With the switch,
+`DllMain` loads NVIDIA's core exactly as without it (`core_copy.rs`: the copy in `system32\neural-forge`, or
+`NEURAL_FORGE_NGX_CORE`) and points every one of the 75 exports straight at NVIDIA's function: the 65 passthrough
+ones as always (`PASSTHROUGH_TARGETS`), and the ten hooked ones too. Each hooked export is a jump through its
+`hooks::HOOK_JUMPS` entry (as the passthrough ones are), which holds its Rust hook normally and NVIDIA's function in
+forward-only mode, so NVIDIA's code is entered with the game's arguments and the game's return address. Nothing else
+runs: no ring (the layer then behaves as without the wrapper), no trace (`NEURAL_FORGE_NGX_TRACE` is ignored), no NGX
+module record and no thread for it, and no export is taken out of the table: one the core lacks stays in it and
+answers `NVSDK_NGX_Result_Fail` (`0xBAD00000`), and the load never fails for a missing one. With
+`NEURAL_FORGE_NGX_LOG` set, one line says the mode is on, which core was loaded and what it lacks. So a game that
+still fails with it fails because the DLL is in the chain (Wine loading a builtin `_nvngx.dll` and NVIDIA's core
+as a second module), not because of anything the wrapper does with the calls.
+
+The `HOOK_JUMPS` entries are also how the hooks are entered normally (since 4.6.3; the hooks used to be the exports
+themselves): `entries!` in `hooks.rs` makes the ten exports, and a check at build time keeps their order `HOOKED`'s.
+
 ## The call trace (`NEURAL_FORGE_NGX_TRACE`, `crates/ngx-wrapper/src/trace.rs`)
 
 For a game that stalls or crashes with the wrapper in and logs nothing in `NEURAL_FORGE_NGX_LOG` (#51: Indiana Jones

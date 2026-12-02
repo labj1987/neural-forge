@@ -4,6 +4,17 @@ One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.
 
+## 4.6.3 — 2026-12-02
+
+**A forward-only switch for the NGX wrapper, to tell whether a game's trouble comes from the wrapper's own work**
+
+- New `NEURAL_FORGE_NGX_FORWARD_ONLY=1` launch option: Neural Forge's NGX wrapper then only passes every DLSS call
+  straight to NVIDIA's NGX core, unchanged. Nothing of its own runs: no DLSS records for the layer (so the model is
+  not placed before or after DLSS, as without the wrapper), no trace, no NGX versions record, and no function is
+  hidden from the game. NVIDIA's core is loaded the same way as without the switch. It is meant for a game that
+  misbehaves only on a Neural Forge Proton copy (Indiana Jones and the Great Circle): if the game still fails with
+  the switch on, the cause is the wrapper being in the chain, not anything it does with the calls.
+
 ## 4.6.2 — 2026-11-19
 
 **Diagnose shows which NGX core a game ran, even when DLSS never started, and checks each Proton copy**

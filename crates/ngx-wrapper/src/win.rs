@@ -445,7 +445,7 @@ pub(crate) fn target(name: &str) -> *const c_void {
 
 /// Loads NVIDIA's core and resolves every export: `Err` if it cannot be loaded or lacks an export the wrapper hooks;
 /// a passthrough export it lacks jumps to [`missing_export`] (named in the returned text, for the log).
-fn resolve(this: Handle) -> Result<String, String> {
+fn resolve(this: Handle, forward_only: bool) -> Result<String, String> {
     let t = now_ms();
     let (mut path, mut source, fallback) = core_path();
     trace(format_args!("load: NVIDIA's core {path} ({source}) after {:.3} ms", now_ms() - t));
@@ -470,6 +470,9 @@ fn resolve(this: Handle) -> Result<String, String> {
         let cname: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
         unsafe { GetProcAddress(core, cname.as_ptr()) }
     };
+    if forward_only {
+        return Ok(forward_all(&lookup, &format!("{} at {core:p} ({source})", module_path(core))));
+    }
     let stubbed = match rules::resolution(|name| !lookup(name).is_null()) {
         Resolution::MissingHooked(missing) => return Err(format!("NVIDIA's NGX core {path} lacks {}", missing.join(", "))),
         Resolution::Ok { stubbed } => stubbed,
@@ -485,8 +488,11 @@ fn resolve(this: Handle) -> Result<String, String> {
         }
         trace(format_args!("load: {name} -> {p:#x}{}", if p == missing_export as *const () as usize { " (missing: NVSDK_NGX_Result_Fail)" } else { "" }));
     }
+    let hooks = crate::hooks::hooks();
     for (i, name) in HOOKED.iter().enumerate() {
         HOOK_TARGETS[i].store(lookup(name) as *mut c_void, Ordering::Release);
+        // SAFETY: written here only, under the loader lock, before any export can be called.
+        unsafe { (*core::ptr::addr_of_mut!(crate::hooks::HOOK_JUMPS))[i] = hooks[i] };
         trace(format_args!("load: {name} -> {:p} (hooked)", lookup(name)));
     }
     let mut text = format!("{} at {core:p} ({source})", module_path(core));
@@ -499,6 +505,41 @@ fn resolve(this: Handle) -> Result<String, String> {
         );
     }
     Ok(text)
+}
+
+/// `NEURAL_FORGE_NGX_FORWARD_ONLY=1` ([`rules::forward_only`]): every export, hooked ones too, jumps straight to
+/// NVIDIA's function; one the core lacks jumps to [`missing_export`] and stays in the export table (nothing is hidden).
+/// Never fails: with nothing hooked, no export is needed. `core` is the log's text of the loaded core.
+fn forward_all(lookup: &dyn Fn(&str) -> *const c_void, core: &str) -> String {
+    let stub = missing_export as *const () as usize;
+    let mut missing = Vec::new();
+    let mut target = |name: &'static str| {
+        let p = lookup(name) as usize;
+        if p == 0 {
+            missing.push(name);
+            stub
+        } else {
+            p
+        }
+    };
+    for (i, name) in PASSTHROUGH.iter().enumerate() {
+        let p = target(*name);
+        // SAFETY: written here only, under the loader lock, before any export can be called.
+        unsafe {
+            (*core::ptr::addr_of_mut!(REAL_TARGETS))[i] = p;
+            (*core::ptr::addr_of_mut!(PASSTHROUGH_TARGETS))[i] = p;
+        }
+    }
+    for (i, name) in HOOKED.iter().enumerate() {
+        let p = target(*name);
+        // SAFETY: as above.
+        unsafe { (*core::ptr::addr_of_mut!(crate::hooks::HOOK_JUMPS))[i] = p };
+    }
+    let mut text = format!("{core}; forward-only ({}=1): every export goes straight to NVIDIA's core, no hooks, no ring, no trace", rules::ENV_FORWARD_ONLY);
+    if !missing.is_empty() {
+        text += &format!("; the core lacks {} (left in the exports, answering NVSDK_NGX_Result_Fail)", missing.join(", "));
+    }
+    text
 }
 
 /// Takes `names` out of this module's export table (their addresses set to 0, which Wine's `GetProcAddress` answers
@@ -556,6 +597,21 @@ pub unsafe extern "system" fn DllMain(this: Handle, reason: u32, _reserved: *mut
     DisableThreadLibraryCalls(this);
     let _ = clock();
     let exe = module_path(core::ptr::null_mut());
+    let forward_only = rules::forward_only(|name| std::env::var(name).ok());
+    if forward_only {
+        // A pure forwarder (#51): NVIDIA's core and the jumps to it, nothing else. Only the text log, when it is on,
+        // says so.
+        return match resolve(this, true) {
+            Ok(core) => {
+                log(&format!("Neural Forge NGX wrapper {} in {exe} as {}; NVIDIA's core {core}", env!("CARGO_PKG_VERSION"), module_path(this)));
+                1
+            }
+            Err(e) => {
+                log(&format!("Neural Forge NGX wrapper in {exe} (forward-only): {e}"));
+                0
+            }
+        };
+    }
     let opened = open_trace();
     trace(format_args!(
         "load: Neural Forge NGX wrapper {} in {exe} as {}; trace {opened:?}; NVIDIA_WINE_DLL_DIR={:?} WINEDLLOVERRIDES={:?}",
@@ -565,7 +621,7 @@ pub unsafe extern "system" fn DllMain(this: Handle, reason: u32, _reserved: *mut
         std::env::var("WINEDLLOVERRIDES").ok()
     ));
     let t = now_ms();
-    let resolved = resolve(this);
+    let resolved = resolve(this, false);
     trace(format_args!("load: resolved in {:.3} ms (passthrough calls traced)", now_ms() - t));
     // For the text log: whether the trace is on, and where, or why it could not be opened.
     let trace_state = match &opened {
