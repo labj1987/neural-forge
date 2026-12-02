@@ -41,6 +41,19 @@ pub fn ring_wanted(var: impl Fn(&str) -> Option<String>) -> bool {
     flag("NEURAL_FORGE_ENABLE") && !flag("NEURAL_FORGE_DISABLE") && var("NEURAL_FORGE_NGX_RING").is_none_or(|v| v.trim() != "off")
 }
 
+/// The switch that makes the wrapper a pure forwarder ([`forward_only`]).
+pub const ENV_FORWARD_ONLY: &str = "NEURAL_FORGE_NGX_FORWARD_ONLY";
+
+/// Whether the wrapper only forwards (`NEURAL_FORGE_NGX_FORWARD_ONLY=1`, for diagnosis, #51): every one of the 75
+/// exports, the ten it hooks too, is a bare jump to NVIDIA's function, with the caller's arguments and return address;
+/// no hook runs, no export is taken out of the table, and there is no ring, no trace and no NGX module record. Only
+/// the loading of NVIDIA's core (the same core as without it) and one line in the text log, when that is on, remain.
+/// So a game that misbehaves with it on misbehaves because the DLL is in the chain, not because of anything the
+/// wrapper does at run time. `var` reads the environment.
+pub fn forward_only(var: impl Fn(&str) -> Option<String>) -> bool {
+    var(ENV_FORWARD_ONLY).is_some_and(|v| v.trim() == "1")
+}
+
 /// What becomes of NVIDIA's core's exports, given which names it has.
 #[derive(Debug, PartialEq)]
 pub enum Resolution {
@@ -179,6 +192,16 @@ mod tests {
         assert!(ring_wanted(env(&[("NEURAL_FORGE_ENABLE", "1"), ("NEURAL_FORGE_DISABLE", "0")])));
         assert!(!ring_wanted(env(&[("NEURAL_FORGE_ENABLE", "1"), ("NEURAL_FORGE_NGX_RING", " off ")])));
         assert!(ring_wanted(env(&[("NEURAL_FORGE_ENABLE", "1"), ("NEURAL_FORGE_NGX_RING", "/tmp/r")])));
+    }
+
+    #[test]
+    fn forward_only_takes_exactly_1() {
+        let env = |v: Option<&'static str>| move |k: &str| (k == ENV_FORWARD_ONLY).then_some(v).flatten().map(str::to_string);
+        assert!(forward_only(env(Some("1"))));
+        assert!(forward_only(env(Some(" 1 "))));
+        for off in [None, Some("0"), Some(""), Some("yes"), Some("true")] {
+            assert!(!forward_only(env(off)), "{off:?}");
+        }
     }
 
     #[test]

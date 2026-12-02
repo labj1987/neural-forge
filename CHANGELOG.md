@@ -4,6 +4,52 @@ One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.
 
+## 4.6.3 — 2026-12-02
+
+**A forward-only switch for the NGX wrapper, to tell whether a game's trouble comes from the wrapper's own work**
+
+- New `NEURAL_FORGE_NGX_FORWARD_ONLY=1` launch option: Neural Forge's NGX wrapper then only passes every DLSS call
+  straight to NVIDIA's NGX core, unchanged. Nothing of its own runs: no DLSS records for the layer (so the model is
+  not placed before or after DLSS, as without the wrapper), no trace, no NGX versions record, and no function is
+  hidden from the game. NVIDIA's core is loaded the same way as without the switch. It is meant for a game that
+  misbehaves only on a Neural Forge Proton copy (Indiana Jones and the Great Circle): if the game still fails with
+  the switch on, the cause is the wrapper being in the chain, not anything it does with the calls.
+
+## 4.6.2 — 2026-11-19
+
+**Diagnose shows which NGX core a game ran, even when DLSS never started, and checks each Proton copy**
+
+- The NGX versions in Diagnose, `doctor` and Save report now show what a game loaded as soon as NVIDIA's NGX core
+  is loaded, with which core the NGX wrapper loaded and why, not only after the game started DLSS. A game whose last
+  run never started DLSS is marked so, and one whose NGX core could not be loaded says why. After DLSS starts, the
+  list of DLSS files it loaded replaces it as before.
+- Diagnose and `doctor` check each Neural Forge Proton copy's NGX wrapper: that it is there and is the file Neural
+  Forge put there, that the copy's `proton` script sets the DLL overrides it needs, and that the copy's Wine version is
+  one Neural Forge was checked with. A wrapper file that was replaced is put back when Neural Forge starts.
+- A core named by `NEURAL_FORGE_NGX_CORE` whose path lacks a lower-case `nvngx.dll` is now warned about in the NGX
+  log, the trace and Diagnose: NVIDIA's DLSS files refuse calls from it, so DLSS silently never started.
+- With `XDG_STATE_HOME` set, the NGX wrapper now writes that record where Neural Forge reads it (it used to write it
+  under your home's `.local/state`, so Diagnose showed nothing).
+- New `neural-forge-cli ngx-audit` checks the NVIDIA driver's NGX core for Proton against what the NGX wrapper was
+  built for: its functions and their numbers, the ones the wrapper hooks, which ones find their caller's folder from
+  their return address (read from the core's code), and that DLSS's own files still refuse callers outside
+  `nvngx.dll`. Run it after a driver update: any difference is listed and it exits 1.
+
+## 4.6.1 — 2026-11-19
+
+**The NGX wrapper runs NVIDIA's core from where Proton puts it (Indiana Jones and the Great Circle)**
+
+- Neural Forge's Proton copies now run NVIDIA's NGX core from a copy in the game's prefix
+  (`system32\neural-forge\_nvngx.dll`), as Proton's own setup does, instead of straight from the driver's folder.
+  NGX treats the folder its core runs from as its own, and the driver's folder holds NVIDIA's own Frame Generation
+  and Ray Reconstruction files; Indiana Jones and the Great Circle crashed about 5 seconds in only when the core ran
+  from there. The copy is made on the game's first start and refreshed after a driver update, Neural Forge adds what
+  your existing Proton copies need when it starts, and `uninstall --purge` removes the copies.
+- `NEURAL_FORGE_NGX_TRACE` no longer changes what NGX finds: the calls in which NGX looks at which game module
+  called it are now traced on entry only, so a traced run behaves like an untraced one.
+- `NEURAL_FORGE_NGX_CORE` takes a normal Linux path too. The user guide also shows how to turn on NVIDIA's own NGX
+  log (`__NGX_LOG_LEVEL=2`), which says which DLSS files NGX loaded and why a feature is not supported.
+
 ## 4.6.0 — 2026-11-19
 
 **10-bit SDR games get the model, and a trace for games that stall with the NGX wrapper**
