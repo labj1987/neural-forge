@@ -1,5 +1,5 @@
 //! Downloads the pinned tools the native backend (crates/native) builds with into tools/native/ (git-ignored):
-//!   glslang 16.6.0 (Linux x86_64 release binary), Vulkan-Headers vulkan-sdk-1.4.363.0 and volk vulkan-sdk-1.4.363.0.
+//!   glslang 16.7.0 (Linux x86_64 release binary), Vulkan-Headers vulkan-sdk-1.4.363.0 and volk vulkan-sdk-1.4.363.0.
 //! Vulkan-Headers and volk are pinned to the same Vulkan SDK release (vulkan-sdk-* tags, not Khronos's weekly
 //! spec-update tags), so the headers and the loader always come from one SDK.
 //! The network's own source is in the repository (third_party/opendlss-nr). Every archive is checked against
@@ -20,7 +20,7 @@ use crate::sh::{self, Fail, Res};
 
 /// name | url | sha256 | file that must exist after unpacking (relative to tools/native/<name>)
 const PINS: &[&str] = &[
-    "glslang|https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz|2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce|bin/glslang",
+    "glslang|https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.tar.gz|d0b5b4e5c49555481787cbe609dc1852e5b3c2c077d2ff2c1c1286f2d8697b9c|bin/glslang",
     "Vulkan-Headers|https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz|4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e|include/vulkan/vulkan_core.h",
     "volk|https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz|1547d8d74395d4048fb3f4a6313da56db626e89b55db238d0d7e8944c8a645f3|volk.c",
 ];

@@ -18,6 +18,7 @@ unsound = "all"
 # not vulnerabilities; none can be updated away while the toolkit asks for them. Re-check each at a toolkit bump.
 ignore = [
     { id = "RUSTSEC-2026-0649", reason = "serde_json RawValue-from-Map validation skip: only fixed in 1.0.157, which the 3-day publish-age rule admits on 2026-12-10; Neural Forge parses only its own config and cache JSON. Remove when bumping to 1.0.157" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json bool map-key error message may be non-UTF-8: fixed in 1.0.156, admitted by the publish-age rule on 2026-12-09; no untrusted JSON is parsed. Remove when bumping to 1.0.157" },
     { id = "RUSTSEC-2026-0650", reason = "serde_json stack overflow on hostile deeply nested input: only fixed in 1.0.157, admitted by the publish-age rule on 2026-12-10; no untrusted JSON is parsed. Remove when bumping to 1.0.157" },
     { id = "RUSTSEC-2024-0384", reason = "instant (a clock shim): unmaintained, no known flaw; pulled in by the toolkit's dependencies" },
     { id = "RUSTSEC-2024-0436", reason = "paste (a proc macro, runs only in the compiler): archived by its author, no known flaw" },
