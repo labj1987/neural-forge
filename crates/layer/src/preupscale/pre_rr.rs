@@ -451,8 +451,13 @@ impl Gpu {
         physical_device: vk::PhysicalDevice,
         hdr_set_layout: vk::DescriptorSetLayout,
     ) -> Option<()> {
-        let binding =
-            |n: u32| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE);
+        let binding = |n: u32| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(n)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
         let bindings = [binding(0), binding(1), binding(2)];
         let bytes = u64::from(self.extent.0) * u64::from(self.extent.1) * 4;
         // SAFETY: forwarded.
@@ -460,13 +465,16 @@ impl Gpu {
             self.set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
             let layouts = [hdr_set_layout, self.set_layout];
             let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(std::mem::size_of::<GainPush>() as u32);
-            self.pipeline_layout =
-                device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(std::slice::from_ref(&push)), None).ok()?;
+            self.pipeline_layout = device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(std::slice::from_ref(&push)), None)
+                .ok()?;
             self.pipeline = super::hdr::compute_pipeline(device, self.pipeline_layout, GAIN_SPV)?;
             let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 }];
             self.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
             self.set = device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(std::slice::from_ref(&self.set_layout)))
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(std::slice::from_ref(&self.set_layout)),
+                )
                 .ok()?
                 .first()
                 .copied()?;
@@ -479,7 +487,9 @@ impl Gpu {
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
                 .zip(0u32..)
-                .map(|(info, n)| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info))
+                .map(|(info, n)| {
+                    vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info)
+                })
                 .collect();
             device.update_descriptor_sets(&writes, &[]);
         }
@@ -507,7 +517,15 @@ impl Gpu {
     ///
     /// # Safety
     /// `cmd` is recording; the HDR pass's set holds this hold's colour view, encoded picture and answer.
-    pub(crate) unsafe fn record(&self, device: &ash::Device, cmd: vk::CommandBuffer, hdr_set: vk::DescriptorSet, push: super::hdr::HdrPush, identification: u64, cut: bool) {
+    pub(crate) unsafe fn record(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        hdr_set: vk::DescriptorSet,
+        push: super::hdr::HdrPush,
+        identification: u64,
+        cut: bool,
+    ) {
         let flip = self.flip.get();
         let keep = self.next_keep(identification, cut);
         let between = vk::MemoryBarrier::default()
@@ -524,7 +542,15 @@ impl Gpu {
                 let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<GainPush>());
                 device.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
                 if stage == 1 {
-                    device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[between], &[], &[]);
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[between],
+                        &[],
+                        &[],
+                    );
                 }
                 device.cmd_dispatch(cmd, groups.0, groups.1, 1);
             }
@@ -556,7 +582,6 @@ pub(crate) fn status_suffix(pre_rr: bool) -> &'static str {
         ""
     }
 }
-
 
 #[cfg(test)]
 mod tests {
