@@ -724,6 +724,9 @@ pub(crate) struct Inputs {
     /// DLSS's exposure input (`ExposureTexture`), which the HDR encode multiplies in; `None` when the game gives DLSS
     /// none (the exposure is measured from the frame then).
     pub exposure_input: Option<(vk::Image, ImageDesc)>,
+    /// Ray Reconstruction's inputs, identified because `NEURAL_FORGE_PRE_RR=1` ([`pre_rr`]): a hold of them applies the
+    /// gain in place of the network's answer. `false` for Super Resolution's (every identification without the switch).
+    pub pre_rr: bool,
 }
 
 /// The motion-vector formats the hold inside DLSS's buffer copies into its RG16F staging image: RG16F as it is,
@@ -1247,8 +1250,9 @@ pub(crate) struct LaunchRefs {
 
 impl LaunchRefs {
     /// The buffer's Super Resolution evaluate, if it carries one: the hold point before the upscaler.
+    /// With `NEURAL_FORGE_PRE_RR=1`, Ray Reconstruction's evaluate is that hold point too ([`pre_rr::holds_before`]).
     pub(crate) fn sr(&self) -> Option<crate::ngx_ring::Record> {
-        self.ngx.filter(|r| !r.is_rr())
+        self.ngx.filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr()))
     }
 }
 
@@ -1595,6 +1599,8 @@ pub(crate) struct InlinePoint {
     /// copy): at the colour input's extent, in a layout [`depth_copy_layout`] takes.
     pub depth_input: Option<Aux>,
     pub identification: u64,
+    /// A hold before Ray Reconstruction ([`Inputs::pre_rr`]).
+    pub pre_rr: bool,
     pub hazard: Hazard,
     /// The stage this hold runs at and which passes ([`placement::Hold`]).
     pub hold: placement::Hold,
@@ -1771,6 +1777,12 @@ impl Tracker {
         self.rr
     }
 
+    /// Ray Reconstruction's inputs are identified for a hold before it (`NEURAL_FORGE_PRE_RR=1`, [`Inputs::pre_rr`]):
+    /// the placements then treat it as Super Resolution (passes before the upscaler).
+    fn held_before_rr(&self) -> bool {
+        self.inputs.is_some_and(|i| i.pre_rr)
+    }
+
     /// [`Self::launch_kernel`] without the kernel (its name unknown).
     #[cfg(test)]
     pub(crate) fn launch(&mut self, command_buffer: vk::CommandBuffer, params: Option<&[u8]>) {
@@ -1852,12 +1864,12 @@ impl Tracker {
         // The last write of DLSS's output as many as the evaluates before wrote it in.
         if let Some(o) = write.filter(|o| self.dlss_output.is_some_and(|l| same_output(&l, o, &self.images))) {
             let frame = self.frame();
-            let plan = placement::current(placement::Frame { rr: o.rr || frame.rr, ..frame });
+            let plan = placement::current(placement::Frame { rr: (o.rr && !self.held_before_rr()) || frame.rr, ..frame });
             if plan.has(placement::Stage::Upscaled) {
                 self.after_at = Some((command_buffer, o, plan));
             }
         }
-        self.inline_at = joined.filter(|r| !r.is_rr()).map(|r| (command_buffer, r));
+        self.inline_at = joined.filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr())).map(|r| (command_buffer, r));
         if crate::probe_ngx::enabled() {
             self.probe_layout(function, bytes, open.map(|r| r.colour));
         }
@@ -2070,6 +2082,7 @@ impl Tracker {
             mv_units: record.mv_units(),
             depth_input,
             identification: self.generation,
+            pre_rr: identified.pre_rr,
             hazard,
             hold: placement::Hold::ALL_BEFORE,
             guessed,
@@ -2080,7 +2093,36 @@ impl Tracker {
     /// created on this device; its exposure image where it names one the layer saw created.
     fn inputs_of(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
         let get = |i: vk::Image| (i != vk::Image::null()).then(|| self.images.get(&i).map(|d| (i, *d))).flatten();
-        Some(Inputs { colour: get(record.colour)?, depth: get(record.depth)?, mvec: get(record.mvec)?, exposure_input: get(record.exposure) })
+        Some(Inputs { colour: get(record.colour)?, depth: get(record.depth)?, mvec: get(record.mvec)?, exposure_input: get(record.exposure), pre_rr: false })
+    }
+
+    /// Ray Reconstruction's inputs as `record` names them, for a hold before it (`NEURAL_FORGE_PRE_RR=1`): as
+    /// [`Self::inputs_of`], but where NGX names no motion vectors (or ones this device did not see created) they are
+    /// picked from the images the evaluate's launches named, in the order they named them ([`pre_rr::motion_vectors`],
+    /// logged once). `None` without motion vectors: Ray Reconstruction is then not held, as without the switch.
+    fn rr_inputs_of(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
+        let get = |i: vk::Image| (i != vk::Image::null()).then(|| self.images.get(&i).map(|d| (i, *d))).flatten();
+        let colour = get(record.colour)?;
+        let depth = get(record.depth)?;
+        let named: Vec<pre_rr::Candidate> = self
+            .launch
+            .values()
+            .find(|l| l.ngx.is_some_and(|n| n.seq == record.seq))
+            .map(|l| {
+                l.images
+                    .iter()
+                    .filter_map(|&image| {
+                        self.images.get(&image).map(|d| pre_rr::Candidate { image, format: d.format, extent: (d.width, d.height), usage: d.usage })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let named_mvec = get(record.mvec).map_or(vk::Image::null(), |m| m.0);
+        let picked = pre_rr::motion_vectors(named_mvec, colour.0, (colour.1.width, colour.1.height), &named)?;
+        if let Some(line) = pre_rr::pick_line(Some(picked)) {
+            crate::log!("{line}");
+        }
+        Some(Inputs { colour, depth, mvec: get(picked.0)?, exposure_input: get(record.exposure), pre_rr: true })
     }
 
     /// `image`'s layout at this point of `cb` and whether `cb` set it: the buffer's own last barrier on it,
@@ -2214,7 +2256,7 @@ impl Tracker {
 
     fn frame_at(&self, now: Instant) -> placement::Frame {
         let refused = self.after_refused.is_some_and(|(o, until)| Some(o) == self.dlss_output && now < until);
-        placement::Frame { rr: self.rr_running(), output: self.dlss_output.is_some() && !refused, hook: true }
+        placement::Frame { rr: self.rr_running() && !self.held_before_rr(), output: self.dlss_output.is_some() && !refused, hook: true }
     }
 
     /// DLSS's output size, once its output is learnt.
@@ -2351,6 +2393,7 @@ impl Tracker {
             depth_input: None,
             // Its own identification: the output image's handle with the top bit set (never an input's).
             identification: o.image.as_raw() | (1 << 63),
+            pre_rr: false,
             hazard: Hazard::NotSplittable,
             hold: placement::Hold::of(plan, placement::Stage::Upscaled, render, (desc.width, desc.height)),
             guessed,
@@ -2667,10 +2710,16 @@ impl Tracker {
     pub(crate) fn refresh(&mut self) -> Option<String> {
         let record = crate::ngx_ring::newest(|i| self.images.contains_key(&i));
         let rr = record.is_some_and(|r| r.is_rr());
-        if rr {
+        // Ray Reconstruction's evaluate is held only with `NEURAL_FORGE_PRE_RR=1` (`pre_rr::holds_before`; without it,
+        // exactly the rule before the switch existed).
+        let inputs = record
+            .filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr()))
+            .and_then(|r| if r.is_rr() { self.rr_inputs_of(&r) } else { self.inputs_of(&r) });
+        // Held before it, Ray Reconstruction counts as Super Resolution does: the post path and the placements see
+        // a hold before the upscaler.
+        if rr && !inputs.is_some_and(|i| i.pre_rr) {
             note_ray_reconstruction();
         }
-        let inputs = record.filter(|r| !r.is_rr()).and_then(|r| self.inputs_of(&r));
         let key = inputs.map(|i| (ColourWatch::of(&i.colour.1), ColourWatch::of(&i.mvec.1), i.exposure_input.map(|e| ColourWatch::of(&e.1))));
         // Back to images identified before (a rotation): the same identification, its tracking kept. Only while the
         // colour shape watched is that key's: a switch back to an earlier shape (a DLSS mode or resolution changed and
@@ -2699,7 +2748,7 @@ impl Tracker {
         }
         let line = match (inputs, record) {
             (Some(i), _) => format!(
-                "colour input: image {} ({}x{} {:?} {:?}), depth {} {:?}, motion vectors {} {:?}, exposure input {}; from NGX's record of DLSS's evaluate",
+                "colour input: image {} ({}x{} {:?} {:?}), depth {} {:?}, motion vectors {} {:?}, exposure input {}; from NGX's record of DLSS's evaluate{}",
                 hex(i.colour.0),
                 i.colour.1.width,
                 i.colour.1.height,
@@ -2710,6 +2759,7 @@ impl Tracker {
                 hex(i.mvec.0),
                 i.mvec.1.format,
                 i.exposure_input.map_or_else(|| "none (the game gives DLSS none; measured from the frame)".to_string(), |(image, _)| hex(image)),
+                if i.pre_rr { " (Ray Reconstruction's, held before it: NEURAL_FORGE_PRE_RR=1, experimental)" } else { "" },
             ),
             (None, Some(_)) if rr => {
                 "no DLSS input: DLSS Ray Reconstruction runs (NGX's record): its input is the noisy ray-traced frame with its guide buffers, so the model can't run before it; nothing is held, the model runs after the upscaler".to_string()
@@ -4570,6 +4620,9 @@ pub(crate) struct Target {
     /// Which identification of DLSS's inputs this hold works on ([`Scan::identification`]): the
     /// auto-exposure starts its adaptation afresh when it changes.
     pub identification: u64,
+    /// A hold before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`, [`Inputs::pre_rr`]): its write-back applies the gain
+    /// ([`pre_rr`]) instead of writing the network's answer, and the edit cache refreshes on every hold.
+    pub pre_rr: bool,
 }
 
 impl Target {
@@ -4655,6 +4708,8 @@ pub(crate) enum Which {
 /// What a hold did.
 #[derive(Debug, Default)]
 pub(crate) struct HoldResult {
+    /// The hold was before Ray Reconstruction and its write-back applied the gain ([`pre_rr`]).
+    pub pre_rr: bool,
     /// The capture batch was submitted, so the moved waits were consumed by it.
     pub waits_consumed: bool,
     /// The write-back was submitted.
@@ -5111,7 +5166,7 @@ unsafe fn record_writeback(
             timer.record_start(device, cmd);
         }
         match hdr {
-            Some(pass) => pass.record_decode(device, cmd, source, target.paper_white, edit_capture),
+            Some(pass) => pass.record_decode(device, cmd, source, target.paper_white, edit_capture, target.pre_rr.then_some(target.identification)),
             None => device.cmd_copy_buffer_to_image(cmd, source, target.colour, vk::ImageLayout::GENERAL, &[writeback_region(target.width, target.height)]),
         }
         if let Some(c) = cache {
@@ -8638,6 +8693,7 @@ mod tests {
             mv_units: None,
             depth_input: None,
             identification: 1,
+            pre_rr: false,
             hazard: Hazard::MemoryBarrier,
             hold: placement::Hold::ALL_BEFORE,
             guessed: Guessed::default(),
@@ -10769,6 +10825,7 @@ mod tests {
                 exposure_input: exposure_aux(exposure),
                 paper_white: white,
                 lift_exposure: false,
+                pre_rr: false,
                 pre_exposed: false,
                 identification: 1,
             };
@@ -10928,6 +10985,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -11032,7 +11090,7 @@ mod tests {
                     &[],
                     &[],
                 );
-                pass.record_decode(d, cmd, source.buffer, white, None);
+                pass.record_decode(d, cmd, source.buffer, white, None, None);
             });
             (gpu.read(image, w, h), gpu.read(pass.encoded_image(), pw, ph))
         };
@@ -11139,7 +11197,7 @@ mod tests {
                     &[],
                     &[],
                 );
-                pass.record_decode(d, cmd, source.buffer, white, None);
+                pass.record_decode(d, cmd, source.buffer, white, None, None);
             });
             (gpu.read(image, w, h), gpu.read(pass.encoded_image(), pw, ph))
         };
@@ -11348,6 +11406,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification,
         };
@@ -11475,6 +11534,7 @@ mod tests {
                 exposure_input: exposure_aux(exposure),
                 paper_white: hdr::DEFAULT_PAPER_WHITE,
                 lift_exposure: true,
+                pre_rr: false,
                 pre_exposed: false,
                 identification: identification as u64 + 1,
             };
@@ -11507,6 +11567,7 @@ mod tests {
             exposure_input: exposure_aux(zero),
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: true,
+            pre_rr: false,
             pre_exposed: false,
             identification: 9,
         };
@@ -11575,6 +11636,7 @@ mod tests {
                     exposure_input: exposure_aux(exposure).filter(|_| session.game_exposure_trusted(identification)),
                     paper_white: white,
                     lift_exposure: false,
+                    pre_rr: false,
                     pre_exposed: session.pre_exposed_measured(identification),
                     identification,
                 };
@@ -11891,6 +11953,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -12048,6 +12111,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -12234,6 +12298,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };

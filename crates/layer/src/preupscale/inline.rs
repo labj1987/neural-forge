@@ -2217,6 +2217,7 @@ mod tests {
                 exposure_input: aux(self.exposure, vk::Format::R16_SFLOAT),
                 paper_white: 2.5,
                 lift_exposure: false,
+                pre_rr: false,
                 pre_exposed: false,
                 identification: 1,
             };
@@ -2282,6 +2283,7 @@ mod tests {
                 mv_units: None,
                 depth_input: None,
                 identification: 1,
+                pre_rr: false,
                 hazard: Hazard::MemoryBarrier,
                 hold: crate::preupscale::placement::Hold::ALL_BEFORE,
                 guessed: self.guessed,
@@ -2321,6 +2323,7 @@ mod tests {
                     exposure_input: ctx.point.exposure_input,
                     paper_white: 2.5,
                     lift_exposure: false,
+                    pre_rr: false,
                     pre_exposed: false,
                     identification: 1,
                 };

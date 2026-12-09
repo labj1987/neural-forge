@@ -4187,7 +4187,7 @@ fn fake_chain_timeout(frames: u64) -> Option<(u32, String)> {
 /// What the Status tab says about the native backend after a hold: running, or why not.
 pub(crate) fn status(result: &super::HoldResult, loader: &Loader) -> String {
     if result.evaluated {
-        return running_line(loader.guard_note().as_deref(), result.after_dlss_on_game_gpu);
+        return running_line(loader.guard_note().as_deref(), result.after_dlss_on_game_gpu) + super::pre_rr::status_suffix(result.pre_rr);
     }
     match (loader.failed(), result.miss) {
         (Some(why), _) => format!("native network not running: {why}"),
@@ -4594,6 +4594,16 @@ unsafe fn native_hold(
             pass.auto_for(target.identification);
         }
     }
+    // Before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`): the gain's apply, built once; without it the write-back
+    // decodes as for Super Resolution (said once).
+    if target.pre_rr {
+        // SAFETY: `device` is live.
+        result.pre_rr = unsafe { pass.ensure_pre_rr(device, instance, physical_device) };
+        if !result.pre_rr {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::log!("[preupscale] the apply before Ray Reconstruction could not be built; its holds write the network's answer back"));
+        }
+    }
     if source == super::ExposureSource::Game {
         result.previous_exposure = previous_exposure;
     }
@@ -4879,7 +4889,9 @@ unsafe fn native_hold(
             depth: depth.is_some(),
             // Offloaded, the network's history is the other device's: the stored edit is one hold old at most.
             history_ok: history_ok || offloaded,
-            armed: arm.is_some(),
+            // A hold before Ray Reconstruction refreshes every time: the edit the cache carries is the answer's,
+            // and that hold applies a gain instead (`pre_rr`).
+            armed: arm.is_some() || target.pre_rr,
             debug_mask: ask.debug_mask,
             generation,
         };
@@ -7773,6 +7785,7 @@ mod tests {
             exposure_input: None,
             paper_white: 2.5,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };

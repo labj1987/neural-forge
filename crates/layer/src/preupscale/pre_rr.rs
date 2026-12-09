@@ -1,7 +1,8 @@
 //! The model before DLSS Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`, issue #63): opt-in, experimental, off by
-//! default. This is the mode's logic, kept apart from the hold so it can be tested without a GPU; the hold before Ray
-//! Reconstruction and the GPU side of the apply are not wired yet (docs/PRE_UPSCALER_DESIGN.md, "Before Ray
-//! Reconstruction (opt-in)"), so nothing here changes a frame today.
+//! default (docs/PRE_UPSCALER_DESIGN.md, "Before Ray Reconstruction (opt-in)"). The mode's logic is here, apart from
+//! the hold so it can be tested without a GPU, with its GPU apply ([`Gpu`], `shaders/preupscale_rr_gain.comp`); the
+//! tracker holds Ray Reconstruction's evaluate when the switch is on (`Tracker::refresh`), and the hold's write-back
+//! multiplies the gain onto RR's colour input in place of the network's answer (`hdr::HdrPass::record_decode`).
 //!
 //! By default nothing is held before Ray Reconstruction (NGX's feature 13): its colour input is the noisy ray-traced
 //! light, and an edit made on it the way Super Resolution's input is edited flickers (each frame the network answers
@@ -28,7 +29,7 @@
 //! With the switch off the hold follows today's rule (Super Resolution only, [`holds_before`]); with it on and no Ray
 //! Reconstruction running the mode does nothing ([`active`]).
 
-// Nothing outside this module calls into it until the hold before Ray Reconstruction is wired (see above).
+// [`frame_gains`] (with [`reproject`]) is the GPU apply's CPU reference, called by the tests only.
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +59,24 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own switch (each test runs on its own thread): `None` reads [`ENV`].
+    static TEST_SWITCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this test thread's switch ([`switch`]).
+#[cfg(test)]
+pub(crate) fn set_test_switch(on: bool) {
+    TEST_SWITCH.with(|s| s.set(Some(on)));
+}
+
 /// This process's switch ([`parse`]); off when the value is not `0` or `1`. Logged once when set.
 pub(crate) fn switch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SWITCH.with(std::cell::Cell::get) {
+        return on;
+    }
     static SWITCH: LazyLock<bool> = LazyLock::new(|| match parse(neural_forge_protocol::env::var(ENV).as_deref()) {
         Ok(true) => {
             crate::log!("[preupscale] {ENV}=1: the model before Ray Reconstruction (experimental) where Ray Reconstruction runs");
@@ -354,6 +371,192 @@ pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
     }
     (gains, kept)
 }
+
+/// `shaders/preupscale_rr_gain.comp`.
+const GAIN_SPV: &[u8] = include_bytes!("../../shaders/preupscale_rr_gain.spv");
+
+/// The gain shader's push constants: the decode's ([`super::hdr::HdrPush`]) and then its own (append only, here and in
+/// the shader's `Params`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GainPush {
+    pub hdr: super::hdr::HdrPush,
+    /// 0: the gains and the next history; 1: the apply.
+    pub stage: u32,
+    /// 0: read history A, write B; 1: the other way.
+    pub flip: u32,
+    /// How much of the history is kept ([`keep`]; 0: none).
+    pub keep: f32,
+    pub unused: u32,
+}
+
+/// The GPU apply of a hold before Ray Reconstruction, for one extent (the HDR pass's): the gain pipeline, its set (the
+/// Ray Reconstruction slot's two history buffers and the gain buffer; the decode's set is bound beside it) and the
+/// slot's [`Histories`]. Separate from everything the Super Resolution holds keep: nothing here is read by them.
+pub(crate) struct Gpu {
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    history: [Option<super::hdr::DeviceBuffer>; 2],
+    gain: Option<super::hdr::DeviceBuffer>,
+    extent: (u32, u32),
+    /// Which history buffer the next frame reads ([`GainPush::flip`]).
+    flip: std::cell::Cell<u32>,
+    histories: std::cell::RefCell<Histories>,
+}
+
+impl Gpu {
+    /// For an extent of `width` x `height`, beside the decode's set layout `hdr_set_layout`. `None` on any failure.
+    ///
+    /// # Safety
+    /// `device` is live; `hdr_set_layout` is the HDR pass's.
+    pub(crate) unsafe fn build(
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        hdr_set_layout: vk::DescriptorSetLayout,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let mut g = Self {
+            set_layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            pool: vk::DescriptorPool::null(),
+            set: vk::DescriptorSet::null(),
+            history: [None, None],
+            gain: None,
+            extent: (width, height),
+            flip: std::cell::Cell::new(0),
+            histories: std::cell::RefCell::new(Histories::default()),
+        };
+        // SAFETY: valid create infos; on a failure everything made so far is destroyed (null handles are ignored).
+        let built = unsafe { g.build_parts(device, instance, physical_device, hdr_set_layout) };
+        if built.is_none() {
+            // SAFETY: nothing of it was submitted.
+            unsafe { g.destroy(device) };
+            return None;
+        }
+        Some(g)
+    }
+
+    /// # Safety
+    /// As [`Self::build`].
+    unsafe fn build_parts(
+        &mut self,
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        hdr_set_layout: vk::DescriptorSetLayout,
+    ) -> Option<()> {
+        let binding =
+            |n: u32| vk::DescriptorSetLayoutBinding::default().binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE);
+        let bindings = [binding(0), binding(1), binding(2)];
+        let bytes = u64::from(self.extent.0) * u64::from(self.extent.1) * 4;
+        // SAFETY: forwarded.
+        unsafe {
+            self.set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
+            let layouts = [hdr_set_layout, self.set_layout];
+            let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(std::mem::size_of::<GainPush>() as u32);
+            self.pipeline_layout =
+                device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(std::slice::from_ref(&push)), None).ok()?;
+            self.pipeline = super::hdr::compute_pipeline(device, self.pipeline_layout, GAIN_SPV)?;
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 }];
+            self.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
+            self.set = device
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(std::slice::from_ref(&self.set_layout)))
+                .ok()?
+                .first()
+                .copied()?;
+            // One at a time: each is owned by `self` as soon as it exists (destroyed on a later failure).
+            self.history[0] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
+            self.history[1] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
+            self.gain = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
+            let buffer = |b: &Option<super::hdr::DeviceBuffer>| b.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+            let infos = [&self.history[0], &self.history[1], &self.gain].map(|b| [vk::DescriptorBufferInfo { buffer: buffer(b), offset: 0, range: bytes }]);
+            let writes: Vec<vk::WriteDescriptorSet> = infos
+                .iter()
+                .zip(0u32..)
+                .map(|(info, n)| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(info))
+                .collect();
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        Some(())
+    }
+
+    /// Whether this was built for `width` x `height`.
+    pub(crate) fn matches(&self, width: u32, height: u32) -> bool {
+        self.extent == (width, height)
+    }
+
+    /// The slot's frame for the hold of `identification` (a new identification starts the history again, as a
+    /// recreated swapchain), with a scene `cut`: how much of the history this frame keeps. Without motion vectors on
+    /// the GPU side yet, the history stays in place ([`KEEP_IN_PLACE`]).
+    fn next_keep(&self, identification: u64, cut: bool) -> f32 {
+        let key = HistoryKey { feature: Feature::RayReconstruction, extent: self.extent };
+        let (slot, _) = self.histories.borrow_mut().frame(key, identification, cut);
+        keep(slot.frames > 0, false)
+    }
+
+    /// Records the apply in place of the decode, after the answer's copy into the HDR pass's answer image: the gains
+    /// and the next history over the extent, a barrier, the gain multiplied onto the colour input. `hdr_set` is the
+    /// HDR pass's set (bound as set 0), `push` its push constants for this hold. The caller closes with a
+    /// `COMPUTE_SHADER/SHADER_WRITE` barrier as after the decode.
+    ///
+    /// # Safety
+    /// `cmd` is recording; the HDR pass's set holds this hold's colour view, encoded picture and answer.
+    pub(crate) unsafe fn record(&self, device: &ash::Device, cmd: vk::CommandBuffer, hdr_set: vk::DescriptorSet, push: super::hdr::HdrPush, identification: u64, cut: bool) {
+        let flip = self.flip.get();
+        let keep = self.next_keep(identification, cut);
+        let between = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        let groups = (self.extent.0.div_ceil(8), self.extent.1.div_ceil(8));
+        // SAFETY: forwarded; the pipeline, layout and sets are live.
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[hdr_set, self.set], &[]);
+            for stage in 0..2u32 {
+                let p = GainPush { hdr: push, stage, flip, keep, unused: 0 };
+                // SAFETY: `GainPush` is `repr(C)`, plain data; read as bytes for its own size.
+                let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<GainPush>());
+                device.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+                if stage == 1 {
+                    device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[between], &[], &[]);
+                }
+                device.cmd_dispatch(cmd, groups.0, groups.1, 1);
+            }
+        }
+        self.flip.set(1 - flip);
+    }
+
+    /// # Safety
+    /// Nothing submitted may still use it.
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        // SAFETY: forwarded; destroying the pool frees the set; null handles are ignored.
+        unsafe {
+            for b in self.history.iter().chain(std::iter::once(&self.gain)).flatten() {
+                b.destroy(device);
+            }
+            device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// The Status tab's suffix for a hold whose network ran, when the hold was before Ray Reconstruction (`pre_rr`).
+pub(crate) fn status_suffix(pre_rr: bool) -> &'static str {
+    if pre_rr {
+        "; before Ray Reconstruction (experimental, NEURAL_FORGE_PRE_RR=1: a brightness gain on its input)"
+    } else {
+        ""
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
