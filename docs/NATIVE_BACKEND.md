@@ -1789,7 +1789,7 @@ to the game's GPU and the game never waits; frames that find no slot, or are ove
 swapchain semantics and the fall-backs are in [SECOND_GPU_PRESENT_DESIGN.md](SECOND_GPU_PRESENT_DESIGN.md); the code
 is `crates/layer/src/gpu2_present.rs` and the `gpu2_*` parts of `device.rs`.
 
-## Finished-frame pacing: the relay and the wait on the GPU (4.4.0, 2026-11-13)
+## Finished-frame pacing: the relay and the wait on the GPU (4.7.0, 2026-11-13)
 
 `composition::pace`, `capture::paced_present`, `GpuCompose::send_delayed`, `native_post`'s `Export`. The delayed
 present above makes three waits on the game's thread: (a) for the capture of its frame to finish on the game's GPU
@@ -1971,8 +1971,8 @@ the runner records the copies between the passes every frame as the split hold d
 `record_copies`, with the pass feedback) and submits `X`, pass 2, `Y` and each further pass, `R` between pass 1 and
 the answer's copy out (`NativePass::later_sequence`; the test `the_other_gpus_later_passes_match_the_split_holds`
 compares its answer with the split hold's for two and three passes at a feedback of 1 and 0.5); the game's device
-builds pass 1's lanes only; the log says "all N passes of the stage run on the other GPU" once per count. Until
-4.3.0 only the stage's first pass ran there and the others were dropped (#63: three passes after DLSS took 34 ms on the
+builds pass 1's lanes only; the log says "all N passes of the stage run on the other GPU" once per count. Before
+4.7.0 only the stage's first pass ran there and the others were dropped (#63: three passes after DLSS took 34 ms on the
 other device, as one does). One `HoldSide` (exchange, worker, runner, loader) per hold
 resources: a change of render extent loads the network again on the other device.
 
@@ -2085,7 +2085,7 @@ GTA V note: its `settings.xml` names the CPU (`CPUDescription`); with another CP
 graphics setting at each launch (DLSS and frame generation off, so no DLSS evaluate and no hold). The runs above set
 that line for the run only.
 
-## After DLSS on a second GPU (Ray Reconstruction, 4.3.0, 2026-11-13)
+## After DLSS on a second GPU (Ray Reconstruction, 4.7.0, 2026-11-13)
 
 With `NEURAL_FORGE_OFFLOAD_GPU` set, the hold after DLSS's output (`Stage::Upscaled`: the placement with Ray
 Reconstruction, or every pass set there) sends its frames to the offload device too, through the before-DLSS path
@@ -2111,7 +2111,7 @@ Status tab's words: "second GPU: the model runs on <gpu> after DLSS, its edit ap
   the hold for the frame's own answer idles the game's GPU for the round trip. So the edit is delayed, as before
   DLSS: no latency added, the edit one frame old on every hold.
 
-**Both holds of a frame (4.4.0).** The process has one network (`nf_native.cpp`, `g_live`) and the game's device one
+**Both holds of a frame (4.7.0).** The process has one network (`nf_native.cpp`, `g_live`) and the game's device one
 offload device. In a frame with passes before DLSS and after its output each hold has a side of its own (`HoldSide`:
 its exchange at its own size, its worker, its runner with its own regions' imports and its own pass on the other
 device), and both runners take a seat on one core there (`offload_server::Core` through `offload_pre::Seats`: the
@@ -2138,7 +2138,7 @@ hold stopped coming while the other hold's holds keep coming (the frame no longe
 3 seconds, measured against the other side's last hold and not against now, so a pause of both (a menu) releases
 neither (`Worker::touch`). The Status line names the holds served (`offload_pre::serving`): "before DLSS", "after
 DLSS", or "before and after DLSS, its edits applied one frame later"; each side's summary line has its own time on
-the other GPU. 4.3.0 kept such a frame on the game's GPU: with one hold there and one here, the hold here found the
+the other GPU. An earlier, unreleased build kept such a frame on the game's GPU: with one hold there and one here, the hold here found the
 network open elsewhere on every frame and never ran.
 
 Measured (RTX 5070 alone, `same`; Cyberpunk 2077's benchmark, Super Resolution, pass 1 before the upscaler and pass 2
@@ -2147,19 +2147,19 @@ frames a second (54 holds, about 81 fps shown); with `same` 17 (34 holds, about 
 second device for the hold before DLSS and 37.4 ms for the hold after it (39.8 ms from send to answer there: it waits
 for the other hold's frame), 600 of 600 frames answered in time and 600 of 600 holds carrying the edit at each hold in
 every summary once the network ran, no misses, video memory 10.5 of 12 GB. As everywhere on one GPU, `same` saves
-nothing; it shows that both holds are served. With every pass of each hold there (the merge of 4.3.0's fixes; same
+nothing; it shows that both holds are served. With every pass of each hold there (with the earlier build's fixes merged; same
 benchmark, 3 passes, pass 1 before the upscaler and passes 2 and 3 set to After DLSS): "after DLSS: all 2 passes of the
 stage run on the other GPU", 16.8 ms a frame there before DLSS and 54.7 ms after it (two passes at 2560x1440), 473 and
 471 of 598 frames answered in time and carried (the one GPU is saturated by the three passes and the game: the
 others go without the edit, as the budget rule says), the Status "before and after DLSS", the recording clean.
 
 **What crosses, per hold** (imported host memory on both devices): the encode and the answer at the padded output
-extent (RGBA16F) and the accumulated motion, packed to two halves a texel since 4.4.0 (below): 42.2 MB out and 28.1
+extent (RGBA16F) and the accumulated motion, packed to two halves a texel since 4.7.0 (below): 42.2 MB out and 28.1
 MB back at 2560x1440, about 100 MB and 66 MB at 3840x2160 (before DLSS at 1485x835: 19.0 MB and 9.5 MB). With the
-motion as 2 x f32 a texel (`NEURAL_FORGE_OFFLOAD_MOTION=float`, and 4.3.0): 56.3 MB, 133 MB and 23.7 MB out. The copies are recorded in DLSS's buffer,
+motion as 2 x f32 a texel (`NEURAL_FORGE_OFFLOAD_MOTION=float`, and before 4.7.0): 56.3 MB, 133 MB and 23.7 MB out. The copies are recorded in DLSS's buffer,
 so they are the game GPU's frame time: the capture went from 2.4 ms to 6.7 ms in the run below (on one shared GPU).
 
-**The motion as packed halves (4.4.0).** The accumulated field (`preupscale_cache_motion.comp`) is f32 x and y a
+**The motion as packed halves (4.7.0).** The accumulated field (`preupscale_cache_motion.comp`) is f32 x and y a
 texel in the vectors' own units, NaN where the chain leaves the frame or the hold has no vectors. A hold that sends
 its frame runs the motion pass with a fresh chain, so the field is DLSS's own vectors, which are halves (the hold's
 RG16F copy), times the vectors' scale and divided by it again: one f32 rounding step from the half it came from. The

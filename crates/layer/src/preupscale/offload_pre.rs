@@ -54,7 +54,7 @@ const PACK_ROW: u64 = 65536;
 #[cfg(test)]
 const HALF_NAN: u32 = 0x7e00_7e00;
 
-/// `NEURAL_FORGE_OFFLOAD_MOTION`: `float` sends the accumulated motion as it is (2 x f32 a texel, as 4.3.0 did);
+/// `NEURAL_FORGE_OFFLOAD_MOTION`: `float` sends the accumulated motion as it is (2 x f32 a texel, as before 4.7.0);
 /// anything else, or unset, packs it to two halves a texel (`preupscale_offload_pack.comp`), half the bytes.
 pub(crate) fn motion_packed() -> bool {
     static ON: std::sync::LazyLock<bool> =

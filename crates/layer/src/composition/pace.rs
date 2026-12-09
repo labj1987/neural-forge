@@ -118,7 +118,7 @@ pub(crate) fn take_published(channel: usize, slot: usize, req: u32) -> Option<Su
 }
 
 /// `NEURAL_FORGE_OFFLOAD_PACING`: `cpu` keeps every wait of the delayed present on the game's thread (as before
-/// 4.4.0); unset (or anything else) hands the frames to the relay and waits for each answer on the game's thread;
+/// 4.7.0); unset (or anything else) hands the frames to the relay and waits for each answer on the game's thread;
 /// `gpu` (experimental) also waits for the answer on the GPU where both devices can pass sync-fd semaphores.
 ///
 /// The GPU wait is opt-in: once the game's queue waits on the other GPU's sync fd, nothing can release it, so a hung
