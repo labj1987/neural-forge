@@ -2097,15 +2097,19 @@ impl Tracker {
     }
 
     /// The inputs of one buffer's evaluate (`record`, the scan's and the inline hold's): Super Resolution's
-    /// ([`Self::inputs_of`]); for Ray Reconstruction's (reached only with `NEURAL_FORGE_PRE_RR=1`), the identification's
-    /// where it is that evaluate's colour input held before RR ([`Self::refresh`] picked its motion vectors once, from
-    /// the launches it saw), else none: the scan and the identification never disagree on RR's motion vectors.
+    /// ([`Self::inputs_of`]). Ray Reconstruction's (reached only with `NEURAL_FORGE_PRE_RR=1`): the record's own images
+    /// where it names motion vectors and all its images were seen created on this device (a game alternating colour
+    /// inputs gets each evaluate's own depth and vectors); where it names none, the identification's where it is that
+    /// evaluate's colour input held before RR ([`Self::refresh`] picked its motion vectors once, from the launches it
+    /// saw), else none: the scan and the identification never disagree on a pick.
     fn evaluate_inputs(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
-        if record.is_rr() {
-            self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour)
-        } else {
-            self.inputs_of(record)
+        if !record.is_rr() {
+            return self.inputs_of(record);
         }
+        if record.mvec != vk::Image::null() {
+            return self.inputs_of(record).map(|i| Inputs { pre_rr: true, ..i });
+        }
+        self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour)
     }
 
     /// Ray Reconstruction's inputs as `record` names them, for a hold before it (`NEURAL_FORGE_PRE_RR=1`): as
@@ -7833,6 +7837,38 @@ mod tests {
         };
         assert_eq!(run(&[0x1100, 0x1200, 0x1800]), (Some(0x800), Some(0x800)));
         assert_eq!(run(&[0x1100, 0x1200]), (None, None));
+    }
+
+    /// Before Ray Reconstruction, a game alternating colour inputs (with their own depth and motion vectors) per
+    /// frame: each evaluate's buffer is held with the images its own record names, not the identification's.
+    #[test]
+    fn alternating_ray_reconstruction_inputs_are_each_held_with_their_own_images() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(false);
+        let rgba = vk::Format::R16G16B16A16_SFLOAT;
+        let storage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut set = gta_registered();
+        set.insert(0x110, (img(0x110), desc(1707, 960, rgba, storage)));
+        set.insert(0x310, (img(0x310), desc(1707, 960, vk::Format::R16G16_SFLOAT, vk::ImageUsageFlags::COLOR_ATTACHMENT)));
+        set.insert(0x210, (img(0x210), desc(1707, 960, vk::Format::D32_SFLOAT_S8_UINT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)));
+        let mut t = tracker_with(&set);
+        let mut records = Vec::new();
+        for frame in 0..6u64 {
+            let k = frame as usize % 2;
+            let (colour, mvec, depth) = ([0x100, 0x110][k], [0x300, 0x310][k], [0x200, 0x210][k]);
+            let mut rec = sr_record(2 * frame + 1, [colour, mvec, depth, 0x400, 0x610]);
+            rec.feature = crate::ngx_ring::FEATURE_RR;
+            records.push(rec);
+            crate::ngx_ring::inject(records.clone());
+            t.begin(cb(1));
+            t.launch(cb(1), Some(&param_block(&[colour + 0x1000, depth + 0x1000, mvec + 0x1000])));
+            records.push(crate::ngx_ring::end_of(&rec, 2 * frame + 2));
+            crate::ngx_ring::inject(records.clone());
+            let s = submit(&mut t, &[vec![cb(1)]]).0.expect("every evaluate's buffer is held");
+            let i = s.inputs.expect("its inputs");
+            assert!(i.pre_rr, "frame {frame}");
+            assert_eq!((i.colour.0.as_raw(), i.mvec.0.as_raw(), i.depth.0.as_raw()), (colour, mvec, depth), "frame {frame}: its own images");
+        }
     }
 
     /// A game handing DLSS another colour image of the same shape every frame (Remnant II, Expedition 33): every
