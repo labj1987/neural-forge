@@ -1252,7 +1252,7 @@ impl LaunchRefs {
     /// The buffer's Super Resolution evaluate, if it carries one: the hold point before the upscaler.
     /// With `NEURAL_FORGE_PRE_RR=1`, Ray Reconstruction's evaluate is that hold point too ([`pre_rr::holds_before`]).
     pub(crate) fn sr(&self) -> Option<crate::ngx_ring::Record> {
-        self.ngx.filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr()))
+        self.ngx.filter(|r| pre_rr::holds(r.is_rr()))
     }
 }
 
@@ -1869,7 +1869,7 @@ impl Tracker {
                 self.after_at = Some((command_buffer, o, plan));
             }
         }
-        self.inline_at = joined.filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr())).map(|r| (command_buffer, r));
+        self.inline_at = joined.filter(|r| pre_rr::holds(r.is_rr())).map(|r| (command_buffer, r));
         if crate::probe_ngx::enabled() {
             self.probe_layout(function, bytes, open.map(|r| r.colour));
         }
@@ -2096,11 +2096,13 @@ impl Tracker {
         Some(Inputs { colour: get(record.colour)?, depth: get(record.depth)?, mvec: get(record.mvec)?, exposure_input: get(record.exposure), pre_rr: false })
     }
 
-    /// The inputs of `record`'s evaluate: Ray Reconstruction's ([`Self::rr_inputs_of`], reached only with
-    /// `NEURAL_FORGE_PRE_RR=1`) or Super Resolution's ([`Self::inputs_of`]).
+    /// The inputs of one buffer's evaluate (`record`, the scan's and the inline hold's): Super Resolution's
+    /// ([`Self::inputs_of`]); for Ray Reconstruction's (reached only with `NEURAL_FORGE_PRE_RR=1`), the identification's
+    /// where it is that evaluate's colour input held before RR ([`Self::refresh`] picked its motion vectors once, from
+    /// the launches it saw), else none: the scan and the identification never disagree on RR's motion vectors.
     fn evaluate_inputs(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
         if record.is_rr() {
-            self.rr_inputs_of(record)
+            self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour)
         } else {
             self.inputs_of(record)
         }
@@ -2722,7 +2724,7 @@ impl Tracker {
         let rr = record.is_some_and(|r| r.is_rr());
         // Ray Reconstruction's evaluate is held only with `NEURAL_FORGE_PRE_RR=1` (`pre_rr::holds_before`; without it,
         // exactly the rule before the switch existed).
-        let inputs = record.filter(|r| pre_rr::holds_before(pre_rr::switch(), r.is_rr())).and_then(|r| self.evaluate_inputs(&r));
+        let inputs = record.filter(|r| pre_rr::holds(r.is_rr())).and_then(|r| if r.is_rr() { self.rr_inputs_of(&r) } else { self.inputs_of(&r) });
         // Held before it, Ray Reconstruction counts as Super Resolution does: the post path and the placements see
         // a hold before the upscaler.
         if rr && !inputs.is_some_and(|i| i.pre_rr) {
@@ -7792,11 +7794,12 @@ mod tests {
         assert!(on.3.is_some_and(|i| !i.pre_rr) && on.2.is_some());
     }
 
-    /// The switch off: Ray Reconstruction's evaluate is neither a hold point nor identified, whatever else is set
-    /// (the rule before the switch existed, `ray_reconstruction_is_never_identified_or_held` without the variable).
+    /// With the switch on but the network asked onto a second GPU (`NEURAL_FORGE_OFFLOAD_GPU`), a hold before Ray
+    /// Reconstruction would write nothing: RR is neither a hold point nor identified, and takes the path after it.
     #[test]
-    fn with_the_switch_off_ray_reconstruction_is_untouched() {
-        pre_rr::set_test_switch(false);
+    fn with_the_network_on_a_second_gpu_ray_reconstruction_takes_the_path_after_it() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(true);
         let mut rr = gta_record(1);
         rr.feature = crate::ngx_ring::FEATURE_RR;
         crate::ngx_ring::inject(vec![rr]);
@@ -7805,6 +7808,31 @@ mod tests {
         assert!(t.launch[&cb(1)].sr().is_none() && t.take_inline_at().is_none());
         let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
         assert!(scan.is_none() && t.inputs.is_none() && t.frame().rr);
+        // Super Resolution is held as ever.
+        assert!(pre_rr::holds(false));
+    }
+
+    /// A Ray Reconstruction record naming no motion vectors: the identification picks them from the evaluate's launch
+    /// (the first render-size RGBA16F image that is not the colour input or a render target), and the scan of the same
+    /// evaluate's buffer holds with the same pick; with no such image named, neither finds any.
+    #[test]
+    fn without_named_vectors_the_identification_and_the_scan_agree_on_the_pick() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(false);
+        let storage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut set = gta_registered();
+        set.insert(0x800, (vk::Image::from_raw(0x800), desc(1707, 960, vk::Format::R16G16B16A16_SFLOAT, storage)));
+        let run = |named: &[u64]| {
+            let mut rr = sr_record(1, [0x100, 0, 0x200, 0x400, 0x610]);
+            rr.feature = crate::ngx_ring::FEATURE_RR;
+            crate::ngx_ring::inject(vec![rr]);
+            let mut t = tracker_with(&set);
+            t.launch(cb(1), Some(&param_block(named)));
+            let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
+            (t.inputs.map(|i| i.mvec.0.as_raw()), scan.and_then(|s| s.inputs).map(|i| i.mvec.0.as_raw()))
+        };
+        assert_eq!(run(&[0x1100, 0x1200, 0x1800]), (Some(0x800), Some(0x800)));
+        assert_eq!(run(&[0x1100, 0x1200]), (None, None));
     }
 
     /// A game handing DLSS another colour image of the same shape every frame (Remnant II, Expedition 33): every
@@ -11185,7 +11213,6 @@ mod tests {
                 mvec: None,
                 mv_scale: (1.0, 1.0),
                 jitter_change: (0.0, 0.0),
-                grid_per_render: (1.0, 1.0),
             };
             let (gains, kept) = pre_rr::frame_gains(&inputs);
             let spread = gains.iter().copied().fold(f32::NEG_INFINITY, f32::max) - gains.iter().copied().fold(f32::INFINITY, f32::min);
@@ -11315,9 +11342,9 @@ mod tests {
                 std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), motion.ptr, texels * 8);
                 std::ptr::write_bytes(state.ptr, 0, 64);
                 state.ptr.add(8).cast::<u32>().write_unaligned(cut);
-                let frame = pre_rr::GainFrame { history: n > 0, mv_scale: [1.0, 1.0], jitter_change: [0.0, 0.0] };
-                let m = mv.map(|_| pre_rr::GainMotion { motion: motion.buffer, half: false, state: state.buffer, frame });
-                pass.pre_rr_gpu().expect("built").use_motion(d, m);
+                let gain = pass.pre_rr_gpu().expect("built");
+                assert!(gain.bind_pass(d, pre_rr::GainBuffers { pass: 1, motion: motion.buffer, half: false, state: state.buffer }));
+                gain.set_frame(pre_rr::GainFrame { reset: false, vectors: mv.is_some(), mv_scale: [1.0, 1.0], jitter_change: [0.0, 0.0] });
             }
             let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (1.0, 1.0), Some(3));
             let (pw, _) = padded(w, h);
@@ -11333,7 +11360,6 @@ mod tests {
                 mvec: mv.map(|_| vectors.as_slice()),
                 mv_scale: (1.0, 1.0),
                 jitter_change: (0.0, 0.0),
-                grid_per_render: (1.0, 1.0),
             };
             let (gains, kept) = pre_rr::frame_gains(&inputs);
             for y in 0..h {

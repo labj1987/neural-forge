@@ -1907,6 +1907,11 @@ mod tests {
         split: Option<Resources>,
         /// The layouts the next holds take as guessed ([`InlinePoint::guessed`]).
         pub guessed: crate::preupscale::Guessed,
+        /// The split holds are before Ray Reconstruction (`Target::pre_rr`), at the edit cache's `interval`
+        /// (2, or 1: the cache off); the last split hold's `HoldResult::pre_rr`.
+        pub pre_rr: bool,
+        pub interval: u32,
+        pub last_pre_rr: bool,
     }
 
     impl Rig {
@@ -1987,6 +1992,9 @@ mod tests {
                     inline,
                     session: Session::default(),
                     split: None,
+                    pre_rr: false,
+                    interval: 2,
+                    last_pre_rr: false,
                 };
                 let transfer = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
                 rig.colour = rig.image(vk::Format::R16G16B16A16_SFLOAT, (W, H), transfer | vk::ImageUsageFlags::STORAGE);
@@ -2190,6 +2198,7 @@ mod tests {
             // SAFETY: mapped for its size; nothing pending uses it (the queue is idle).
             unsafe { std::ptr::copy_nonoverlapping(self.head_bytes.as_ptr(), self.hosts[self.head].ptr, self.head_bytes.len()) };
             let (device, instance, physical, family, queue) = (self.device.clone(), self.instance.clone(), self.physical, self.family, self.queue);
+            let (pre_rr, ask) = (self.pre_rr, CacheAsk { interval: self.interval, ..Self::ask(hold) });
             if self.split.is_none() {
                 // SAFETY: the device is live.
                 self.split = unsafe { Resources::build_inline(&device, &instance, physical, family, W, H) };
@@ -2217,7 +2226,7 @@ mod tests {
                 exposure_input: aux(self.exposure, vk::Format::R16_SFLOAT),
                 paper_white: 2.5,
                 lift_exposure: false,
-                pre_rr: false,
+                pre_rr,
                 pre_exposed: false,
                 identification: 1,
             };
@@ -2239,13 +2248,14 @@ mod tests {
                     Passes::default(),
                     &[(W, H)],
                     None,
-                    Self::ask(hold),
+                    ask,
                     neural_forge_protocol::enums::network::FULL,
                     None,
                     Sink::Queue(&mut submit),
                 )
             };
             assert!(result.wrote_back, "the split hold of frame {f}: {result:?}");
+            self.last_pre_rr = result.pre_rr;
             // SAFETY: the test's queue.
             unsafe { device.queue_wait_idle(queue) }.unwrap();
             let k = self.host(u64::from(W * H) * 8, vk::BufferUsageFlags::TRANSFER_DST);
@@ -2420,6 +2430,63 @@ mod tests {
     /// The first texel where two RGBA16F readbacks differ, for the failure message.
     fn first_difference(a: &[u16], b: &[u16]) -> Option<(usize, f32, f32)> {
         a.iter().zip(b).position(|(x, y)| x != y).map(|i| (i, f16_to_f32(a[i]), f16_to_f32(b[i])))
+    }
+
+    /// The split hold before Ray Reconstruction (`Target::pre_rr`) through `run_native_hold`, two frames: the colour
+    /// input becomes the original times the gain `pre_rr::frame_gains` gives for the answer the decode writes (taken from
+    /// a rig with the edit cache off, whose every hold runs the network as the hold before RR does), not the answer;
+    /// frame 2 reprojects the slot's history with the frame's vectors and jitter (it differs from the reference without
+    /// history). Each step of the wiring is needed: without the edit cache's refresh frame 2 is a cached hold, without
+    /// the early history decision or the frame's motion the history stays in place.
+    #[test]
+    fn a_split_hold_before_ray_reconstruction_applies_the_gain_with_its_history() {
+        use crate::preupscale::pre_rr;
+        let Some(mut reference) = Rig::open(false) else { return };
+        let Some(mut rig) = Rig::open(false) else { return };
+        reference.interval = 1;
+        rig.pre_rr = true;
+        let mut history: Option<Vec<f32>> = None;
+        for f in 0..2u32 {
+            let decoded = reference.split_frame(f, u64::from(f) + 1, false);
+            assert!(!reference.last_pre_rr);
+            let after = rig.split_frame(f, u64::from(f) + 1, false);
+            assert!(rig.last_pre_rr, "frame {f}: the hold applied the gain");
+            let original = Rig::input(f);
+            let lum = |px: &[u16]| -> Vec<f32> { px.chunks(4).map(|t| pre_rr::luminance([f16_to_f32(t[0]), f16_to_f32(t[1]), f16_to_f32(t[2])])).collect() };
+            let (answers, proxy) = (lum(&decoded), lum(&original));
+            let v = vector_of(f);
+            let mvec = vec![(v[0], v[1]); (W * H) as usize];
+            // The jitter's change from frame 0 to 1 (`split_frame`'s jitter), previous - current.
+            let jitter = |f: u32| [0.25 * (f % 4) as f32 - 0.375, 0.125];
+            let jitter_change = if f > 0 { (jitter(f - 1)[0] - jitter(f)[0], jitter(f - 1)[1] - jitter(f)[1]) } else { (0.0, 0.0) };
+            let inputs = |history| pre_rr::FrameInputs {
+                answers: pre_rr::Grid { width: W, height: H, values: &answers },
+                proxy: pre_rr::Grid { width: W, height: H, values: &proxy },
+                history,
+                mvec: Some(&mvec),
+                mv_scale: (1.0, 1.0),
+                jitter_change,
+            };
+            let (gains, kept) = pre_rr::frame_gains(&inputs(history.as_deref()));
+            for (i, g) in gains.iter().enumerate() {
+                for c in 0..3 {
+                    let (o, got, answer) = (f16_to_f32(original[i * 4 + c]), f16_to_f32(after[i * 4 + c]), f16_to_f32(decoded[i * 4 + c]));
+                    let want = o * g;
+                    assert!(
+                        (got - want).abs() <= want.abs() * 4e-3 + 1e-5,
+                        "frame {f} texel {i} channel {c}: {got}, original {o} x gain {g} = {want} (the answer: {answer})"
+                    );
+                }
+                assert_eq!(after[i * 4 + 3], original[i * 4 + 3], "alpha untouched");
+            }
+            assert_ne!(after, decoded, "frame {f}: the gain, not the answer");
+            if f == 1 {
+                let fresh = pre_rr::frame_gains(&inputs(None)).0;
+                let apart = gains.iter().zip(&fresh).filter(|(a, b)| (*a - *b).abs() > 1e-2).count();
+                assert!(apart > 0, "frame 2 used the history: its gains differ from the reference without one");
+            }
+            history = Some(kept);
+        }
     }
 
     /// A hold recorded into DLSS's buffer runs the model's work there: frame after frame (the network on one
