@@ -2169,8 +2169,8 @@ is listed at the end.
    reprojection rule is reused (`prev = x + mv * MV.Scale + jitter[t-1] - jitter[t]`, `pre_rr::reproject`).
 2. **Its own history.** One slot per feature (`pre_rr::Histories`, keyed on feature and grid size): RR's never
    takes Super Resolution's, even at the same render size. It keeps `KEEP` = 85% of the reprojected previous
-   answer each frame and starts again on a size change, a recreated swapchain or a scene cut (the hold's existing
-   detector, `scene_cut.rs`).
+   answer each frame and starts again on a size change, a new identification of DLSS's inputs, or a reset (the
+   game's, a gap, or a scene cut: the hold's existing detector, `scene_cut.rs`).
 3. **A luminance gain on RR's input, not detail.** Per texel of the network's grid: the 3x3 mean of the answers'
    luminance, smoothed through the history, over the 3x3 mean of the proxy's luminance, clamped to 0.5..2 (1 where
    the proxy is dark or a value is not a number), multiplied onto RR's colour input before RR evaluates
@@ -2201,6 +2201,11 @@ How it is wired:
   its luminance, the 3x3 mean of the original's, the blend toward the slot's history and the gain, and writes the next
   history; stage 1 multiplies the colour input by the gain. The lavapipe test
   `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames.
+- **A second GPU.** With the network asked onto another GPU (`NEURAL_FORGE_OFFLOAD_GPU`) a hold before RR would write
+  nothing (that path's answer arrives a frame late through the edit cache), so the switch counts as off there
+  (`pre_rr::holds`, logged once) and RR takes the path after it; a hold already identified before RR is never
+  offloaded. If the apply cannot be built the hold records nothing (RR's input as it was) and the build is retried on
+  the native pass's schedule.
 - **The status.** A hold whose network ran says "before Ray Reconstruction (experimental ...)" after "native network
   running"; the identification line says the inputs are Ray Reconstruction's, held before it.
 
