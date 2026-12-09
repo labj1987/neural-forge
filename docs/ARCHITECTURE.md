@@ -213,6 +213,7 @@ be private.
 | 27 | `ngx_records` and `ngx_matched` (the NGX wrapper ring's counters) appended | 4.0.0 |
 | 28 | `second_gpu_present` (the second GPU shows the frame itself) and the layer's line about it appended | 4.7.0 |
 | 29 | `frame_width` and `frame_height` (the presented frame's own size, beside `layer_width`/`layer_height`, the raster the model is shown) appended | 4.7.0 |
+| 30 | The After DLSS / finished frame settings group (`after_passes`, `after_scale`, `after_overrides` and its values) and `settings_group` (which group the current placement uses) appended | 4.7.0 |
 
 Sources: `SHM_VERSION`'s doc comment, CHANGELOG.md, git log. Versions 9-11 all landed during
 the 2.0 work; 2.0.0 ships 11, 3.0.0 ships 15, 3.2.0 ships 16, 3.3.0 ships 17, 3.4.0 ships 18, 3.6.0 ships 19, 3.7.0 ships 20, 3.8.0 ships 21.
