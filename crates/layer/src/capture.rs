@@ -5341,22 +5341,44 @@ mod tests {
     /// picture). An answer the model was not run on (no `seq_eval`: the server's echo) leaves the frame untouched.
     #[test]
     fn an_hdr10_present_composes_the_sdr_answer_in_linear_light() {
-        ten_bit_present_composes_in_linear_light(false);
+        ten_bit_present_composes_in_linear_light(false, false);
     }
 
     /// [`an_hdr10_present_composes_the_sdr_answer_in_linear_light`] for a 10-bit SDR swapchain (#51): the words reach
     /// the model server as `SDR10_*`, and its answer to their 8-bit picture is composed back in linear light.
     #[test]
     fn a_10bit_sdr_present_composes_the_answer_in_linear_light() {
-        ten_bit_present_composes_in_linear_light(true);
+        ten_bit_present_composes_in_linear_light(true, false);
     }
 
-    fn ten_bit_present_composes_in_linear_light(srgb: bool) {
+    /// [`a_10bit_sdr_present_composes_the_answer_in_linear_light`] with the model on a second GPU: the delayed present
+    /// composes the 10-bit SDR frame's answer with the sRGB transfer (the proxy's format), never as HDR10.
+    #[test]
+    fn a_delayed_10bit_sdr_present_composes_the_answer_in_linear_light() {
+        ten_bit_present_composes_in_linear_light(true, true);
+    }
+
+    fn ten_bit_present_composes_in_linear_light(srgb: bool, offloaded: bool) {
         use crate::hdr_present::reference::{code_of, compose, compose_sdr10, pack, sdr, sdr10_8, sdr8, unpack};
         use neural_forge_protocol::enums::proxy_format::{PQ10_BGR, PQ10_RGB, SDR10_BGR, SDR10_RGB};
         let pic: fn(u32, bool) -> [u8; 3] = if srgb { sdr10_8 } else { |w, b| sdr8(w, b, 203.0) };
-        let _mode = TEST_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_entry, instance, physical_device, device, queue, queue_family)) = test_device() else { return };
+        let (_mode, _offloaded) =
+            if offloaded { (None, Some(Offloaded::on())) } else { (Some(TEST_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner())), None) };
+        // The delayed present composes on the GPU from a host-memory import of the answer region, so it needs the
+        // extension; without it the CPU pairs would not take a 10-bit frame at all.
+        let device_and_support = if offloaded {
+            test_device_with_external_memory_host().map(|(e, i, p, d, q, f, supported)| ((e, i, p, d, q, f), supported))
+        } else {
+            test_device().map(|d| (d, false))
+        };
+        let Some(((_entry, instance, physical_device, device, queue, queue_family), supported)) = device_and_support else { return };
+        if offloaded && !supported {
+            unsafe {
+                device.destroy_device(None);
+                instance.destroy_instance(None);
+            }
+            return;
+        }
         let (width, height) = (8u32, 8u32);
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -5419,6 +5441,8 @@ mod tests {
             });
             let mut pipeline: Option<CapturePipeline> = None;
             let mut direct: [Option<DirectCapture>; 2] = [None, None];
+            // The second GPU's delayed present composes on the GPU, from a host-memory import of the answer region.
+            let mut external_memory_host = supported;
             let mut gpu_compose: Option<crate::composition::gpu::GpuCompose> = None;
             let (mut original_scratch, mut model_scratch, mut answer_scratch, mut raw_answer_base, mut last_answer) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -5430,8 +5454,14 @@ mod tests {
             let mut composed = None;
             let mut presents = 0;
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && composed.is_none() && (evaluated || presents < 6) {
+            // The delayed present shows each frame one present late, so it takes several: each one is given the frame's
+            // own words again, and the last one composes the answer to the one before it.
+            let word_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            while Instant::now() < deadline && if offloaded { presents < 6 } else { composed.is_none() && (evaluated || presents < 6) } {
                 presents += 1;
+                if offloaded {
+                    upload_present_src(&device, &mem_props, queue, pool, image, width, height, &word_bytes);
+                }
                 // SAFETY: as in `synchronous_present_composites_the_same_frame_it_captured`.
                 composed = unsafe {
                     run(
@@ -5450,7 +5480,7 @@ mod tests {
                         ScratchSource::default(),
                         &mut pipeline,
                         &mut direct,
-                        &mut false,
+                        &mut external_memory_host,
                         &mut gpu_compose,
                         &mut shm,
                         &mut original_scratch,
@@ -5465,6 +5495,18 @@ mod tests {
                         &mut last_answer_encoded,
                     )
                 };
+                if offloaded {
+                    if let Some(sem) = composed.take() {
+                        let wait_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+                        let stage = vk::PipelineStageFlags::ALL_COMMANDS;
+                        let submit = vk::SubmitInfo::default().wait_semaphores(std::slice::from_ref(&sem)).wait_dst_stage_mask(std::slice::from_ref(&stage));
+                        unsafe {
+                            device.queue_submit(queue, &[submit], wait_fence).unwrap();
+                            device.wait_for_fences(&[wait_fence], true, u64::MAX).unwrap();
+                            device.destroy_fence(wait_fence, None);
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             if let Some(sem) = composed {
@@ -5486,9 +5528,11 @@ mod tests {
                 .iter()
                 .map(|&c| u32::from_le_bytes(c))
                 .collect();
+            // The delayed present's last frame is composed when it differs from the words it was given.
+            let was_composed = if offloaded { out != words } else { composed.is_some() };
             assert_eq!(seen_format.load(AtomicOrdering::Relaxed), proxy_format, "the model server is told the frame is HDR10");
             if evaluated {
-                assert!(composed.is_some(), "the HDR10 present is composed (b_low {b_low})");
+                assert!(was_composed, "the HDR10 present is composed (b_low {b_low})");
                 for (i, (&o, &w)) in out.iter().zip(&words).enumerate().filter(|&(_, (_, &w))| clear(w, b_low)) {
                     if i % 5 == 0 {
                         assert_eq!(o, w, "pixel {i}: an unchanged picture keeps the frame's word");
@@ -5502,7 +5546,7 @@ mod tests {
                     assert!(got.0.iter().zip(&unpack(w, b_low).0).all(|(g, b)| g > b), "pixel {i}: brightened");
                 }
             } else {
-                assert!(composed.is_none(), "an echo is never composed onto an HDR10 frame");
+                assert!(!was_composed, "an echo is never composed onto an HDR10 frame");
                 assert!(header.seq_req.load(AtomicOrdering::Relaxed) > 1, "the frames were sent");
                 assert_eq!(out, words, "the frame is untouched");
             }
