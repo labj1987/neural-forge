@@ -2209,13 +2209,23 @@ With the switch off, every decision and recording is the one before it existed: 
 `with_the_switch_on_and_no_ray_reconstruction_nothing_changes` (Super Resolution's identification, hold point and
 placements equal with the switch on and off), and `record_decode` with no `pre_rr` dispatches the decode as before.
 
-Still to do: (1) the gain's history is kept in place (`KEEP_IN_PLACE`): the GPU apply does not yet reproject it with the
-motion vectors (`pre_rr::reproject` is on the CPU only); binding the native pass's motion field to the gain shader would
-give the `KEEP` = 85% history the write-up asks for; (2) a scene cut and the game's reset do not yet start the slot again
-(`Gpu::next_keep` passes no cut; a new identification does); (3) the A/B against the after-RR path in Cyberpunk 2077 with
-path tracing on an NVIDIA GPU (recorded with `vw`, as every game run), which is also the first check that RR's colour
-input can be held at all (its format, usage and layout at the hold) and that RR's other guides are not mistaken for its
-motion vectors; then the README's line.
+- **The history.** The apply reprojects the slot's history with the native pass's motion field (the buffer the frame
+  shaders read: the edit cache's accumulated f32 field, or DLSS's packed halves with the cache off), its `MV.Scale` and
+  the jitter's change, as `pre_rr::reproject` (`NativePass::gain_motion`, bound by `pre_rr::Gpu::use_motion`), keeping
+  `KEEP`; without vectors it stays in place and keeps `KEEP_IN_PLACE`. The slot starts again where the network's
+  frame keeps no history (a game reset, a scene cut seen on the host, a gap: `pre_rr::frame_keep`) and, on the GPU,
+  where the scene-cut detector cut this frame (the native state's `cut` word, which `native_composite.comp` reads
+  too). Because the apply's push constants need that decision, a hold before RR decides the frame's history before
+  its write-back is recorded (the split hold decided it after); every other hold is unchanged. Tests:
+  `the_gain_before_ray_reconstruction_follows_the_motion_vectors_and_the_cut`,
+  `the_ray_reconstruction_slot_restarts_on_a_reset_or_a_cut`, and
+  `without_the_switch_the_write_back_is_the_decode_byte_for_byte` (an RR-shaped frame decoded with no hold before RR
+  is byte for byte what a pass without the apply writes).
+
+Still to do: the A/B against the after-RR path in Cyberpunk 2077 with path tracing on an NVIDIA GPU (recorded with
+`vw`, as every game run), including the cost of running the network on every frame there; it is also the first check
+that RR's colour input can be held at all (its format, usage and layout at the hold) and that RR's other guides are not
+mistaken for its motion vectors; then the README's line.
 
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 

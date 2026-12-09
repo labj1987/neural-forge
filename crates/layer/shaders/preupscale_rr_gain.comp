@@ -8,8 +8,10 @@
 // 0. Per pixel: the answer as the decode would write it (`decoded`, preupscale_decode.comp's functions, copied:
 //    keep the two the same), the minimum, maximum and mean of its luminance in the 3x3 around the pixel (the edge
 //    repeated), and the mean of the original's luminance there. The mean answer is blended toward the slot's
-//    history (clamped first to the minimum..maximum, kept `p.keep`, none when 0) and written to the other history
-//    buffer for the next frame; the gain = smoothed / original mean, within 0.5..2, 1 where the original is dark or
+//    history (clamped first to the minimum..maximum, kept `p.keep`, none when 0), read where the pixel was in the
+//    previous frame (`p.motion`: the native pass's motion field, as native_composite.comp reprojects; in place
+//    without; none off the frame, at a non-number vector, or where the scene-cut detector cut this frame), and
+//    written to the other history buffer for the next frame; the gain = smoothed / original mean, within 0.5..2, 1 where the original is dark or
 //    either is not a number, goes to `u_gain`.
 // 1. Per pixel: the colour input's rgb times its gain (alpha untouched).
 // With an unusable exposure value nothing is written (as the decode).
@@ -29,6 +31,11 @@ layout(set = 0, binding = 3, rgba16f) uniform readonly image2D u_answer;
 layout(set = 1, binding = 0, std430) buffer HistoryA { float v[]; } u_history_a;
 layout(set = 1, binding = 1, std430) buffer HistoryB { float v[]; } u_history_b;
 layout(set = 1, binding = 2, std430) buffer Gain { float g[]; } u_gain;
+// The native pass's motion field at the colour input's extent (native_composite.comp's binding 2): f32 x and y per
+// texel, or packed half2 (`p.motion` 2), in the units `p.mv_scale` turns into pixels.
+layout(set = 1, binding = 3, std430) readonly buffer Motion { uint mv[]; } u_motion;
+// The native pass's state (native_composite.comp's): `cut` is the scene-cut detector's verdict for this frame.
+layout(set = 1, binding = 4, std430) readonly buffer State { uint ok[2]; uint cut; } u_state;
 
 layout(push_constant) uniform Params {
   uvec2 size;        // the colour input's extent
@@ -39,6 +46,10 @@ layout(push_constant) uniform Params {
   uint flip;         // 0: read A, write B; 1: read B, write A
   float keep;        // how much of the history is kept (0: none)
   uint unused;
+  vec2 mv_scale;     // the motion field's units in pixels
+  vec2 jitter_change; // the jitter's change, pixels (previous - current)
+  uint motion;       // 0: no vectors (in place); 1: f32 pairs; 2: packed half2
+  uint cut_check;    // 1: u_state.cut drops the history
 } p;
 
 const float KNEE = 0.75;
@@ -179,9 +190,23 @@ void main() {
   float mean = answers / 9.0;
   float proxy = originals / 9.0;
   float smoothed = mean;
-  if (p.keep > 0.0) {
-    float h = p.flip == 0u ? u_history_a.v[at] : u_history_b.v[at];
-    if (finite(h)) {
+  bool cut = p.cut_check != 0u && u_state.cut != 0u;
+  if (p.keep > 0.0 && !cut) {
+    // pre_rr::reproject: the texel's centre plus its vector times the scale plus the jitter's change.
+    uint from = at;
+    bool inside = true;
+    if (p.motion != 0u) {
+      vec2 mv = p.motion == 2u ? unpackHalf2x16(u_motion.mv[at]) : vec2(uintBitsToFloat(u_motion.mv[2u * at]), uintBitsToFloat(u_motion.mv[2u * at + 1u]));
+      vec2 prev = vec2(xy) + 0.5 + (mv * p.mv_scale + p.jitter_change);
+      inside = finite(prev.x) && finite(prev.y);
+      if (inside) {
+        vec2 cell = floor(prev);
+        inside = all(greaterThanEqual(cell, vec2(0.0))) && all(lessThan(cell, vec2(p.size)));
+        if (inside) from = uint(cell.y) * p.size.x + uint(cell.x);
+      }
+    }
+    float h = p.flip == 0u ? u_history_a.v[from] : u_history_b.v[from];
+    if (inside && finite(h)) {
       smoothed = clamp(h, lo, hi) * p.keep + mean * (1.0 - p.keep);
     }
   }

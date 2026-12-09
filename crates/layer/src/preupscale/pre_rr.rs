@@ -388,6 +388,46 @@ pub(crate) struct GainPush {
     /// How much of the history is kept ([`keep`]; 0: none).
     pub keep: f32,
     pub unused: u32,
+    /// The motion field's units in pixels, and the jitter's change ([`GainFrame`]).
+    pub mv_scale: [f32; 2],
+    pub jitter_change: [f32; 2],
+    /// 0: no vectors (the history stays in place); 1: f32 pairs; 2: packed half2.
+    pub motion: u32,
+    /// 1: the native state's `cut` word drops the history.
+    pub cut_check: u32,
+}
+
+/// What the network's frame planned that the apply's history needs (`native::NativePass::frame_plan`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GainFrame {
+    /// The network kept its history this frame: false after a game reset, a gap, a host-side scene cut or a
+    /// rebuild, and the apply's slot starts again with it.
+    pub history: bool,
+    /// The motion field's units in pixels (`MV.Scale`), and the jitter's change (previous - current, pixels).
+    pub mv_scale: [f32; 2],
+    pub jitter_change: [f32; 2],
+}
+
+/// The native pass's motion for the apply ([`Gpu::use_motion`], `native::NativePass::gain_motion`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GainMotion {
+    /// The motion field the frame shaders read, at the colour input's extent.
+    pub motion: vk::Buffer,
+    /// It holds packed half2 (the edit cache off), else f32 pairs.
+    pub half: bool,
+    /// The native state buffer (its `cut` word, the scene-cut detector's verdict for the frame).
+    pub state: vk::Buffer,
+    pub frame: GainFrame,
+}
+
+/// How much of the slot's history a frame keeps: the slot for Ray Reconstruction at `extent` moves on a frame
+/// ([`Histories::frame`]: a new `identification` starts it again as a recreated swapchain does) and starts again where
+/// the network's frame did not keep its history (`frame.history` false: a game reset, a scene cut seen on the host, a
+/// gap); then [`keep`] with vectors when there are some (`frame` given).
+pub(crate) fn frame_keep(histories: &mut Histories, extent: (u32, u32), identification: u64, frame: Option<GainFrame>) -> f32 {
+    let reset = frame.is_some_and(|f| !f.history);
+    let (slot, _) = histories.frame(HistoryKey { feature: Feature::RayReconstruction, extent }, identification, reset);
+    keep(slot.frames > 0, frame.is_some())
 }
 
 /// The GPU apply of a hold before Ray Reconstruction, for one extent (the HDR pass's): the gain pipeline, its set (the
@@ -405,6 +445,10 @@ pub(crate) struct Gpu {
     /// Which history buffer the next frame reads ([`GainPush::flip`]).
     flip: std::cell::Cell<u32>,
     histories: std::cell::RefCell<Histories>,
+    /// The motion for the next [`Self::record`] ([`Self::use_motion`]); `None`: in place.
+    motion: std::cell::Cell<Option<GainMotion>>,
+    /// The buffers bindings 3 and 4 point at.
+    bound: std::cell::Cell<(vk::Buffer, vk::Buffer)>,
 }
 
 impl Gpu {
@@ -431,6 +475,8 @@ impl Gpu {
             extent: (width, height),
             flip: std::cell::Cell::new(0),
             histories: std::cell::RefCell::new(Histories::default()),
+            motion: std::cell::Cell::new(None),
+            bound: std::cell::Cell::new((vk::Buffer::null(), vk::Buffer::null())),
         };
         // SAFETY: valid create infos; on a failure everything made so far is destroyed (null handles are ignored).
         let built = unsafe { g.build_parts(device, instance, physical_device, hdr_set_layout) };
@@ -458,7 +504,7 @@ impl Gpu {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
-        let bindings = [binding(0), binding(1), binding(2)];
+        let bindings = [binding(0), binding(1), binding(2), binding(3), binding(4)];
         let bytes = u64::from(self.extent.0) * u64::from(self.extent.1) * 4;
         // SAFETY: forwarded.
         unsafe {
@@ -469,7 +515,7 @@ impl Gpu {
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(std::slice::from_ref(&push)), None)
                 .ok()?;
             self.pipeline = super::hdr::compute_pipeline(device, self.pipeline_layout, GAIN_SPV)?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 3 }];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 5 }];
             self.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
             self.set = device
                 .allocate_descriptor_sets(
@@ -483,7 +529,10 @@ impl Gpu {
             self.history[1] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             self.gain = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             let buffer = |b: &Option<super::hdr::DeviceBuffer>| b.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-            let infos = [&self.history[0], &self.history[1], &self.gain].map(|b| [vk::DescriptorBufferInfo { buffer: buffer(b), offset: 0, range: bytes }]);
+            // Bindings 3 and 4 point at the gain buffer until [`Self::use_motion`] binds the native pass's (never read
+            // before: the motion mode and the cut check are 0 without them).
+            let infos = [&self.history[0], &self.history[1], &self.gain, &self.gain, &self.gain]
+                .map(|b| [vk::DescriptorBufferInfo { buffer: buffer(b), offset: 0, range: vk::WHOLE_SIZE }]);
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
                 .zip(0u32..)
@@ -501,13 +550,25 @@ impl Gpu {
         self.extent == (width, height)
     }
 
-    /// The slot's frame for the hold of `identification` (a new identification starts the history again, as a
-    /// recreated swapchain), with a scene `cut`: how much of the history this frame keeps. Without motion vectors on
-    /// the GPU side yet, the history stays in place ([`KEEP_IN_PLACE`]).
-    fn next_keep(&self, identification: u64, cut: bool) -> f32 {
-        let key = HistoryKey { feature: Feature::RayReconstruction, extent: self.extent };
-        let (slot, _) = self.histories.borrow_mut().frame(key, identification, cut);
-        keep(slot.frames > 0, false)
+    /// The native pass's motion and state for the next [`Self::record`] (`None`: no vectors this hold, the history
+    /// stays in place). Points bindings 3 and 4 at its buffers when they changed (a rebuilt native pass).
+    ///
+    /// # Safety
+    /// `device` is live; the buffers are live; while the set's buffers change, no recorded use of the set may still
+    /// run (the native pass is rebuilt only once the holds recorded with it are done).
+    pub(crate) unsafe fn use_motion(&self, device: &ash::Device, motion: Option<GainMotion>) {
+        self.motion.set(motion);
+        let Some(m) = motion else { return };
+        if self.bound.get() == (m.motion, m.state) {
+            return;
+        }
+        let info = |buffer| [vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE }];
+        let (mv, st) = (info(m.motion), info(m.state));
+        let write =
+            |n: u32, i| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i);
+        // SAFETY: forwarded.
+        unsafe { device.update_descriptor_sets(&[write(3, &mv), write(4, &st)], &[]) };
+        self.bound.set((m.motion, m.state));
     }
 
     /// Records the apply in place of the decode, after the answer's copy into the HDR pass's answer image: the gains
@@ -527,7 +588,11 @@ impl Gpu {
         cut: bool,
     ) {
         let flip = self.flip.get();
-        let keep = self.next_keep(identification, cut);
+        let motion = self.motion.get();
+        let frame = motion.map(|m| GainFrame { history: m.frame.history && !cut, ..m.frame });
+        let keep = frame_keep(&mut self.histories.borrow_mut(), self.extent, identification, frame);
+        let f = frame.unwrap_or_default();
+        let mode = motion.map_or(0, |m| if m.half { 2 } else { 1 });
         let between = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
@@ -537,7 +602,17 @@ impl Gpu {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[hdr_set, self.set], &[]);
             for stage in 0..2u32 {
-                let p = GainPush { hdr: push, stage, flip, keep, unused: 0 };
+                let p = GainPush {
+                    hdr: push,
+                    stage,
+                    flip,
+                    keep,
+                    unused: 0,
+                    mv_scale: f.mv_scale,
+                    jitter_change: f.jitter_change,
+                    motion: mode,
+                    cut_check: u32::from(motion.is_some()),
+                };
                 // SAFETY: `GainPush` is `repr(C)`, plain data; read as bytes for its own size.
                 let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<GainPush>());
                 device.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
@@ -779,6 +854,23 @@ mod tests {
         let (without, with) = (swing(false), swing(true));
         assert!(without > 0.03, "{without}");
         assert!(with < without * 0.5, "{with} vs {without}");
+    }
+
+    /// The apply's slot starts again where the network's frame kept no history (a game reset, a scene cut the host saw,
+    /// a gap) and on a new identification; it keeps `KEEP` with vectors and `KEEP_IN_PLACE` without.
+    #[test]
+    fn the_ray_reconstruction_slot_restarts_on_a_reset_or_a_cut() {
+        let mut h = Histories::default();
+        let f = |history| Some(GainFrame { history, ..GainFrame::default() });
+        let size = (64, 32);
+        assert_eq!(frame_keep(&mut h, size, 1, f(true)), 0.0, "first frame: no history");
+        assert_eq!(frame_keep(&mut h, size, 1, f(true)), KEEP);
+        assert_eq!(frame_keep(&mut h, size, 1, f(false)), 0.0, "the network's history dropped (reset or cut): the slot too");
+        assert_eq!(h.get(Feature::RayReconstruction).map(|s| s.frames), Some(1));
+        assert_eq!(frame_keep(&mut h, size, 1, f(true)), KEEP);
+        assert_eq!(frame_keep(&mut h, size, 1, None), KEEP_IN_PLACE, "no vectors: in place");
+        assert_eq!(frame_keep(&mut h, size, 2, f(true)), 0.0, "a new identification");
+        assert!(h.get(Feature::SuperResolution).is_none(), "Super Resolution's slot untouched");
     }
 
     #[test]

@@ -11214,6 +11214,193 @@ mod tests {
         }
     }
 
+    /// One write-back of `answer` (padded RGBA16F halves) over `scene` in `pass` (bound to `image`), as the hold records
+    /// it (encode, then the decode or, with `pre_rr`, the apply before Ray Reconstruction); returns the colour input after.
+    #[allow(clippy::too_many_arguments)]
+    fn writeback_once(
+        gpu: &Gpu,
+        pass: &hdr::HdrPass,
+        image: vk::Image,
+        (w, h): (u32, u32),
+        scene: &[u8],
+        answer: &[u16],
+        (white, e): (f32, f32),
+        pre_rr: Option<u64>,
+    ) -> Vec<u8> {
+        let d = &gpu.device;
+        let (pw, ph) = padded(w, h);
+        let source = own_host_buffer_with(d, &gpu.instance, gpu.physical, u64::from(pw * ph) * 8, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr().cast::<u8>(), source.ptr, answer.len() * 2) };
+        gpu.upload(image, w, h, scene);
+        gpu.one_shot(|cmd| unsafe {
+            d.cmd_fill_buffer(cmd, pass.exposure_buffer(), 0, 4, u32::from(f32_to_f16(e)));
+            let open = [pass.encoded_to_general(), pass.answer_to_general()];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &open,
+            );
+            pass.record_encode(d, cmd, None, white);
+            let encoded = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[encoded],
+                &[],
+                &[],
+            );
+            pass.record_decode(d, cmd, source.buffer, white, None, pre_rr);
+        });
+        let after = gpu.read(image, w, h);
+        unsafe { source.destroy(d) };
+        after
+    }
+
+    /// The padded answer for `w` x `h`: `rgb(x, y)` at each texel, the padding repeating the edge.
+    fn padded_answer((w, h): (u32, u32), rgb: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u16> {
+        let (pw, ph) = padded(w, h);
+        let mut out = Vec::with_capacity((pw * ph * 4) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                out.extend(rgb(x.min(w - 1), y.min(h - 1)).map(f32_to_f16));
+                out.push(0x3c00);
+            }
+        }
+        out
+    }
+
+    /// The apply before Ray Reconstruction reprojects its history with the native pass's motion field: a frame shifted
+    /// one pixel right with vectors of -1 matches `pre_rr::frame_gains` with those vectors (keeping `KEEP`, the left
+    /// column off the frame keeping none); then the scene-cut detector's verdict in the native state (`cut` 1) drops
+    /// the history as the reference without one does.
+    #[test]
+    fn the_gain_before_ray_reconstruction_follows_the_motion_vectors_and_the_cut() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR motion test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (8u32, 4u32);
+        let d = &gpu.device;
+        let (image, memory) = gpu.image(w, h);
+        let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+        pass.set_transfer(hdr::LINEAR);
+        assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+        assert!(unsafe { pass.bind_colour(d, image) });
+        let texels = (w * h) as usize;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let motion = own_host_buffer_with(d, &gpu.instance, gpu.physical, texels as u64 * 8, usage).unwrap();
+        let state = own_host_buffer_with(d, &gpu.instance, gpu.physical, 64, usage).unwrap();
+        // A scene with structure along x, shifted by `shift` pixels to the right.
+        let base = |x: i64, y: u32| 0.08 + 0.07 * (((x.rem_euclid(9)) as u32 * 2 + y) % 9) as f32;
+        let scene_at = |shift: i64| move |x: u32, y: u32| [base(i64::from(x) - shift, y), base(i64::from(x) - shift, y) * 0.8, 0.3];
+        let gain_at = |shift: i64, k: f32| move |x: u32, y: u32| 0.6 + k * ((((i64::from(x) - shift).rem_euclid(5)) as u32 + y) % 4) as f32;
+        let frames: [(i64, f32, Option<f32>, u32); 3] = [(0, 0.3, None, 0), (1, 0.25, Some(-1.0), 0), (1, 0.35, Some(-1.0), 1)];
+        let mut history: Option<Vec<f32>> = None;
+        for (n, (shift, k, mv, cut)) in frames.into_iter().enumerate() {
+            let scene = frame(w, h, scene_at(shift));
+            let original = |x: u32, y: u32, c: usize| f16_to_f32(half_at(&scene, w, x, y, c));
+            let gain = gain_at(shift, k);
+            let answer = padded_answer((w, h), |x, y| [0, 1, 2].map(|c| (original(x, y, c) * gain(x, y)).min(0.7)));
+            let vectors: Vec<(f32, f32)> = vec![(mv.unwrap_or(0.0), 0.0); texels];
+            unsafe {
+                let words: Vec<f32> = vectors.iter().flat_map(|v| [v.0, v.1]).collect();
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), motion.ptr, texels * 8);
+                std::ptr::write_bytes(state.ptr, 0, 64);
+                state.ptr.add(8).cast::<u32>().write_unaligned(cut);
+                let frame = pre_rr::GainFrame { history: n > 0, mv_scale: [1.0, 1.0], jitter_change: [0.0, 0.0] };
+                let m = mv.map(|_| pre_rr::GainMotion { motion: motion.buffer, half: false, state: state.buffer, frame });
+                pass.pre_rr_gpu().expect("built").use_motion(d, m);
+            }
+            let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (1.0, 1.0), Some(3));
+            let (pw, _) = padded(w, h);
+            let grid = |px: &dyn Fn(u32, u32) -> [f32; 3]| -> Vec<f32> {
+                (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pre_rr::luminance(px(x, y))).collect()
+            };
+            let answers = grid(&|x, y| [0, 1, 2].map(|c| f16_to_f32(answer[((y * pw + x) * 4) as usize + c])));
+            let proxy = grid(&|x, y| [0, 1, 2].map(|c| original(x, y, c)));
+            let inputs = pre_rr::FrameInputs {
+                answers: pre_rr::Grid { width: w, height: h, values: &answers },
+                proxy: pre_rr::Grid { width: w, height: h, values: &proxy },
+                history: history.as_deref().filter(|_| cut == 0),
+                mvec: mv.map(|_| vectors.as_slice()),
+                mv_scale: (1.0, 1.0),
+                jitter_change: (0.0, 0.0),
+                grid_per_render: (1.0, 1.0),
+            };
+            let (gains, kept) = pre_rr::frame_gains(&inputs);
+            for y in 0..h {
+                for x in 0..w {
+                    let g = gains[(y * w + x) as usize];
+                    for c in 0..3 {
+                        let want = original(x, y, c) * g;
+                        let got = f16_to_f32(half_at(&after, w, x, y, c));
+                        assert!(
+                            (got - want).abs() <= want.abs() * 2e-3 + 1e-6,
+                            "frame {n} at {x},{y} channel {c}: {got}, the CPU reference says {want} (gain {g})"
+                        );
+                    }
+                }
+            }
+            // Without the vectors the shifted frame would read the unshifted history: the reference tells them apart.
+            if n == 1 {
+                let in_place = pre_rr::frame_gains(&pre_rr::FrameInputs { mvec: None, ..inputs }).0;
+                assert_ne!(in_place, gains, "the vectors change the result");
+            }
+            history = Some(kept);
+        }
+        unsafe {
+            motion.destroy(d);
+            state.destroy(d);
+            pass.destroy(d);
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+        }
+    }
+
+    /// With no hold before Ray Reconstruction (`pre_rr` `None`), the write-back of an RR-shaped frame (render-size
+    /// RGBA16F with noisy, high-range light) is byte for byte what a pass without the apply built writes, the decode
+    /// main has; the apply itself writes something else.
+    #[test]
+    fn without_the_switch_the_write_back_is_the_decode_byte_for_byte() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR decode test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (9u32, 5u32);
+        let d = &gpu.device;
+        let noise = |x: u32, y: u32, c: u32| ((x.wrapping_mul(73) ^ y.wrapping_mul(151) ^ c.wrapping_mul(29)) % 97) as f32 / 97.0;
+        let scene = frame(w, h, |x, y| [0, 1, 2].map(|c| noise(x, y, c) * 6.0 + 0.01));
+        let answer = padded_answer((w, h), |x, y| [0, 1, 2].map(|c| noise(y, x, c + 3)));
+        let run = |apply_built: bool, pre_rr: Option<u64>| {
+            let (image, memory) = gpu.image(w, h);
+            let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+            if apply_built {
+                assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+            }
+            assert!(unsafe { pass.bind_colour(d, image) });
+            let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (hdr::DEFAULT_PAPER_WHITE, 0.25), pre_rr);
+            unsafe {
+                pass.destroy(d);
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+            }
+            after
+        };
+        let main = run(false, None);
+        assert_ne!(main, scene, "the decode wrote the answer");
+        assert_eq!(run(true, None), main, "switch off: the decode, byte for byte");
+        assert_eq!(run(false, Some(1)), main, "the apply not built: the decode");
+        assert_ne!(run(true, Some(1)), main, "the apply writes the gain instead");
+    }
+
     #[test]
     fn the_aces_transfer_matches_its_cpu_reference() {
         let Some(gpu) = Gpu::open(false) else {

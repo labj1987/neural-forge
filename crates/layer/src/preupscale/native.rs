@@ -2594,6 +2594,24 @@ impl NativePass {
         self.last_stale
     }
 
+    /// What the apply before Ray Reconstruction reprojects its history with, for the frame [`Self::frame_plan`] is about
+    /// to plan with `history`, `jitter` and `mvec_scale` (call it before): the motion field the frame shaders read at
+    /// the render extent (packed halves with the edit cache off, else the accumulated f32 field), its scale and the
+    /// jitter's change as the frame's parameters get them, whether the network keeps its history, and the state buffer
+    /// whose `cut` word the scene-cut detector writes for the frame.
+    pub(crate) fn gain_motion(&self, history: bool, jitter: Option<[f32; 2]>, mvec_scale: [f32; 2]) -> super::pre_rr::GainMotion {
+        let jitter_change = match (self.last_jitter, jitter) {
+            (Some(prev), Some(cur)) if history => [prev[0] - cur[0], prev[1] - cur[1]],
+            _ => [0.0, 0.0],
+        };
+        super::pre_rr::GainMotion {
+            motion: if self.motion_half { self.mvec.buffer } else { self.acc.buffer },
+            half: self.motion_half,
+            state: self.state.buffer,
+            frame: super::pre_rr::GainFrame { history, mv_scale: mvec_scale, jitter_change },
+        }
+    }
+
     pub(crate) fn answer(&self) -> vk::Buffer {
         self.answer.buffer
     }
@@ -5018,6 +5036,9 @@ unsafe fn native_hold(
         return result;
     }
     let hdr_pass = res.hdr.as_ref();
+    // Before Ray Reconstruction: the native pass's motion for the apply's history (`pre_rr::Gpu::use_motion`), taken
+    // where the frame's history is decided, before the frame is planned; `None` without vectors (in place).
+    let mut gain_motion: Option<super::pre_rr::GainMotion> = None;
     let depth_copy = depth.and(res.depth.as_ref()).map(|d| (d.buffer(), d.timer.as_ref()));
     let edit = res.edit.as_ref().filter(|_| cache_on);
     let acc = native.acc.buffer;
@@ -5089,6 +5110,9 @@ unsafe fn native_hold(
             }
             note_network_reset(native.frames, stale, &mut result.scene_cut);
             let history = native.frames > 0 && stale.is_none() && mvec.is_some() && !no_history();
+            if result.pre_rr {
+                gain_motion = mvec.is_some().then(|| native.gain_motion(history, jitter, target.mvec_scale));
+            }
             (history, Some(native.frame_plan(&graphs, history, jitter, target.mvec_scale, &passes)))
         };
         let seq = res.seq + 1;
@@ -5173,6 +5197,10 @@ unsafe fn native_hold(
                 crate::logging::flush();
                 network_ok = false;
             }
+        }
+        if let Some(gain) = hdr_pass.and_then(hdr::HdrPass::pre_rr_gpu).filter(|_| result.pre_rr) {
+            // SAFETY: the native pass's buffers are live; it is rebuilt only once the holds recorded with it are done.
+            unsafe { gain.use_motion(device, gain_motion) };
         }
         // SAFETY: as above.
         unsafe {
@@ -5362,6 +5390,24 @@ unsafe fn native_hold(
             return result;
         }
     }
+    // Before Ray Reconstruction the frame's history is decided here, before the write-back is recorded (the apply's
+    // push constants need it), and not again below; every other hold decides it below as before.
+    let early_history = (result.pre_rr && !(cached || offloaded)).then(|| {
+        let stale = native.gap.begin(hold_now());
+        #[cfg(test)]
+        {
+            native.last_stale = stale;
+        }
+        note_network_reset(native.frames, stale, &mut result.scene_cut);
+        native.frames > 0 && stale.is_none() && mvec.is_some() && !no_history()
+    });
+    if let Some(history) = early_history {
+        gain_motion = mvec.is_some().then(|| native.gain_motion(history, jitter, target.mvec_scale));
+    }
+    if let Some(gain) = hdr_pass.and_then(hdr::HdrPass::pre_rr_gpu).filter(|_| result.pre_rr) {
+        // SAFETY: the native pass's buffers are live; nothing recorded with the set is pending (the split hold waited).
+        unsafe { gain.use_motion(device, gain_motion) };
+    }
     // SAFETY: as above: on a cached hold the cache's passes write the colour input; else the decode,
     // with the native pass's answer as its source (and the edit captured first while the cache runs).
     let recorded = unsafe {
@@ -5393,13 +5439,18 @@ unsafe fn native_hold(
     let (history, frame_cmds, later) = if cached || offloaded {
         (false, [None, None], Vec::new())
     } else {
-        let stale = native.gap.begin(hold_now());
-        #[cfg(test)]
-        {
-            native.last_stale = stale;
-        }
-        note_network_reset(native.frames, stale, &mut result.scene_cut);
-        let history = native.frames > 0 && stale.is_none() && mvec.is_some() && !no_history();
+        let history = match early_history {
+            Some(history) => history,
+            None => {
+                let stale = native.gap.begin(hold_now());
+                #[cfg(test)]
+                {
+                    native.last_stale = stale;
+                }
+                note_network_reset(native.frames, stale, &mut result.scene_cut);
+                native.frames > 0 && stale.is_none() && mvec.is_some() && !no_history()
+            }
+        };
         let (cmds, later) = native.frame_graphs(&graphs, history, jitter, target.mvec_scale, &passes);
         (history, cmds, if more { later } else { Vec::new() })
     };

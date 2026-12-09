@@ -1066,6 +1066,11 @@ impl HdrPass {
         self.pre_rr.as_ref().is_some_and(|g| g.matches(self.width, self.height))
     }
 
+    /// The apply before Ray Reconstruction, once [`Self::ensure_pre_rr`] built it.
+    pub(crate) fn pre_rr_gpu(&self) -> Option<&super::pre_rr::Gpu> {
+        self.pre_rr.as_ref()
+    }
+
     /// Whether the auto-exposure's adaptation starts afresh for `identification` (a new colour input), noting
     /// that it does: the hold inside DLSS's buffer clears its state there ([`Self::auto_state_buffer`]).
     pub(crate) fn auto_reset_due(&mut self, identification: u64) -> bool {
