@@ -120,6 +120,7 @@ pub(crate) mod placement;
 pub(crate) mod post_flow;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod post_history;
+pub(crate) mod pre_rr;
 pub(crate) mod probe_image;
 pub(crate) mod restore;
 #[cfg(target_arch = "x86_64")]

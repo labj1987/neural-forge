@@ -2148,6 +2148,51 @@ the same launches without names: held); `super_resolution_is_held_whatever_its_k
 (`hiluma_*`, `cuda_engine_*`, `rrlite_*` and an unknown name beside Frame Generation's kernels: held
 from the frame after the identification, no Ray Reconstruction line).
 
+## Before Ray Reconstruction (opt-in, #63; logic only so far)
+
+Nothing is held before Ray Reconstruction by default (the section above). Issue #63's reporter ran the model before
+RR in their own project and wrote up what made it stable: the first attempt flickered (each frame the network
+answers different path-tracing noise, and RR accumulates a different edit every frame), then ghosted. Their four
+fixes are the design of an opt-in mode, `NEURAL_FORGE_PRE_RR=1`, implemented here from the write-up (no code
+taken). Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; **the hold before RR and the GPU
+apply are not wired yet**, so the switch changes no frame and is not in the user guide. What remains is listed
+at the end.
+
+1. **RR's motion vectors.** RR's evaluate reads several RGBA16F guides of the render size next to the colour
+   (normals and roughness, specular albedo), so "the RGBA16F image that is not the colour" is ambiguous. NGX's
+   record names the motion vectors and is used first (`pre_rr::motion_vectors`). Where it names none (seen in #63
+   with RR on and path tracing off: "DLSS names no motion vectors"), the pick is the first image in the RR launch's
+   parameter order that has the colour input's size, is `R16G16B16A16_SFLOAT`, is not the colour input and is not a
+   render target (no `COLOR_ATTACHMENT` usage). The reporter checked that rule against this layer's own
+   `motion vectors 0x...` lines in Cyberpunk 2077 on both RR evaluate variants (16 and 50 launches). The pick is
+   logged once. Units are Super Resolution's (render pixels, x and y in the first two channels), so the hold's
+   reprojection rule is reused (`prev = x + mv * MV.Scale + jitter[t-1] - jitter[t]`, `pre_rr::reproject`).
+2. **Its own history.** One slot per feature (`pre_rr::Histories`, keyed on feature and grid size): RR's never
+   takes Super Resolution's, even at the same render size. It keeps `KEEP` = 85% of the reprojected previous
+   answer each frame and starts again on a size change, a recreated swapchain or a scene cut (the hold's existing
+   detector, `scene_cut.rs`).
+3. **A luminance gain on RR's input, not detail.** Per texel of the network's grid: the 3x3 mean of the answers'
+   luminance, smoothed through the history, over the 3x3 mean of the proxy's luminance, clamped to 0.5..2 (1 where
+   the proxy is dark or a value is not a number), multiplied onto RR's colour input before RR evaluates
+   (`pre_rr::gain`, `pre_rr::apply`). The finest detail is given up there: RR would denoise it away anyway.
+4. **Against ghosting.** The kept history is clamped to the minimum and maximum of this frame's answers in the
+   texel's 3x3 before blending (`pre_rr::blend`); without motion vectors an in-place history keeps at most
+   `KEEP_IN_PLACE` = 60%.
+
+With the switch off, the hold's rule is unchanged (`pre_rr::holds_before(false, rr)` is `!rr`); with it on and no
+RR running, the mode does nothing (`pre_rr::active`). `pre_rr::frame_gains` is the CPU reference of one frame on
+the grid; the tests check the slot keying, the resets, the motion-vector pick, the clamp, the gain's bounds and that
+the history halves the frame-to-frame swing of a flickering answer.
+
+Still to do before the switch is usable: (a) hold RR's evaluate when the switch is on (`Tracker::refresh` and
+`Tracker::launch_kernel` filter RR out today; the placement plan then has to keep the passes before the upscaler
+while RR runs), collecting the launch's named images in parameter order for the fallback pick; (b) a GLSL apply
+(`preupscale_rr_gain.comp`, through `cargo xtask check-shaders --update`) that computes the gain on the network's
+grid with the RR slot's history and multiplies it onto RR's colour input in place of the normal write-back; (c) the
+RR slot's history images in the native session's resources, separate from Super Resolution's; (d) the Status tab
+line, the user guide's row and a changelog entry; (e) an A/B against the after-RR path in Cyberpunk 2077 with path
+tracing on an NVIDIA GPU (recorded with `vw`, as every game run).
+
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 
 Resident Evil Requiem registers no 1x1 `R16_SFLOAT` image on its DLSS device (2560x1440 RGBA16F
