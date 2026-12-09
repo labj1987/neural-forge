@@ -36,6 +36,8 @@ first shipped them; their phase is kept as a subheading.
 - Finished frame on the second GPU: the game no longer waits at every present for its own GPU to finish copying the
   frame out. It still waits for the second GPU's answer, and frames are still shown one frame later.
   `NEURAL_FORGE_OFFLOAD_PACING=cpu` keeps every wait in the game, as before.
+- 10-bit SDR games with the model on a second GPU at the finished frame are now composed as SDR. Before, their frames
+  were composed as HDR10, which showed wrong colours.
 - Experimental: `NEURAL_FORGE_OFFLOAD_PACING=gpu` lets the game's GPU wait for the answer instead of the game, where
   both GPUs' drivers support it (NVIDIA's do). When the second GPU is late this shows as a visible hitch, and if it
   hangs the game freezes, so it is off by default.
