@@ -7862,6 +7862,13 @@ mod tests {
             crate::ngx_ring::inject(records.clone());
             t.begin(cb(1));
             t.launch(cb(1), Some(&param_block(&[colour + 0x1000, depth + 0x1000, mvec + 0x1000])));
+            // The hold inside the buffer is built at record time, while the identification is still the previous
+            // submit's (the other colour input): the evaluate's inputs there are still its own images.
+            if frame > 0 {
+                let own = t.evaluate_inputs(&rec).map(|i| (i.colour.0.as_raw(), i.mvec.0.as_raw(), i.depth.0.as_raw(), i.pre_rr));
+                assert_ne!(t.inputs.map(|i| i.colour.0.as_raw()), Some(colour), "frame {frame}: the identification is the other frame's");
+                assert_eq!(own, Some((colour, mvec, depth, true)), "frame {frame}: at record time");
+            }
             records.push(crate::ngx_ring::end_of(&rec, 2 * frame + 2));
             crate::ngx_ring::inject(records.clone());
             let s = submit(&mut t, &[vec![cb(1)]]).0.expect("every evaluate's buffer is held");
