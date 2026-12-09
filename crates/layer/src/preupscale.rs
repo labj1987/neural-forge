@@ -2099,17 +2099,15 @@ impl Tracker {
     /// The inputs of one buffer's evaluate (`record`, the scan's and the inline hold's): Super Resolution's
     /// ([`Self::inputs_of`]). Ray Reconstruction's (reached only with `NEURAL_FORGE_PRE_RR=1`): the record's own images
     /// where it names motion vectors and all its images were seen created on this device (a game alternating colour
-    /// inputs gets each evaluate's own depth and vectors); where it names none, the identification's where it is that
+    /// inputs gets each evaluate's own depth and vectors); otherwise (none named, or one not seen), the identification's where it is that
     /// evaluate's colour input held before RR ([`Self::refresh`] picked its motion vectors once, from the launches it
     /// saw), else none: the scan and the identification never disagree on a pick.
     fn evaluate_inputs(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
         if !record.is_rr() {
             return self.inputs_of(record);
         }
-        if record.mvec != vk::Image::null() {
-            return self.inputs_of(record).map(|i| Inputs { pre_rr: true, ..i });
-        }
-        self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour)
+        // Named but not seen created (or a depth not seen): the identification's pick, as refresh made it.
+        self.inputs_of(record).map(|i| Inputs { pre_rr: true, ..i }).or_else(|| self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour))
     }
 
     /// Ray Reconstruction's inputs as `record` names them, for a hold before it (`NEURAL_FORGE_PRE_RR=1`): as
@@ -7826,8 +7824,8 @@ mod tests {
         let storage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let mut set = gta_registered();
         set.insert(0x800, (vk::Image::from_raw(0x800), desc(1707, 960, vk::Format::R16G16B16A16_SFLOAT, storage)));
-        let run = |named: &[u64]| {
-            let mut rr = sr_record(1, [0x100, 0, 0x200, 0x400, 0x610]);
+        let run_with = |named: &[u64], record_mvec: u64| {
+            let mut rr = sr_record(1, [0x100, record_mvec, 0x200, 0x400, 0x610]);
             rr.feature = crate::ngx_ring::FEATURE_RR;
             crate::ngx_ring::inject(vec![rr]);
             let mut t = tracker_with(&set);
@@ -7835,8 +7833,11 @@ mod tests {
             let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
             (t.inputs.map(|i| i.mvec.0.as_raw()), scan.and_then(|s| s.inputs).map(|i| i.mvec.0.as_raw()))
         };
+        let run = |named: &[u64]| run_with(named, 0);
         assert_eq!(run(&[0x1100, 0x1200, 0x1800]), (Some(0x800), Some(0x800)));
         assert_eq!(run(&[0x1100, 0x1200]), (None, None));
+        // A record naming vectors this device did not see created: the pick, the same in both.
+        assert_eq!(run_with(&[0x1100, 0x1200, 0x1800], 0x9900), (Some(0x800), Some(0x800)));
     }
 
     /// Before Ray Reconstruction, a game alternating colour inputs (with their own depth and motion vectors) per
