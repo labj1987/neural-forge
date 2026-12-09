@@ -17,7 +17,7 @@
 //!    the hold's reprojection is the same ([`reproject`]). The pick is logged once ([`pick_line`]).
 //! 2. **Its own history** ([`Histories`]): a slot per feature, so Ray Reconstruction's never shares Super Resolution's
 //!    even at the same render size, reprojected with those vectors and keeping [`KEEP`] of the previous answer each
-//!    frame. A slot starts again on a change of size, a recreated swapchain and a scene cut ([`Reset`]).
+//!    frame. The slot starts again on a change of size, a new identification and a reset or scene cut ([`Histories`]).
 //! 3. **A luminance gain, not detail** ([`gain`]): the network's answer over the proxy it answered, each the mean of
 //!    the pixel's 3x3 neighbourhood of the network's grid, the answer smoothed through the history, clamped to
 //!    [`GAIN_MIN`]..[`GAIN_MAX`] and multiplied onto RR's colour input before RR runs ([`apply`]). RR keeps seeing its
@@ -97,10 +97,44 @@ pub(crate) fn holds_before(switch: bool, rr: bool) -> bool {
     !rr || switch
 }
 
-/// Whether the mode acts on a frame: the `switch` on and Ray Reconstruction running (`rr`). Off, or on without Ray
-/// Reconstruction, every frame takes the path it takes without the switch.
-pub(crate) fn active(switch: bool, rr: bool) -> bool {
-    switch && rr
+#[cfg(test)]
+thread_local! {
+    /// A test's own "the network is asked onto a second GPU" (`None`: the process's).
+    static TEST_OFFLOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this test thread's offload state ([`holds`]).
+#[cfg(test)]
+pub(crate) fn set_test_offload(on: bool) {
+    TEST_OFFLOAD.with(|s| s.set(Some(on)));
+}
+
+/// Whether the network is asked onto a second GPU (`NEURAL_FORGE_OFFLOAD_GPU`): a hold before Ray Reconstruction there
+/// would write nothing (its frame's answer comes a frame late, through the edit cache), so the mode stands aside.
+fn offloaded() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OFFLOAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    #[cfg(target_arch = "x86_64")]
+    return super::offload_pre::wanted();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Whether an evaluate of Ray Reconstruction (`rr`) or Super Resolution is held before the upscaler in this process:
+/// [`holds_before`] with the [`switch`], which counts as off while the network is asked onto a second GPU (said once:
+/// Ray Reconstruction then takes the path after it, as without the switch).
+pub(crate) fn holds(rr: bool) -> bool {
+    let switch = switch();
+    if switch && rr && offloaded() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::log!("[preupscale] {ENV}=1 needs the network on the game's GPU: with NEURAL_FORGE_OFFLOAD_GPU the model runs after Ray Reconstruction");
+        }
+        return holds_before(false, rr);
+    }
+    holds_before(switch, rr)
 }
 
 /// One image a launch of Ray Reconstruction's evaluate names, in the launch's parameter order.
@@ -166,92 +200,37 @@ fn pick_text(picked: Option<(vk::Image, MvecSource)>) -> String {
     }
 }
 
-/// The feature a history belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Feature {
-    SuperResolution,
-    RayReconstruction,
-}
-
-impl Feature {
-    pub(crate) fn of(rr: bool) -> Self {
-        if rr {
-            Self::RayReconstruction
-        } else {
-            Self::SuperResolution
-        }
-    }
-}
-
-/// What a history is kept for: the feature and the network grid's size. Two keys of different features never name
-/// the same slot, whatever their sizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct HistoryKey {
-    pub feature: Feature,
-    pub extent: (u32, u32),
-}
-
-/// Why a history starts again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reset {
-    /// A new slot or a new size.
-    Size,
-    /// The swapchain was recreated.
-    Swapchain,
-    /// The scene-cut detector saw a cut.
-    Cut,
-}
-
-/// One slot's state.
+/// The Ray Reconstruction slot's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub extent: (u32, u32),
     /// Frames since the last reset (0: this frame has no history).
     pub frames: u32,
-    /// The swapchain generation the history was made under.
-    pub swapchain: u64,
+    /// The identification of DLSS's inputs the history was made under (`Target::identification`).
+    pub identification: u64,
 }
 
-/// The holds' histories, one slot per feature.
+/// The apply's history slot (Ray Reconstruction's only: Super Resolution's holds keep theirs in the native pass).
 #[derive(Debug, Default)]
 pub(crate) struct Histories {
-    sr: Option<Slot>,
     rr: Option<Slot>,
 }
 
 impl Histories {
-    fn slot(&mut self, feature: Feature) -> &mut Option<Slot> {
-        match feature {
-            Feature::SuperResolution => &mut self.sr,
-            Feature::RayReconstruction => &mut self.rr,
-        }
+    /// The slot this frame at `extent`, for `identification`, with `reset` (a game reset, a scene cut, a gap): its
+    /// `frames` 0 when it has no history this frame (also on a new size or identification). Advances the slot.
+    pub(crate) fn frame(&mut self, extent: (u32, u32), identification: u64, reset: bool) -> Slot {
+        let now = match self.rr {
+            Some(s) if s.extent == extent && s.identification == identification && !reset => s,
+            _ => Slot { extent, frames: 0, identification },
+        };
+        self.rr = Some(Slot { frames: now.frames.saturating_add(1), ..now });
+        now
     }
 
-    /// The slot for `key` this frame, given the current `swapchain` generation and whether a scene `cut` was seen:
-    /// the slot (its `frames` 0 when it has no history this frame) and why it was reset, if it was. Advances the slot.
-    pub(crate) fn frame(&mut self, key: HistoryKey, swapchain: u64, cut: bool) -> (Slot, Option<Reset>) {
-        let slot = self.slot(key.feature);
-        let reset = match slot {
-            None => Some(Reset::Size),
-            Some(s) if s.extent != key.extent => Some(Reset::Size),
-            Some(s) if s.swapchain != swapchain => Some(Reset::Swapchain),
-            Some(_) if cut => Some(Reset::Cut),
-            Some(_) => None,
-        };
-        let now = match (*slot, reset) {
-            (Some(s), None) => s,
-            _ => Slot { extent: key.extent, frames: 0, swapchain },
-        };
-        *slot = Some(Slot { frames: now.frames.saturating_add(1), ..now });
-        (now, reset)
-    }
-
-    /// The slot kept for `feature`, if any.
-    pub(crate) fn get(&self, feature: Feature) -> Option<Slot> {
-        match feature {
-            Feature::SuperResolution => self.sr,
-            Feature::RayReconstruction => self.rr,
-        }
+    /// The slot, if any.
+    pub(crate) fn get(&self) -> Option<Slot> {
+        self.rr
     }
 }
 
@@ -317,16 +296,10 @@ pub(crate) fn gain(answer: f32, proxy: f32) -> f32 {
     (answer / proxy).clamp(GAIN_MIN, GAIN_MAX)
 }
 
-/// RR's colour input with the gain applied (alpha untouched).
-pub(crate) fn apply(rgba: [f32; 4], gain: f32) -> [f32; 4] {
-    [rgba[0] * gain, rgba[1] * gain, rgba[2] * gain, rgba[3]]
-}
-
-/// Where a grid texel's centre was in the previous frame: (`x`, `y`) plus its motion vector `mv` (render pixels, times
-/// `mv_scale`, the record's `MV.Scale`), plus the jitter's change, converted to the grid by `grid_per_render` (the
-/// grid's size over the render size).
-pub(crate) fn reproject(x: u32, y: u32, mv: (f32, f32), mv_scale: (f32, f32), jitter_change: (f32, f32), grid_per_render: (f32, f32)) -> (f32, f32) {
-    (x as f32 + 0.5 + (mv.0 * mv_scale.0 + jitter_change.0) * grid_per_render.0, y as f32 + 0.5 + (mv.1 * mv_scale.1 + jitter_change.1) * grid_per_render.1)
+/// Where a texel's centre was in the previous frame: (`x`, `y`) plus its motion vector `mv` times `mv_scale` (the
+/// record's `MV.Scale`), plus the jitter's change (the grid is the colour input's: the network runs at its size).
+pub(crate) fn reproject(x: u32, y: u32, mv: (f32, f32), mv_scale: (f32, f32), jitter_change: (f32, f32)) -> (f32, f32) {
+    (x as f32 + 0.5 + mv.0 * mv_scale.0 + jitter_change.0, y as f32 + 0.5 + mv.1 * mv_scale.1 + jitter_change.1)
 }
 
 /// The inputs of one frame's gains on the network's grid.
@@ -341,7 +314,6 @@ pub(crate) struct FrameInputs<'a> {
     pub mvec: Option<&'a [(f32, f32)]>,
     pub mv_scale: (f32, f32),
     pub jitter_change: (f32, f32),
-    pub grid_per_render: (f32, f32),
 }
 
 /// One frame of the mode on the network's grid, on the CPU: the gain per texel and the smoothed answers the slot keeps
@@ -357,9 +329,13 @@ pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
             let (lo, hi, mean) = f.answers.neighbourhood(x, y);
             let previous = f.history.and_then(|hist| {
                 let (px, py) = match f.mvec {
-                    Some(mv) => reproject(x, y, mv[at], f.mv_scale, f.jitter_change, f.grid_per_render),
+                    Some(mv) => reproject(x, y, mv[at], f.mv_scale, f.jitter_change),
                     None => (x as f32 + 0.5, y as f32 + 0.5),
                 };
+                // A vector that is not a number has no previous position (the shader's rule).
+                if !(px.is_finite() && py.is_finite()) {
+                    return None;
+                }
                 let (ix, iy) = (px.floor() as i64, py.floor() as i64);
                 (ix >= 0 && iy >= 0 && ix < i64::from(w) && iy < i64::from(h)).then(|| hist[iy as usize * w as usize + ix as usize])
             });
@@ -397,37 +373,37 @@ pub(crate) struct GainPush {
     pub cut_check: u32,
 }
 
-/// What the network's frame planned that the apply's history needs (`native::NativePass::frame_plan`).
+/// What the hold decided for the apply's history this frame (`native::NativePass::gain_frame`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct GainFrame {
-    /// The network kept its history this frame: false after a game reset, a gap, a host-side scene cut or a
-    /// rebuild, and the apply's slot starts again with it.
-    pub history: bool,
+    /// The history starts again: a game reset, a scene cut seen on the host, a gap (the network's own reasons to drop
+    /// its history, whether or not the frame has motion vectors).
+    pub reset: bool,
+    /// The frame has motion vectors (copied by the capture): the history is reprojected with them, else kept in place.
+    pub vectors: bool,
     /// The motion field's units in pixels (`MV.Scale`), and the jitter's change (previous - current, pixels).
     pub mv_scale: [f32; 2],
     pub jitter_change: [f32; 2],
 }
 
-/// The native pass's motion for the apply ([`Gpu::use_motion`], `native::NativePass::gain_motion`).
+/// The native pass's buffers the apply reads (`native::NativePass::gain_buffers`), for [`Gpu::bind_pass`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct GainMotion {
+pub(crate) struct GainBuffers {
+    /// `native::NativePass::id`: which pass they belong to (a rebuilt pass has a new one).
+    pub pass: u64,
     /// The motion field the frame shaders read, at the colour input's extent.
     pub motion: vk::Buffer,
     /// It holds packed half2 (the edit cache off), else f32 pairs.
     pub half: bool,
     /// The native state buffer (its `cut` word, the scene-cut detector's verdict for the frame).
     pub state: vk::Buffer,
-    pub frame: GainFrame,
 }
 
-/// How much of the slot's history a frame keeps: the slot for Ray Reconstruction at `extent` moves on a frame
-/// ([`Histories::frame`]: a new `identification` starts it again as a recreated swapchain does) and starts again where
-/// the network's frame did not keep its history (`frame.history` false: a game reset, a scene cut seen on the host, a
-/// gap); then [`keep`] with vectors when there are some (`frame` given).
-pub(crate) fn frame_keep(histories: &mut Histories, extent: (u32, u32), identification: u64, frame: Option<GainFrame>) -> f32 {
-    let reset = frame.is_some_and(|f| !f.history);
-    let (slot, _) = histories.frame(HistoryKey { feature: Feature::RayReconstruction, extent }, identification, reset);
-    keep(slot.frames > 0, frame.is_some())
+/// How much of the slot's history a frame keeps: the slot moves on a frame ([`Histories::frame`], which starts it
+/// again on a new size or `identification` and on `frame.reset`), then [`keep`] with or without vectors.
+pub(crate) fn frame_keep(histories: &mut Histories, extent: (u32, u32), identification: u64, frame: GainFrame) -> f32 {
+    let slot = histories.frame(extent, identification, frame.reset);
+    keep(slot.frames > 0, frame.vectors)
 }
 
 /// The GPU apply of a hold before Ray Reconstruction, for one extent (the HDR pass's): the gain pipeline, its set (the
@@ -445,10 +421,11 @@ pub(crate) struct Gpu {
     /// Which history buffer the next frame reads ([`GainPush::flip`]).
     flip: std::cell::Cell<u32>,
     histories: std::cell::RefCell<Histories>,
-    /// The motion for the next [`Self::record`] ([`Self::use_motion`]); `None`: in place.
-    motion: std::cell::Cell<Option<GainMotion>>,
-    /// The buffers bindings 3 and 4 point at.
-    bound: std::cell::Cell<(vk::Buffer, vk::Buffer)>,
+    /// The frame's history decision for the next [`Self::record`] ([`Self::set_frame`]).
+    frame: std::cell::Cell<GainFrame>,
+    /// The native pass bindings 3 and 4 point at ([`Self::bind_pass`]), and whether its motion field is packed halves;
+    /// `None`: the apply's own gain buffer (nothing read through them).
+    bound: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 impl Gpu {
@@ -475,8 +452,8 @@ impl Gpu {
             extent: (width, height),
             flip: std::cell::Cell::new(0),
             histories: std::cell::RefCell::new(Histories::default()),
-            motion: std::cell::Cell::new(None),
-            bound: std::cell::Cell::new((vk::Buffer::null(), vk::Buffer::null())),
+            frame: std::cell::Cell::new(GainFrame::default()),
+            bound: std::cell::Cell::new(None),
         };
         // SAFETY: valid create infos; on a failure everything made so far is destroyed (null handles are ignored).
         let built = unsafe { g.build_parts(device, instance, physical_device, hdr_set_layout) };
@@ -545,30 +522,33 @@ impl Gpu {
         Some(())
     }
 
-    /// Whether this was built for `width` x `height`.
-    pub(crate) fn matches(&self, width: u32, height: u32) -> bool {
-        self.extent == (width, height)
-    }
-
-    /// The native pass's motion and state for the next [`Self::record`] (`None`: no vectors this hold, the history
-    /// stays in place). Points bindings 3 and 4 at its buffers when they changed (a rebuilt native pass).
+    /// Points bindings 3 and 4 at `buffers` (the native pass this hold runs with) unless they already point at that
+    /// pass's; `false` when they must change but the set may still be in use by holds recorded inside DLSS's buffers
+    /// ([`super::may_rewrite`]: the hold then records nothing). A rebuilt native pass has a new id, so the set never
+    /// keeps pointing at a destroyed pass's buffers once a hold of the new one comes.
     ///
     /// # Safety
-    /// `device` is live; the buffers are live; while the set's buffers change, no recorded use of the set may still
-    /// run (the native pass is rebuilt only once the holds recorded with it are done).
-    pub(crate) unsafe fn use_motion(&self, device: &ash::Device, motion: Option<GainMotion>) {
-        self.motion.set(motion);
-        let Some(m) = motion else { return };
-        if self.bound.get() == (m.motion, m.state) {
-            return;
+    /// `device` is live; the buffers are live.
+    pub(crate) unsafe fn bind_pass(&self, device: &ash::Device, buffers: GainBuffers) -> bool {
+        if self.bound.get() == Some((buffers.pass, buffers.half)) {
+            return true;
+        }
+        if !super::may_rewrite("the apply before Ray Reconstruction's motion field") {
+            return false;
         }
         let info = |buffer| [vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE }];
-        let (mv, st) = (info(m.motion), info(m.state));
+        let (mv, st) = (info(buffers.motion), info(buffers.state));
         let write =
             |n: u32, i| vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i);
-        // SAFETY: forwarded.
+        // SAFETY: forwarded; nothing recorded with the set may still run (`may_rewrite`, or the split hold's wait).
         unsafe { device.update_descriptor_sets(&[write(3, &mv), write(4, &st)], &[]) };
-        self.bound.set((m.motion, m.state));
+        self.bound.set(Some((buffers.pass, buffers.half)));
+        true
+    }
+
+    /// The frame's history decision for the next [`Self::record`].
+    pub(crate) fn set_frame(&self, frame: GainFrame) {
+        self.frame.set(frame);
     }
 
     /// Records the apply in place of the decode, after the answer's copy into the HDR pass's answer image: the gains
@@ -585,14 +565,22 @@ impl Gpu {
         hdr_set: vk::DescriptorSet,
         push: super::hdr::HdrPush,
         identification: u64,
-        cut: bool,
     ) {
         let flip = self.flip.get();
-        let motion = self.motion.get();
-        let frame = motion.map(|m| GainFrame { history: m.frame.history && !cut, ..m.frame });
-        let keep = frame_keep(&mut self.histories.borrow_mut(), self.extent, identification, frame);
-        let f = frame.unwrap_or_default();
-        let mode = motion.map_or(0, |m| if m.half { 2 } else { 1 });
+        let bound = self.bound.get();
+        // Vectors are read only through a bound native pass.
+        let f = GainFrame { vectors: self.frame.get().vectors && bound.is_some(), ..self.frame.get() };
+        let keep = frame_keep(&mut self.histories.borrow_mut(), self.extent, identification, f);
+        let mode = match bound {
+            Some((_, half)) if f.vectors => {
+                if half {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        };
         let between = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
@@ -611,7 +599,7 @@ impl Gpu {
                     mv_scale: f.mv_scale,
                     jitter_change: f.jitter_change,
                     motion: mode,
-                    cut_check: u32::from(motion.is_some()),
+                    cut_check: u32::from(bound.is_some()),
                 };
                 // SAFETY: `GainPush` is `repr(C)`, plain data; read as bytes for its own size.
                 let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<GainPush>());
@@ -681,16 +669,14 @@ mod tests {
         // Off: Super Resolution held, Ray Reconstruction never, and the mode never acts.
         assert!(holds_before(false, false));
         assert!(!holds_before(false, true));
-        assert!(!active(false, false) && !active(false, true));
     }
 
     #[test]
     fn switch_on_without_ray_reconstruction_does_nothing() {
         // On without RR: the same decisions as off for Super Resolution, and the mode does not act.
         assert_eq!(holds_before(true, false), holds_before(false, false));
-        assert!(!active(true, false));
-        // On with RR: RR's evaluate is held and the mode acts.
-        assert!(holds_before(true, true) && active(true, true));
+        // On with RR: RR's evaluate is held.
+        assert!(holds_before(true, true));
     }
 
     #[test]
@@ -721,32 +707,14 @@ mod tests {
     }
 
     #[test]
-    fn ray_reconstruction_and_super_resolution_never_share_a_history_slot() {
+    fn a_slot_resets_on_size_identification_and_reset() {
         let mut h = Histories::default();
-        let size = (960, 540);
-        let sr = HistoryKey { feature: Feature::SuperResolution, extent: size };
-        let rr = HistoryKey { feature: Feature::of(true), extent: size };
-        assert_ne!(sr, rr, "equal sizes, distinct keys");
-        assert_eq!(h.frame(sr, 1, false), (Slot { extent: size, frames: 0, swapchain: 1 }, Some(Reset::Size)));
-        assert_eq!(h.frame(sr, 1, false).0.frames, 1);
-        // RR's first frame at the same size starts its own slot: SR's history is not taken.
-        assert_eq!(h.frame(rr, 1, false), (Slot { extent: size, frames: 0, swapchain: 1 }, Some(Reset::Size)));
-        // And SR's slot was not touched by it.
-        assert_eq!(h.get(Feature::SuperResolution).map(|s| s.frames), Some(2));
-        assert_eq!(h.frame(rr, 1, false).0.frames, 1);
-    }
-
-    #[test]
-    fn a_slot_resets_on_size_swapchain_and_cut() {
-        let mut h = Histories::default();
-        let k = |extent| HistoryKey { feature: Feature::RayReconstruction, extent };
-        h.frame(k((960, 540)), 1, false);
-        assert_eq!(h.frame(k((960, 540)), 1, false), (Slot { extent: (960, 540), frames: 1, swapchain: 1 }, None));
-        assert_eq!(h.frame(k((1188, 891)), 1, false).1, Some(Reset::Size));
-        assert_eq!(h.frame(k((1188, 891)), 2, false).1, Some(Reset::Swapchain));
-        assert_eq!(h.frame(k((1188, 891)), 2, true).1, Some(Reset::Cut));
-        let (slot, reset) = h.frame(k((1188, 891)), 2, false);
-        assert_eq!((slot.frames, reset), (1, None));
+        assert_eq!(h.frame((960, 540), 1, false), Slot { extent: (960, 540), frames: 0, identification: 1 });
+        assert_eq!(h.frame((960, 540), 1, false), Slot { extent: (960, 540), frames: 1, identification: 1 });
+        assert_eq!(h.frame((1188, 891), 1, false).frames, 0, "a new size");
+        assert_eq!(h.frame((1188, 891), 2, false).frames, 0, "a new identification");
+        assert_eq!(h.frame((1188, 891), 2, true).frames, 0, "a reset or cut");
+        assert_eq!(h.frame((1188, 891), 2, false).frames, 1);
     }
 
     #[test]
@@ -793,7 +761,6 @@ mod tests {
                 assert!((GAIN_MIN..=GAIN_MAX).contains(&g), "{a} / {p} gave {g}");
             }
         }
-        assert_eq!(apply([0.5, 1.0, 2.0, 0.25], 2.0), [1.0, 2.0, 4.0, 0.25]);
         assert!((luminance([1.0, 1.0, 1.0]) - 1.0).abs() < 1e-6);
     }
 
@@ -809,7 +776,6 @@ mod tests {
             mvec,
             mv_scale: (1.0, 1.0),
             jitter_change: (0.0, 0.0),
-            grid_per_render: (1.0, 1.0),
         };
         let (gains, kept) = frame_gains(&inputs(None, None));
         assert_eq!(gains, vec![1.0; 4]);
@@ -839,7 +805,6 @@ mod tests {
                     mvec: None,
                     mv_scale: (1.0, 1.0),
                     jitter_change: (0.0, 0.0),
-                    grid_per_render: (1.0, 1.0),
                 };
                 let (gains, kept) = frame_gains(&f);
                 // Past the first frames, once the history has settled.
@@ -861,23 +826,35 @@ mod tests {
     #[test]
     fn the_ray_reconstruction_slot_restarts_on_a_reset_or_a_cut() {
         let mut h = Histories::default();
-        let f = |history| Some(GainFrame { history, ..GainFrame::default() });
+        let f = |reset, vectors| GainFrame { reset, vectors, ..GainFrame::default() };
         let size = (64, 32);
-        assert_eq!(frame_keep(&mut h, size, 1, f(true)), 0.0, "first frame: no history");
-        assert_eq!(frame_keep(&mut h, size, 1, f(true)), KEEP);
-        assert_eq!(frame_keep(&mut h, size, 1, f(false)), 0.0, "the network's history dropped (reset or cut): the slot too");
-        assert_eq!(h.get(Feature::RayReconstruction).map(|s| s.frames), Some(1));
-        assert_eq!(frame_keep(&mut h, size, 1, f(true)), KEEP);
-        assert_eq!(frame_keep(&mut h, size, 1, None), KEEP_IN_PLACE, "no vectors: in place");
-        assert_eq!(frame_keep(&mut h, size, 2, f(true)), 0.0, "a new identification");
-        assert!(h.get(Feature::SuperResolution).is_none(), "Super Resolution's slot untouched");
+        assert_eq!(frame_keep(&mut h, size, 1, f(false, true)), 0.0, "first frame: no history");
+        assert_eq!(frame_keep(&mut h, size, 1, f(false, true)), KEEP);
+        assert_eq!(frame_keep(&mut h, size, 1, f(true, true)), 0.0, "a reset or cut: the slot starts again");
+        assert_eq!(h.get().map(|s| s.frames), Some(1));
+        assert_eq!(frame_keep(&mut h, size, 1, f(false, false)), KEEP_IN_PLACE, "no vectors: in place");
+        assert_eq!(frame_keep(&mut h, size, 1, f(true, false)), 0.0, "in place, a reset still starts it again");
+        assert_eq!(frame_keep(&mut h, size, 2, f(false, true)), 0.0, "a new identification");
     }
 
     #[test]
     fn reprojection_is_the_hold_s_rule() {
-        // prev = x + 0.5 + (mv * scale + jitter change) * grid / render.
-        assert_eq!(reproject(10, 4, (2.0, -1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0)), (12.5, 3.5));
-        assert_eq!(reproject(10, 4, (2.0, -2.0), (1.0, 1.0), (0.0, 0.0), (0.5, 0.5)), (11.5, 3.5));
-        assert_eq!(reproject(0, 0, (0.0, 0.0), (1.0, 1.0), (0.25, -0.25), (1.0, 1.0)), (0.75, 0.25));
+        // prev = x + 0.5 + mv * scale + jitter change.
+        assert_eq!(reproject(10, 4, (2.0, -1.0), (1.0, 1.0), (0.0, 0.0)), (12.5, 3.5));
+        assert_eq!(reproject(10, 4, (2.0, -2.0), (0.5, 0.5), (0.0, 0.0)), (11.5, 3.5));
+        assert_eq!(reproject(0, 0, (0.0, 0.0), (1.0, 1.0), (0.25, -0.25)), (0.75, 0.25));
+        // A vector that is not a number drops the history at that texel (the shader's rule), not texel 0's.
+        let answers = [0.5f32; 4];
+        let history = [0.9f32, 0.5, 0.5, 0.5];
+        let mv = [(0.0, 0.0), (f32::NAN, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let f = FrameInputs {
+            answers: Grid { width: 4, height: 1, values: &answers },
+            proxy: Grid { width: 4, height: 1, values: &answers },
+            history: Some(&history),
+            mvec: Some(&mv),
+            mv_scale: (1.0, 1.0),
+            jitter_change: (0.0, 0.0),
+        };
+        assert_eq!(frame_gains(&f).1[1], 0.5, "no history: this frame's mean");
     }
 }

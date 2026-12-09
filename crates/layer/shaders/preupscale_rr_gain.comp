@@ -14,7 +14,8 @@
 //    written to the other history buffer for the next frame; the gain = smoothed / original mean, within 0.5..2, 1 where the original is dark or
 //    either is not a number, goes to `u_gain`.
 // 1. Per pixel: the colour input's rgb times its gain (alpha untouched).
-// With an unusable exposure value nothing is written (as the decode).
+// With an unusable exposure value the colour input is not written (as the decode); stage 0 then writes gain 1 and a
+// history that is not a number, so the next frame has none.
 //
 // Set 0 is preupscale_decode.comp's (the same layout and bindings); the push constants start with its Params.
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -161,10 +162,19 @@ void main() {
     return;
   }
   float e = unpackHalf2x16(u_exposure.bits).x;
+  uint at = xy.y * p.size.x + xy.x;
   if (!exposure_ok(e)) {
+    if (p.stage == 0u) {
+      u_gain.g[at] = 1.0;
+      float none = uintBitsToFloat(0x7fc00000u);
+      if (p.flip == 0u) {
+        u_history_b.v[at] = none;
+      } else {
+        u_history_a.v[at] = none;
+      }
+    }
     return;
   }
-  uint at = xy.y * p.size.x + xy.x;
   if (p.stage == 1u) {
     vec4 original = imageLoad(u_colour, ivec2(xy));
     float g = u_gain.g[at];

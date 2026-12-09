@@ -1063,7 +1063,7 @@ impl HdrPass {
             // SAFETY: forwarded; the set layout is this pass's.
             self.pre_rr = unsafe { super::pre_rr::Gpu::build(device, instance, physical_device, self.set_layout, self.width, self.height) };
         }
-        self.pre_rr.as_ref().is_some_and(|g| g.matches(self.width, self.height))
+        self.pre_rr.is_some()
     }
 
     /// The apply before Ray Reconstruction, once [`Self::ensure_pre_rr`] built it.
@@ -1282,7 +1282,7 @@ impl HdrPass {
                 before(cmd);
             }
             match (pre_rr, self.pre_rr.as_ref()) {
-                (Some(identification), Some(gain)) => gain.record(device, cmd, self.set, self.push(paper_white), identification, false),
+                (Some(identification), Some(gain)) => gain.record(device, cmd, self.set, self.push(paper_white), identification),
                 _ => self.dispatch(device, cmd, self.decode, paper_white, self.width, self.height),
             }
         }
