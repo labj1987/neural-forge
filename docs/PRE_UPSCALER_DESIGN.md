@@ -2148,15 +2148,15 @@ the same launches without names: held); `super_resolution_is_held_whatever_its_k
 (`hiluma_*`, `cuda_engine_*`, `rrlite_*` and an unknown name beside Frame Generation's kernels: held
 from the frame after the identification, no Ray Reconstruction line).
 
-## Before Ray Reconstruction (opt-in, #63; logic only so far)
+## Before Ray Reconstruction (opt-in, #63; experimental, not yet run in a game)
 
 Nothing is held before Ray Reconstruction by default (the section above). Issue #63's reporter ran the model before
 RR in their own project and wrote up what made it stable: the first attempt flickered (each frame the network
 answers different path-tracing noise, and RR accumulates a different edit every frame), then ghosted. Their four
 fixes are the design of an opt-in mode, `NEURAL_FORGE_PRE_RR=1`, implemented here from the write-up (no code
-taken). Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; **the hold before RR and the GPU
-apply are not wired yet**, so the switch changes no frame and is not in the user guide. What remains is listed
-at the end.
+taken). Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; its GPU apply is
+`shaders/preupscale_rr_gain.comp`. It is wired (below) and checked on lavapipe, but not yet run in a game; what remains
+is listed at the end.
 
 1. **RR's motion vectors.** RR's evaluate reads several RGBA16F guides of the render size next to the colour
    (normals and roughness, specular albedo), so "the RGBA16F image that is not the colour" is ambiguous. NGX's
@@ -2184,14 +2184,38 @@ RR running, the mode does nothing (`pre_rr::active`). `pre_rr::frame_gains` is t
 the grid; the tests check the slot keying, the resets, the motion-vector pick, the clamp, the gain's bounds and that
 the history halves the frame-to-frame swing of a flickering answer.
 
-Still to do before the switch is usable: (a) hold RR's evaluate when the switch is on (`Tracker::refresh` and
-`Tracker::launch_kernel` filter RR out today; the placement plan then has to keep the passes before the upscaler
-while RR runs), collecting the launch's named images in parameter order for the fallback pick; (b) a GLSL apply
-(`preupscale_rr_gain.comp`, through `cargo xtask check-shaders --update`) that computes the gain on the network's
-grid with the RR slot's history and multiplies it onto RR's colour input in place of the normal write-back; (c) the
-RR slot's history images in the native session's resources, separate from Super Resolution's; (d) the Status tab
-line, the user guide's row and a changelog entry; (e) an A/B against the after-RR path in Cyberpunk 2077 with path
-tracing on an NVIDIA GPU (recorded with `vw`, as every game run).
+How it is wired:
+
+- **The hold.** `Tracker::refresh` identifies Ray Reconstruction's inputs when the switch is on
+  (`Tracker::evaluate_inputs`, `rr_inputs_of`: the record's motion vectors, else the pick above over the images the
+  evaluate's launches named, in the order they named them; no motion vectors, no hold). `Inputs::pre_rr` marks them.
+  `LaunchRefs::sr` and the inline hold point take RR's evaluate under the same rule (`pre_rr::holds_before`), and while
+  RR's inputs are held the placements see no Ray Reconstruction (`Tracker::held_before_rr`; `note_ray_reconstruction`
+  is not called, so the post path stays off as with Super Resolution). The hold itself is Super Resolution's, unchanged
+  (capture, encode, network, and the native history): only the write-back differs.
+- **The apply.** `Target::pre_rr` reaches the native hold, which builds `pre_rr::Gpu` beside the HDR pass
+  (`HdrPass::ensure_pre_rr`: its own two history buffers and gain buffer, nothing Super Resolution's holds read) and
+  marks the cache's hold `armed`, so the edit cache refreshes every time (the edit it carries is the answer's, which
+  this hold does not write). `HdrPass::record_decode` then records the gain shader in place of the decode: stage 0
+  computes, per pixel, the decoded answer exactly as the decode would write it, the 3x3 minimum, maximum and mean of
+  its luminance, the 3x3 mean of the original's, the blend toward the slot's history and the gain, and writes the next
+  history; stage 1 multiplies the colour input by the gain. The lavapipe test
+  `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames.
+- **The status.** A hold whose network ran says "before Ray Reconstruction (experimental ...)" after "native network
+  running"; the identification line says the inputs are Ray Reconstruction's, held before it.
+
+With the switch off, every decision and recording is the one before it existed: the tests
+`with_the_switch_off_ray_reconstruction_is_untouched`, `ray_reconstruction_is_never_identified_or_held` and
+`with_the_switch_on_and_no_ray_reconstruction_nothing_changes` (Super Resolution's identification, hold point and
+placements equal with the switch on and off), and `record_decode` with no `pre_rr` dispatches the decode as before.
+
+Still to do: (1) the gain's history is kept in place (`KEEP_IN_PLACE`): the GPU apply does not yet reproject it with the
+motion vectors (`pre_rr::reproject` is on the CPU only); binding the native pass's motion field to the gain shader would
+give the `KEEP` = 85% history the write-up asks for; (2) a scene cut and the game's reset do not yet start the slot again
+(`Gpu::next_keep` passes no cut; a new identification does); (3) the A/B against the after-RR path in Cyberpunk 2077 with
+path tracing on an NVIDIA GPU (recorded with `vw`, as every game run), which is also the first check that RR's colour
+input can be held at all (its format, usage and layout at the hold) and that RR's other guides are not mistaken for its
+motion vectors; then the README's line.
 
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 
