@@ -6939,7 +6939,7 @@ mod tests {
     /// answers come every frame. A stall of the game starts the delay again, as it does without the relay.
     #[test]
     fn the_delayed_present_with_the_relay_shows_each_frame_one_present_late() {
-        relay_presents(false);
+        relay_presents(false, false);
     }
 
     /// The same with the answers waited for on the GPU: the other device (a second device of the test driver) submits
@@ -6948,10 +6948,37 @@ mod tests {
     /// one present late, through the same withheld answer and stall.
     #[test]
     fn the_delayed_present_waits_for_the_answers_on_the_gpu_and_shows_each_frame_one_present_late() {
-        relay_presents(true);
+        relay_presents(true, false);
     }
 
-    fn relay_presents(on_gpu: bool) {
+    /// The relay's present (`paced_present`) of a 10-bit SDR frame composes its answer with the sRGB transfer, like the
+    /// delayed present: each present shows exactly the frame before it, in its own colours (composed as HDR10 they
+    /// would come out far off).
+    #[test]
+    fn the_delayed_present_with_the_relay_composes_a_10bit_sdr_frame_as_sdr() {
+        relay_presents(false, true);
+    }
+
+    fn relay_presents(on_gpu: bool, sdr10: bool) {
+        assert!(!(on_gpu && sdr10), "the 10-bit SDR run is the CPU-answer relay");
+        // A 10-bit SDR frame (`A2B10G10R10`, `SDR10_RGB`): the colour's 8-bit values times four, as raw words.
+        let words_of = |k: usize, width: u32, height: u32| -> Vec<u8> {
+            let c = colour_of(k).map(|v| u32::from(v) * 4 + 2);
+            (0..width * height).flat_map(|_| (c[0] | c[1] << 10 | c[2] << 20 | 3 << 30).to_le_bytes()).collect()
+        };
+        // What a shown frame holds, as the 8-bit picture `near` compares.
+        let as_8bit = |shown: &[u8]| -> Vec<u8> {
+            if !sdr10 {
+                return shown.to_vec();
+            }
+            shown
+                .chunks(4)
+                .flat_map(|p| {
+                    let w = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    [((w & 1023) >> 2) as u8, (((w >> 10) & 1023) >> 2) as u8, (((w >> 20) & 1023) >> 2) as u8, 255]
+                })
+                .collect()
+        };
         let _mode = TEST_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_entry, instance, physical_device, device, queue, queue_family, supported)) = test_device_with_external_memory_host() else {
             eprintln!("the_delayed_present_with_the_relay_shows_each_frame_one_present_late: no Vulkan device, skipping");
@@ -6998,6 +7025,7 @@ mod tests {
         hdr.white_point_source.store(neural_forge_protocol::enums::white_point_source::MANUAL, AtomicOrdering::Relaxed);
         let proxy_region = shm.proxy_region(Slot::Primary).unwrap().0 as usize;
         let answer_region = shm.answer_region(Slot::Primary).unwrap().0 as usize;
+        let sdr10_words = sdr10;
         let (stop, withhold) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (stop_clone, withhold_clone) = (Arc::clone(&stop), Arc::clone(&withhold));
         // A server that gives up on a frame after its device's submission: the fd is published, the answer region is
@@ -7044,6 +7072,19 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                     // SAFETY: both regions hold the frame; the layer reads neither while the request is out.
                     unsafe { std::ptr::copy_nonoverlapping(proxy_region as *const u8, answer_region as *mut u8, frame_bytes) };
+                    if sdr10_words {
+                        // The model's answer to a 10-bit SDR frame is its 8-bit picture, and counts as run on it.
+                        // SAFETY: as above.
+                        let answer = unsafe { std::slice::from_raw_parts_mut(answer_region as *mut u8, frame_bytes) };
+                        for px in answer.chunks_mut(4) {
+                            let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                            px.copy_from_slice(&{
+                                let c = crate::hdr_present::reference::sdr10_8(w, false);
+                                [c[0], c[1], c[2], 255]
+                            });
+                        }
+                        hdr.seq_eval.store(req, AtomicOrdering::Relaxed);
+                    }
                     hdr.answered_w.store(hdr.width.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
                     hdr.answered_h.store(hdr.height.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
                     std::sync::atomic::fence(AtomicOrdering::Release);
@@ -7058,7 +7099,12 @@ mod tests {
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.create_command_pool(&pool_info, None) }.unwrap();
-        let (image, image_memory) = make_present_src_image(&device, &mem_props, queue, pool, width, height);
+        let (image, image_memory) = if sdr10 {
+            let words: Vec<u32> = words_of(0, width, height).chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            make_words_present_src_image(&device, &mem_props, queue, pool, width, height, vk::Format::A2B10G10R10_UNORM_PACK32, &words)
+        } else {
+            make_present_src_image(&device, &mem_props, queue, pool, width, height)
+        };
         let mut s = RunState::default();
         let (mut own, mut previous, mut starts_allowed) = (0, 0, 1);
         let mut own_at = Vec::new();
@@ -7109,7 +7155,16 @@ mod tests {
                 }
                 _ => {}
             }
-            upload_present_src(&device, &mem_props, queue, pool, image, width, height, &flat(width, height, colour_of(k)));
+            upload_present_src(
+                &device,
+                &mem_props,
+                queue,
+                pool,
+                image,
+                width,
+                height,
+                &if sdr10 { words_of(k, width, height) } else { flat(width, height, colour_of(k)) },
+            );
             let (keep_armed, dup_armed, waited_here) =
                 (PACED_FAULT_KEEP.with(std::cell::Cell::get), PACED_FAULT_DUP.with(std::cell::Cell::get), GATE_WAITED_HERE.with(std::cell::Cell::get));
             // SAFETY: `image` is this test's own, PRESENT_SRC_KHR; one thread.
@@ -7125,7 +7180,7 @@ mod tests {
                     image,
                     width,
                     height,
-                    neural_forge_protocol::enums::proxy_format::RGBA8,
+                    if sdr10 { neural_forge_protocol::enums::proxy_format::SDR10_RGB } else { neural_forge_protocol::enums::proxy_format::RGBA8 },
                     false,
                     ScratchSource::default(),
                     &mut s.pipeline,
@@ -7176,7 +7231,7 @@ mod tests {
                     device.destroy_fence(wait_fence, None);
                 }
             }
-            let shown = read_back_present_src(&device, &mem_props, queue, pool, image, width, height);
+            let shown = as_8bit(&read_back_present_src(&device, &mem_props, queue, pool, image, width, height));
             if k == 0 {
                 // The first present opens the channel: nothing is delayed yet.
                 continue;
