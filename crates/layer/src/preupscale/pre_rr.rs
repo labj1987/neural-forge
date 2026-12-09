@@ -15,19 +15,23 @@
 //!    roughness and specular albedo, share that format and size but are drawn by the game as render targets later in
 //!    the parameter list). Their units are Super Resolution's: render pixels, x and y in the first two channels, so
 //!    the hold's reprojection is the same ([`reproject`]). The pick is logged once ([`pick_line`]).
-//! 2. **Its own history** ([`Histories`]): a slot per feature, so Ray Reconstruction's never shares Super Resolution's
-//!    even at the same render size, reprojected with those vectors and keeping [`KEEP`] of the previous answer each
-//!    frame. The slot starts again on a change of size, a new identification and a reset or scene cut ([`Histories`]).
+//! 2. **Its own history** ([`Histories`]): one slot, Ray Reconstruction's alone (Super Resolution's holds keep theirs in
+//!    the native pass), reprojected with those vectors and keeping [`KEEP`] of the previous answer each frame. The slot
+//!    starts again on a change of size, a new identification and a reset or scene cut ([`frame_keep`]; on the GPU also
+//!    the scene-cut detector's verdict for the frame).
 //! 3. **A luminance gain, not detail** ([`gain`]): the network's answer over the proxy it answered, each the mean of
 //!    the pixel's 3x3 neighbourhood of the network's grid, the answer smoothed through the history, clamped to
-//!    [`GAIN_MIN`]..[`GAIN_MAX`] and multiplied onto RR's colour input before RR runs ([`apply`]). RR keeps seeing its
+//!    [`GAIN_MIN`]..[`GAIN_MAX`] and multiplied onto RR's colour input before RR runs ([`Gpu::record`]). RR keeps seeing its
 //!    own noise on light that changes slowly; fine detail added there would be denoised away by RR anyway.
 //! 4. **Against ghosting** ([`blend`]): the kept history is clamped to the minimum and maximum of this frame's answers
 //!    in the pixel's 3x3 (a TAA-style neighbourhood clamp), and without motion vectors an in-place history keeps at
 //!    most [`KEEP_IN_PLACE`].
 //!
-//! With the switch off the hold follows today's rule (Super Resolution only, [`holds_before`]); with it on and no Ray
-//! Reconstruction running the mode does nothing ([`active`]).
+//! With the switch off the hold follows today's rule (Super Resolution only, [`holds_before`]); with it on, Ray
+//! Reconstruction is held unless the network is asked onto a second GPU ([`holds`]), and without Ray Reconstruction
+//! nothing changes. The native hold binds the native pass's motion field and state ([`Gpu::bind_pass`], from
+//! `native::NativePass::gain_buffers`) and gives each frame's history decision ([`Gpu::set_frame`], from
+//! `native::NativePass::gain_frame`); a failed build of the apply is a miss (RR's input as it was).
 
 // [`frame_gains`] (with [`reproject`]) is the GPU apply's CPU reference, called by the tests only.
 #![allow(dead_code)]
@@ -506,7 +510,7 @@ impl Gpu {
             self.history[1] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             self.gain = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             let buffer = |b: &Option<super::hdr::DeviceBuffer>| b.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-            // Bindings 3 and 4 point at the gain buffer until [`Self::use_motion`] binds the native pass's (never read
+            // Bindings 3 and 4 point at the gain buffer until [`Self::bind_pass`] binds the native pass's (never read
             // before: the motion mode and the cut check are 0 without them).
             let infos = [&self.history[0], &self.history[1], &self.gain, &self.gain, &self.gain]
                 .map(|b| [vk::DescriptorBufferInfo { buffer: buffer(b), offset: 0, range: vk::WHOLE_SIZE }]);
@@ -569,7 +573,9 @@ impl Gpu {
         let flip = self.flip.get();
         let bound = self.bound.get();
         // Vectors are read only through a bound native pass.
-        let f = GainFrame { vectors: self.frame.get().vectors && bound.is_some(), ..self.frame.get() };
+        // Taken: a hold that gave no decision (`set_frame`) has no vectors and no reset, never a stale one.
+        let given = self.frame.take();
+        let f = GainFrame { vectors: given.vectors && bound.is_some(), ..given };
         let keep = frame_keep(&mut self.histories.borrow_mut(), self.extent, identification, f);
         let mode = match bound {
             Some((_, half)) if f.vectors => {

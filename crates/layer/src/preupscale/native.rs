@@ -4621,8 +4621,8 @@ unsafe fn native_hold(
             pass.auto_for(target.identification);
         }
     }
-    // Before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`): the gain's apply, built once; without it the write-back
-    // decodes as for Super Resolution (said once).
+    // Before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`): the gain's apply, built once (retried on the native pass's
+    // schedule); a failed build is a miss, and the frame goes to Ray Reconstruction as it was.
     if target.pre_rr {
         // SAFETY: `device` is live; nothing of the pass is pending.
         let built = pass.pre_rr_gpu().is_some()

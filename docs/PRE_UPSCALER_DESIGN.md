@@ -2167,21 +2167,21 @@ is listed at the end.
    `motion vectors 0x...` lines in Cyberpunk 2077 on both RR evaluate variants (16 and 50 launches). The pick is
    logged once. Units are Super Resolution's (render pixels, x and y in the first two channels), so the hold's
    reprojection rule is reused (`prev = x + mv * MV.Scale + jitter[t-1] - jitter[t]`, `pre_rr::reproject`).
-2. **Its own history.** One slot per feature (`pre_rr::Histories`, keyed on feature and grid size): RR's never
-   takes Super Resolution's, even at the same render size. It keeps `KEEP` = 85% of the reprojected previous
+2. **Its own history.** One slot, RR's alone (`pre_rr::Histories`; Super Resolution's holds keep theirs in the native
+   pass). It keeps `KEEP` = 85% of the reprojected previous
    answer each frame and starts again on a size change, a new identification of DLSS's inputs, or a reset (the
    game's, a gap, or a scene cut: the hold's existing detector, `scene_cut.rs`).
 3. **A luminance gain on RR's input, not detail.** Per texel of the network's grid: the 3x3 mean of the answers'
    luminance, smoothed through the history, over the 3x3 mean of the proxy's luminance, clamped to 0.5..2 (1 where
    the proxy is dark or a value is not a number), multiplied onto RR's colour input before RR evaluates
-   (`pre_rr::gain`, `pre_rr::apply`). The finest detail is given up there: RR would denoise it away anyway.
+   (`pre_rr::gain`, `pre_rr::Gpu::record`). The finest detail is given up there: RR would denoise it away anyway.
 4. **Against ghosting.** The kept history is clamped to the minimum and maximum of this frame's answers in the
    texel's 3x3 before blending (`pre_rr::blend`); without motion vectors an in-place history keeps at most
    `KEEP_IN_PLACE` = 60%.
 
 With the switch off, the hold's rule is unchanged (`pre_rr::holds_before(false, rr)` is `!rr`); with it on and no
-RR running, the mode does nothing (`pre_rr::active`). `pre_rr::frame_gains` is the CPU reference of one frame on
-the grid; the tests check the slot keying, the resets, the motion-vector pick, the clamp, the gain's bounds and that
+RR running, nothing changes (`pre_rr::holds`). `pre_rr::frame_gains` is the CPU reference of one frame on
+the grid; the tests check the resets, the motion-vector pick, the clamp, the gain's bounds and that
 the history halves the frame-to-frame swing of a flickering answer.
 
 How it is wired:
@@ -2189,7 +2189,9 @@ How it is wired:
 - **The hold.** `Tracker::refresh` identifies Ray Reconstruction's inputs when the switch is on
   (`Tracker::evaluate_inputs`, `rr_inputs_of`: the record's motion vectors, else the pick above over the images the
   evaluate's launches named, in the order they named them; no motion vectors, no hold). `Inputs::pre_rr` marks them.
-  `LaunchRefs::sr` and the inline hold point take RR's evaluate under the same rule (`pre_rr::holds_before`), and while
+  The scan and the inline hold point take each evaluate's own images where its record names motion vectors, else the
+  identification's pick (`Tracker::evaluate_inputs`). `LaunchRefs::sr` and the inline hold point take RR's evaluate
+  under the same rule (`pre_rr::holds`), and while
   RR's inputs are held the placements see no Ray Reconstruction (`Tracker::held_before_rr`; `note_ray_reconstruction`
   is not called, so the post path stays off as with Super Resolution). The hold itself is Super Resolution's, unchanged
   (capture, encode, network, and the native history): only the write-back differs.
@@ -2200,23 +2202,25 @@ How it is wired:
   computes, per pixel, the decoded answer exactly as the decode would write it, the 3x3 minimum, maximum and mean of
   its luminance, the 3x3 mean of the original's, the blend toward the slot's history and the gain, and writes the next
   history; stage 1 multiplies the colour input by the gain. The lavapipe test
-  `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames.
+  `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames,
+  and `a_split_hold_before_ray_reconstruction_applies_the_gain_with_its_history` runs the split native hold with it.
 - **A second GPU.** With the network asked onto another GPU (`NEURAL_FORGE_OFFLOAD_GPU`) a hold before RR would write
   nothing (that path's answer arrives a frame late through the edit cache), so the switch counts as off there
   (`pre_rr::holds`, logged once) and RR takes the path after it; a hold already identified before RR is never
-  offloaded. If the apply cannot be built the hold records nothing (RR's input as it was) and the build is retried on
-  the native pass's schedule.
+  offloaded. If the apply cannot be built the hold is a miss (RR's input as it was) and the build is retried on the
+  native pass's schedule.
 - **The status.** A hold whose network ran says "before Ray Reconstruction (experimental ...)" after "native network
   running"; the identification line says the inputs are Ray Reconstruction's, held before it.
 
 With the switch off, every decision and recording is the one before it existed: the tests
-`with_the_switch_off_ray_reconstruction_is_untouched`, `ray_reconstruction_is_never_identified_or_held` and
+`ray_reconstruction_is_never_identified_or_held` and
 `with_the_switch_on_and_no_ray_reconstruction_nothing_changes` (Super Resolution's identification, hold point and
 placements equal with the switch on and off), and `record_decode` with no `pre_rr` dispatches the decode as before.
 
 - **The history.** The apply reprojects the slot's history with the native pass's motion field (the buffer the frame
   shaders read: the edit cache's accumulated f32 field, or DLSS's packed halves with the cache off), its `MV.Scale` and
-  the jitter's change, as `pre_rr::reproject` (`NativePass::gain_motion`, bound by `pre_rr::Gpu::use_motion`), keeping
+  the jitter's change, as `pre_rr::reproject` (`NativePass::gain_buffers` bound by `pre_rr::Gpu::bind_pass`, the
+  frame's decision from `NativePass::gain_frame` given by `pre_rr::Gpu::set_frame`), keeping
   `KEEP`; without vectors it stays in place and keeps `KEEP_IN_PLACE`. The slot starts again where the network's
   frame keeps no history (a game reset, a scene cut seen on the host, a gap: `pre_rr::frame_keep`) and, on the GPU,
   where the scene-cut detector cut this frame (the native state's `cut` word, which `native_composite.comp` reads
