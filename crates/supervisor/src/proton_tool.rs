@@ -387,12 +387,14 @@ fn added_lines(indent: &str) -> String {
     let i = indent;
     format!(
         "{i}# Neural Forge (docs/PROTON_NGX.md): NGX loads NVIDIA's signed system32 _nvngx.dll after checking its signature;\n\
-         {i}# \"_nvngx=b\" hands it Neural Forge's builtin wrapper ({BUILTIN_DIR}/_nvngx.dll), which loads NVIDIA's core\n\
-         {i}# from NVIDIA_WINE_DLL_DIR (that path forced native) and forwards every export. {OFF_ENV}=1 turns it off.\n\
+         {i}# \"_nvngx=b\" hands it Neural Forge's builtin wrapper ({BUILTIN_DIR}/_nvngx.dll), which loads its copy of NVIDIA's\n\
+         {i}# core from system32\\{CORE_COPY_DIR} (else the driver's from NVIDIA_WINE_DLL_DIR; both paths forced native) and\n\
+         {i}# forwards every export. {OFF_ENV}=1 turns it off.\n\
          {i}if self.nvidia_wine_dll_dir and self.env.get(\"{OFF_ENV}\", \"0\") in (\"\", \"0\") and \\\n\
          {i}        os.path.exists(g_proton.lib_dir + \"wine/x86_64-windows/_nvngx.dll\"):\n\
          {i}    self.dlloverrides[\"_nvngx\"] = \"b\"\n\
-         {i}    self.dlloverrides[\"Z:\" + self.nvidia_wine_dll_dir.replace(\"/\", \"\\\\\") + \"\\\\_nvngx\"] = \"n\"\n"
+         {i}    self.dlloverrides[\"Z:\" + self.nvidia_wine_dll_dir.replace(\"/\", \"\\\\\") + \"\\\\_nvngx\"] = \"n\"\n\
+         {i}    self.dlloverrides[\"C:\\\\windows\\\\system32\\\\{CORE_COPY_DIR}\\\\_nvngx\"] = \"n\"\n"
     )
 }
 
@@ -628,12 +630,181 @@ pub fn create_in(root: &Path, source: &Source, wrapper: &Path, proc_root: &Path)
     Ok(Created { tool, copied, replaced })
 }
 
-/// Puts `dll` (the installed wrapper) into `tool` when its marker names another one: its `_nvngx.dll` written new
-/// (a running game keeps the file it loaded), then the marker. Whether it changed anything.
-pub fn refresh_wrapper(tool: &Tool, dll: &[u8]) -> Result<bool, String> {
+/// What [`refresh_wrapper`] did to a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Refreshed {
+    /// The installed wrapper was put in.
+    pub wrapper: bool,
+    /// Its `proton` script was made again from its source's.
+    pub script: bool,
+    /// Its script lacks the overrides this Neural Forge sets ([`has_current_overrides`]) and cannot be made again,
+    /// because its source is no longer installed: the wrapper then loads NVIDIA's core from the driver's folder.
+    pub script_stale: bool,
+}
+
+impl Refreshed {
+    pub fn changed(&self) -> bool {
+        self.wrapper || self.script
+    }
+
+    /// One line for the user about it, or `None` when there is nothing to say.
+    pub fn message(&self, name: &str) -> Option<String> {
+        let stale = || {
+            format!(
+                "{name}: its source Proton is no longer installed, so its script cannot be made again; make the copy again from a Proton you have (until then the NGX wrapper loads NVIDIA's core from the driver's folder)"
+            )
+        };
+        match (self.wrapper, self.script, self.script_stale) {
+            (_, _, true) if !self.wrapper => Some(stale()),
+            (true, _, true) => Some(format!("{name}: has the new NGX wrapper. {}", stale())),
+            (true, true, _) => Some(format!("{name}: has the new NGX wrapper and its script was made again from its source's")),
+            (true, false, _) => Some(format!("{name}: has the new NGX wrapper")),
+            (false, true, _) => Some(format!("{name}: its script was made again from its source's")),
+            (false, false, _) => None,
+        }
+    }
+}
+
+/// Whether a copy's `proton` script sets the overrides this Neural Forge's wrapper needs: the full path of its copy of
+/// NVIDIA's core forced native ([`added_lines`]).
+pub fn has_current_overrides(script: &str) -> bool {
+    script.contains(&format!("\\\\{CORE_COPY_DIR}\\\\_nvngx\"] = \"n\""))
+}
+
+/// The NGX wrapper in `tool` (`files/lib/wine/x86_64-windows/_nvngx.dll`).
+pub fn wrapper_in(tool: &Tool) -> PathBuf {
+    tool.dir.join(BUILTIN_DIR).join("_nvngx.dll")
+}
+
+/// The Wine major versions whose DLL load order the overrides were read against (docs/PROTON_NGX.md, "What `doctor`
+/// checks in a copy"): `get_load_order` in `dlls/ntdll/unix/loadorder.c` of wine-10.0, wine-11.0 and wine-11.22 (2026-11-13)
+/// and of ValveSoftware/wine `fda79a5` (GE-Proton11-12). In all of them a module in `system32` itself is looked up by its
+/// base name, and one in a folder below it or elsewhere by its full path first (the `\??\` prefix taken off, `.dll`
+/// too), then by `*` and its base name, then by its base name; the environment's `WINEDLLOVERRIDES` before the
+/// registry. So `_nvngx=b` serves `system32\_nvngx.dll`, and the two full-path `=n` keys serve NVIDIA's core in
+/// `system32\neural-forge` and in the driver's folder. Wine 11.22's newer version-resource heuristics come after those
+/// lookups and never apply to them.
+pub const VERIFIED_WINE_MAJORS: [u32; 2] = [10, 11];
+
+/// The override lines the copy's `proton` script must carry (the start of each, as [`added_lines`] writes them): the
+/// base name builtin (the wrapper in place of `system32\_nvngx.dll`), the copy of NVIDIA's core native, the driver's
+/// core native.
+const BASE_OVERRIDE: &str = "self.dlloverrides[\"_nvngx\"] = \"b\"";
+const DRIVER_OVERRIDE: &str = "self.dlloverrides[\"Z:\" + self.nvidia_wine_dll_dir.replace(\"/\", \"\\\\\") + \"\\\\_nvngx\"] = \"n\"";
+
+/// What `doctor`'s static check of a copy's wrapper chain found ([`check_chain`]). Each text says what is wrong or
+/// what passed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Chain {
+    /// The chain is broken: games run with it get NVIDIA's core without the wrapper, or no DLSS.
+    pub broken: Vec<String>,
+    /// It works, but not as this Neural Forge set it up.
+    pub degraded: Vec<String>,
+    /// The copy's Wine is newer than those whose load order was read ([`VERIFIED_WINE_MAJORS`]).
+    pub unverified: Option<String>,
+    /// What passed.
+    pub passed: Vec<String>,
+    /// Its Wine is older than [`MIN_WINE_MAJOR`] or unreadable: `doctor`'s own failure, so the chain is not said to check out.
+    pub wine_unsupported: bool,
+}
+
+/// The static check of `tool`'s wrapper chain, without running anything: its wrapper is there, is a Wine builtin
+/// (the 16 bytes at 0x40) and is the file its marker names (and `installed`, the digest of this Neural Forge's
+/// wrapper, when given); its `proton` script carries the three overrides ([`added_lines`]); and its Wine's major
+/// version is one whose DLL load order was read ([`VERIFIED_WINE_MAJORS`]; a Wine older than [`MIN_WINE_MAJOR`] is
+/// `doctor`'s own failure). The override for the copy of NVIDIA's core is not checked when the copy's source is gone:
+/// `doctor` says that one already. Reads the wrapper (about 1 MB), the script and `ntdll.so`.
+pub fn check_chain(tool: &Tool, installed: Option<&str>) -> Chain {
+    let mut c = Chain::default();
+    match std::fs::read(wrapper_in(tool)) {
+        Err(e) => c.broken.push(format!(
+            "its NGX wrapper {BUILTIN_DIR}/_nvngx.dll cannot be read ({e}): its script then sets no override, and its games run with NVIDIA's core alone"
+        )),
+        Ok(b) if b.get(0x40..0x50) != Some(b"Wine builtin DLL".as_slice()) => c.broken.push(format!(
+            "its NGX wrapper {BUILTIN_DIR}/_nvngx.dll is not marked as a Wine builtin (at 0x40): Wine does not hand it to games in place of NVIDIA's signed core"
+        )),
+        Ok(b) => {
+            let digest = crate::install::digest(&b);
+            if digest != tool.wrapper_sha256 {
+                c.degraded.push(format!(
+                    "its NGX wrapper file ({}) is not the one its marker records ({}): something replaced it after Neural Forge put it there",
+                    short(&digest),
+                    short(&tool.wrapper_sha256)
+                ));
+            } else if installed.is_some_and(|i| i == digest) {
+                c.passed.push(format!("the NGX wrapper is a Wine builtin and this Neural Forge's ({})", short(&digest)));
+            } else {
+                c.passed.push(format!("the NGX wrapper is a Wine builtin and the one its marker records ({})", short(&digest)));
+            }
+        }
+    }
+    match std::fs::read_to_string(tool.dir.join("proton")) {
+        Err(e) => c.broken.push(format!("its proton script cannot be read ({e})")),
+        Ok(script) => {
+            let has = |line: &str| script.lines().any(|l| l.trim_start().starts_with(line));
+            if !has(BASE_OVERRIDE) {
+                c.broken.push("its proton script does not set _nvngx=b: Wine gives games NVIDIA's core, not the wrapper".into());
+            } else {
+                c.passed.push("_nvngx=b (the wrapper in place of system32\\_nvngx.dll)".into());
+            }
+            if has_current_overrides(&script) {
+                c.passed.push(format!("system32\\{CORE_COPY_DIR}\\_nvngx=n (the wrapper's copy of NVIDIA's core)"));
+            } else if !source_gone(tool) {
+                c.degraded.push(format!(
+                    "its proton script does not set system32\\{CORE_COPY_DIR}\\_nvngx=n: the wrapper gets itself back for its copy of NVIDIA's core and loads the driver's file instead"
+                ));
+            }
+            if has(DRIVER_OVERRIDE) {
+                c.passed.push("the driver's _nvngx=n (the wrapper's fallback)".into());
+            } else {
+                c.degraded.push(
+                    "its proton script does not set the driver's _nvngx=n: if the wrapper's copy of NVIDIA's core cannot be written, it gets itself back and NGX reports itself unavailable".into(),
+                );
+            }
+        }
+    }
+    match wine_version(&tool.dir) {
+        Some((major, minor)) if VERIFIED_WINE_MAJORS.contains(&major) => c.passed.push(format!("Wine {major}.{minor}, whose DLL load order was checked")),
+        Some((major, minor)) if major >= MIN_WINE_MAJOR => {
+            c.unverified = Some(format!(
+                "Wine {major}.{minor} is newer than the Wine versions whose DLL load order this Neural Forge was checked against ({})",
+                VERIFIED_WINE_MAJORS.map(|m| m.to_string()).join(", ")
+            ))
+        }
+        // Older than Neural Forge supports, or unreadable: `doctor`'s Wine version finding.
+        _ => c.wine_unsupported = true,
+    }
+    c
+}
+
+/// The first 12 characters of a digest, for messages.
+pub fn short(digest: &str) -> &str {
+    digest.get(..12).unwrap_or(digest)
+}
+
+/// Puts `dll` (the installed wrapper) into `tool` when its marker names another one, or its file is not that one: its `_nvngx.dll` written new
+/// (a running game keeps the file it loaded), then the marker; and makes its `proton` script again from its source's
+/// when that differs (a Neural Forge with other overrides made it). What it did.
+pub fn refresh_wrapper(tool: &Tool, dll: &[u8]) -> Result<Refreshed, String> {
+    let mut done = Refreshed::default();
+    // The copy's script made again from its source's, as `create` makes it, while the source is the version the copy
+    // was made from (a newer one is a remake: `source_changed`); a running game keeps the script it started with.
+    let script_path = tool.dir.join("proton");
+    let have = std::fs::read_to_string(&script_path).ok();
+    let script =
+        (!source_changed(tool)).then(|| std::fs::read_to_string(tool.source.join("proton")).ok()).flatten().and_then(|text| patch_proton_script(&text).ok());
+    match script {
+        Some(text) if have.as_deref() != Some(text.as_str()) => {
+            write_new(&script_path, text.as_bytes(), 0o755).map_err(|e| format!("{}: {e}", script_path.display()))?;
+            done.script = true;
+        }
+        Some(_) => {}
+        None => done.script_stale = source_gone(tool) && have.as_deref().is_some_and(|s| !has_current_overrides(s)),
+    }
     let digest = crate::install::digest(dll);
-    if tool.wrapper_sha256 == digest {
-        return Ok(false);
+    // The file itself too: one that is not the wrapper its marker names (`doctor`'s chain check) is put in again.
+    if tool.wrapper_sha256 == digest && std::fs::read(wrapper_in(tool)).is_ok_and(|have| have == dll) {
+        return Ok(done);
     }
     let marker_path = tool.dir.join(MARKER);
     let text = std::fs::read_to_string(&marker_path).map_err(|e| format!("{}: {e}", marker_path.display()))?;
@@ -643,12 +814,13 @@ pub fn refresh_wrapper(tool: &Tool, dll: &[u8]) -> Result<bool, String> {
     let target = tool.dir.join(BUILTIN_DIR).join("_nvngx.dll");
     write_new(&target, dll, 0o644).map_err(|e| format!("{}: {e}", target.display()))?;
     write_new(&marker_path, marker.as_bytes(), 0o644).map_err(|e| format!("{}: {e}", marker_path.display()))?;
-    Ok(true)
+    done.wrapper = true;
+    Ok(done)
 }
 
 /// [`refresh_wrapper`] for every copy in `root` with the wrapper at `wrapper` (after Neural Forge is installed or
 /// updated): each copy's name and what happened. Nothing when the wrapper cannot be read.
-pub fn refresh_wrappers(root: &Path, wrapper: &Path) -> Vec<(String, Result<bool, String>)> {
+pub fn refresh_wrappers(root: &Path, wrapper: &Path) -> Vec<(String, Result<Refreshed, String>)> {
     let Ok(dll) = std::fs::read(wrapper) else { return Vec::new() };
     tools(root).into_iter().map(|t| (t.name.clone(), refresh_wrapper(&t, &dll))).collect()
 }
@@ -804,6 +976,34 @@ fn rings(dir: &Path) -> Vec<(PathBuf, u32)> {
     out
 }
 
+/// The folder in a prefix's `system32` that the NGX wrapper copies NVIDIA's core into, and the copy's name
+/// (`crates/ngx-wrapper/src/core_copy.rs`, `COPY_DIR` and `COPY_NAME`).
+pub const CORE_COPY_DIR: &str = "neural-forge";
+pub const CORE_COPY_NAME: &str = "_nvngx.dll";
+/// What NVIDIA's DLSS DLLs look for, case-sensitively, in the path of the module that calls them (the wrapper's
+/// `core_copy::NGX_RUNTIME_MARK`): a core loaded from a path without it gets every call refused, and DLSS never starts.
+pub const NGX_RUNTIME_MARK: &str = "nvngx.dll";
+
+/// The NGX wrapper's core folders in the prefixes of the Steam library `library` (`steamapps/compatdata/<app
+/// id>/pfx/drive_c/windows/system32/neural-forge`) that hold nothing but its copy (and temporary copies it left): a
+/// folder with anything else in it, or a link, is not listed.
+pub fn core_copy_dirs(library: &Path) -> Vec<PathBuf> {
+    let Ok(prefixes) = std::fs::read_dir(library.join("steamapps/compatdata")) else { return Vec::new() };
+    let ours = |name: &str| name == CORE_COPY_NAME || (name.starts_with(&format!("{CORE_COPY_NAME}.")) && name.ends_with(".tmp"));
+    let mut out: Vec<PathBuf> = prefixes
+        .flatten()
+        .map(|p| p.path().join("pfx/drive_c/windows/system32").join(CORE_COPY_DIR))
+        .filter(|dir| {
+            let real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            real_dir
+                && std::fs::read_dir(dir)
+                    .is_ok_and(|entries| entries.flatten().all(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(ours)))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Removes this user's rings in `dir` whose game is gone (a ring the layer never opened stays after its game
 /// exits): never one of a running process. What was removed. Run when Neural Forge starts and by
 /// `uninstall --purge`.
@@ -879,21 +1079,10 @@ pub fn driver_core(sys_lib_dirs: &[&Path]) -> Option<PathBuf> {
 /// The library folders the driver's `nvidia/wine` may be in (Debian/Ubuntu, Fedora/openSUSE, Arch).
 pub const DRIVER_LIB_DIRS: [&str; 3] = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"];
 
-/// The exports the NGX wrapper implements itself (`crates/ngx-wrapper/src/hooks.rs`; `exports.rs`'s `HOOKED`): it
-/// refuses to load when NVIDIA's core lacks one of them. Every other export it forwards to the core, and answers
-/// with `0xBAD00000` (NGX's generic failure) where the core lacks it. Keep in step with hooks.rs.
-pub const HOOKED: [&str; 10] = [
-    "NVSDK_NGX_D3D11_CreateFeature",
-    "NVSDK_NGX_D3D11_EvaluateFeature",
-    "NVSDK_NGX_D3D11_ReleaseFeature",
-    "NVSDK_NGX_D3D12_CreateFeature",
-    "NVSDK_NGX_D3D12_EvaluateFeature",
-    "NVSDK_NGX_D3D12_ReleaseFeature",
-    "NVSDK_NGX_VULKAN_CreateFeature",
-    "NVSDK_NGX_VULKAN_CreateFeature1",
-    "NVSDK_NGX_VULKAN_EvaluateFeature",
-    "NVSDK_NGX_VULKAN_ReleaseFeature",
-];
+/// The exports the NGX wrapper implements itself (`crates/ngx-wrapper/src/hooks.rs`): it refuses to load when NVIDIA's
+/// core lacks one of them. Every other export it forwards to the core, and answers with `0xBAD00000` (NGX's generic
+/// failure) where the core lacks it.
+pub use crate::ngx_core_exports::HOOKED;
 
 /// Which Proton Steam runs `appid` with (`config.vdf`'s `CompatToolMapping`), if one is chosen for it.
 pub fn mapped_tool(root: &Path, appid: &str) -> Option<String> {
@@ -910,6 +1099,16 @@ pub fn installed_wrapper() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names the wrapper uses for its core copy (a separate workspace, so compared as text).
+    #[test]
+    fn the_core_copy_names_match_the_wrappers() {
+        let src = include_str!("../../ngx-wrapper/src/core_copy.rs");
+        assert!(src.contains(&format!("pub const COPY_DIR: &str = \"{CORE_COPY_DIR}\";")), "COPY_DIR");
+        assert!(src.contains(&format!("pub const COPY_NAME: &str = \"{CORE_COPY_NAME}\";")), "COPY_NAME");
+        assert!(src.contains(&format!("pub const NGX_RUNTIME_MARK: &str = \"{NGX_RUNTIME_MARK}\";")), "NGX_RUNTIME_MARK");
+        assert!(CORE_COPY_NAME.contains(NGX_RUNTIME_MARK));
+    }
 
     /// `doctor` reports a ring of another version than the layer reads: the same number.
     #[test]
@@ -934,6 +1133,7 @@ mod tests {
         assert!(out.contains(want), "{out}");
         assert!(out.contains("\n            self.dlloverrides[\"_nvngx\"] = \"b\"\n"));
         assert!(out.contains(r#"self.dlloverrides["Z:" + self.nvidia_wine_dll_dir.replace("/", "\\") + "\\_nvngx"] = "n""#), "{out}");
+        assert!(out.contains(r#"            self.dlloverrides["C:\\windows\\system32\\neural-forge\\_nvngx"] = "n""#), "{out}");
         assert!(out.ends_with("\n        if \"PROTON_LOG\" in self.env:\n"), "the rest follows unchanged");
         assert!(patch_proton_script(&out).unwrap_err().contains("already"), "never twice");
     }
@@ -1270,16 +1470,107 @@ mod tests {
         std::fs::write(&wrapper, &newer).unwrap();
         let t = tools(&root).remove(0);
         assert!(wrapper_changed(&t, &wrapper) && !source_changed(&t));
-        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(true))]);
+        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(Refreshed { wrapper: true, ..Default::default() }))]);
         assert_eq!(std::fs::read(t.dir.join("files/lib/wine/x86_64-windows/_nvngx.dll")).unwrap(), newer);
         let t = tools(&root).remove(0);
         assert!(!wrapper_changed(&t, &wrapper));
-        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(false))]);
+        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(Refreshed::default()))]);
         assert!(std::fs::read_to_string(t.dir.join(MARKER)).unwrap().contains("source_version=GE-Proton11-12\n"), "the rest of the marker stays");
+        // A copy whose script another Neural Forge made (older overrides) gets it made again from the source's.
+        let script = std::fs::read_to_string(t.dir.join("proton")).unwrap();
+        let stale = script.replace("neural-forge\\\\_nvngx", "old");
+        assert_ne!(stale, script);
+        std::fs::write(t.dir.join("proton"), &stale).unwrap();
+        let script_only = Refreshed { script: true, ..Default::default() };
+        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(script_only))]);
+        assert_eq!(script_only.message("X").unwrap(), "X: its script was made again from its source's");
+        assert_eq!(std::fs::read_to_string(t.dir.join("proton")).unwrap(), script);
+        assert!(has_current_overrides(&script) && !has_current_overrides(&stale));
+        assert_eq!(refresh_wrappers(&root, &wrapper), [(t.name.clone(), Ok(Refreshed::default()))], "then nothing to do");
+        assert_eq!(Refreshed::default().message("X"), None);
+        // Its source gone: the stale script is left, and said so.
+        std::fs::write(t.dir.join("proton"), &stale).unwrap();
+        std::fs::rename(&src, root.join("moved-away")).unwrap();
+        let gone = refresh_wrappers(&root, &wrapper).remove(0).1.unwrap();
+        assert_eq!(gone, Refreshed { script_stale: true, ..Default::default() });
+        assert!(gone.message("X").unwrap().contains("make the copy again"), "{gone:?}");
+        assert_eq!(std::fs::read_to_string(t.dir.join("proton")).unwrap(), stale, "not touched");
+        std::fs::rename(root.join("moved-away"), &src).unwrap();
         // What a stopped create left is found for purge.
         std::fs::create_dir_all(root.join("compatibilitytools.d/.GE-Proton11-13-NeuralForge.tmp")).unwrap();
         std::fs::create_dir_all(root.join("compatibilitytools.d/.hidden")).unwrap();
         assert_eq!(leftovers(&root), [root.join("compatibilitytools.d/.GE-Proton11-13-NeuralForge.tmp")]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The static check of a copy's wrapper chain: what passes on a fresh copy, and each way it breaks.
+    #[test]
+    fn the_wrapper_chain_of_a_copy() {
+        let root = scratch("chain");
+        let src = root.join("compatibilitytools.d/GE-Proton11-12");
+        fake_proton(&src, "GE-Proton11-12", "GE-Proton11-12");
+        let wrapper = root.join("_nvngx.dll");
+        fake_wrapper(&wrapper);
+        let installed = crate::install::digest(&std::fs::read(&wrapper).unwrap());
+        let t = create(&root, &sources(&root, &[]).remove(0), &wrapper).unwrap().tool;
+        let good = check_chain(&t, Some(&installed));
+        assert!(good.broken.is_empty() && good.degraded.is_empty() && good.unverified.is_none() && !good.wine_unsupported, "{good:?}");
+        assert_eq!(good.passed.len(), 5, "{good:?}");
+        assert!(good.passed[0].contains("this Neural Forge's") && good.passed[4].contains("Wine 11.0"), "{good:?}");
+        // The overrides the script must carry are the ones `added_lines` writes.
+        let lines = added_lines("");
+        assert!(
+            lines.lines().any(|l| l.trim_start().starts_with(BASE_OVERRIDE)) && lines.lines().any(|l| l.trim_start().starts_with(DRIVER_OVERRIDE)),
+            "{lines}"
+        );
+
+        // Another Neural Forge's wrapper: still a pass, as the marker's.
+        assert!(check_chain(&t, Some("other")).passed[0].contains("its marker records"));
+        // The wrapper file replaced behind the marker's back: degraded, and the next refresh puts it back.
+        let dll = wrapper_in(&t);
+        let mut other = std::fs::read(&dll).unwrap();
+        other.push(7);
+        std::fs::write(&dll, &other).unwrap();
+        assert!(check_chain(&t, Some(&installed)).degraded[0].contains("not the one its marker records"));
+        assert_eq!(refresh_wrapper(&t, &std::fs::read(&wrapper).unwrap()).unwrap(), Refreshed { wrapper: true, ..Default::default() });
+        assert!(check_chain(&t, Some(&installed)).degraded.is_empty());
+        // Not a builtin, or gone: broken.
+        let mut native = std::fs::read(&dll).unwrap();
+        native[0x40] = b'X';
+        std::fs::write(&dll, &native).unwrap();
+        assert!(check_chain(&t, None).broken[0].contains("not marked as a Wine builtin"));
+        std::fs::remove_file(&dll).unwrap();
+        assert!(check_chain(&t, None).broken[0].contains("cannot be read"));
+        std::fs::copy(&wrapper, &dll).unwrap();
+
+        // The script without each override.
+        let script = std::fs::read_to_string(t.dir.join("proton")).unwrap();
+        let without = |needle: &str| script.lines().filter(|l| !l.contains(needle)).map(|l| format!("{l}\n")).collect::<String>();
+        std::fs::write(t.dir.join("proton"), without("[\"_nvngx\"] = \"b\"")).unwrap();
+        assert!(check_chain(&t, None).broken[0].contains("_nvngx=b"));
+        std::fs::write(t.dir.join("proton"), without("neural-forge\\\\_nvngx")).unwrap();
+        assert!(check_chain(&t, None).degraded[0].contains("loads the driver's file instead"));
+        std::fs::write(t.dir.join("proton"), without("nvidia_wine_dll_dir.replace")).unwrap();
+        assert!(check_chain(&t, None).degraded[0].contains("the driver's _nvngx=n"));
+        // Its source gone: the missing core-copy override is doctor's own finding, not repeated here.
+        std::fs::write(t.dir.join("proton"), without("neural-forge\\\\_nvngx")).unwrap();
+        std::fs::rename(&src, root.join("moved-away")).unwrap();
+        assert!(check_chain(&t, None).degraded.is_empty());
+        std::fs::rename(root.join("moved-away"), &src).unwrap();
+        std::fs::write(t.dir.join("proton"), &script).unwrap();
+
+        // A Wine newer than those read: a note; Wine 10: a pass.
+        fake_ntdll(&t.dir, "lib", "12.0");
+        let newer = check_chain(&t, None);
+        assert!(newer.unverified.as_deref().is_some_and(|u| u.contains("Wine 12.0 is newer") && u.contains("10, 11")), "{newer:?}");
+        fake_ntdll(&t.dir, "lib", "10.0");
+        assert!(check_chain(&t, None).passed.iter().any(|p| p.contains("Wine 10.0")));
+        fake_ntdll(&t.dir, "lib", "9.0");
+        let old = check_chain(&t, None);
+        assert!(old.unverified.is_none() && !old.passed.iter().any(|p| p.contains("load order")), "older Wine is doctor's own failure");
+        assert!(old.wine_unsupported && !check_chain(&t, None).passed.is_empty());
+        std::fs::remove_file(t.dir.join("files/lib/wine/x86_64-unix/ntdll.so")).unwrap();
+        assert!(check_chain(&t, None).wine_unsupported, "an unreadable Wine version");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

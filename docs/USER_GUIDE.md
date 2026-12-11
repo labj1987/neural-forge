@@ -471,7 +471,9 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_NGX_RING=off\|/path` | layer | `off`: the layer reads no NGX records, so nothing is held before or after DLSS (as without the wrapper). A path: read that ring file (left in place) instead of this process's. |
 | `NEURAL_FORGE_NGX_LOG=/path/ngx.log` | NGX wrapper | One line per DLSS creation, evaluate (every named image, the jitter, motion vector scale, exposure and reset) and release. Off by default. A Linux path is used through Wine's `Z:` drive; a Windows path works too, but in Steam's launch options quote it, or the backslashes are lost: `NEURAL_FORGE_NGX_LOG='Z:\home\you\ngx.log' %command%`. |
 | `NEURAL_FORGE_NGX_TRACE=/path/ngx-trace-{pid}.txt` | NGX wrapper | For a game that stalls or crashes with the NGX wrapper in: every call into it (each NGX function, its thread, its first arguments, its result and how long NVIDIA's function took) and each step of its loading, in a 64 MB file of text lines. The game's process id goes into the name (in place of `{pid}`, else before the extension; a path ending in `/` names a folder, and the file in it is `ngx-trace-<pid>.txt`), so every process writes its own file. Writing a line costs about a microsecond and no file I/O, and the lines up to a crash are kept. Read it in the order it was written, not sorted by its time column (a line's time is read before the line gets its place in the file, so lines from several threads are not in time order): `tail -c +129 FILE \| tr -d '\0'` (the first 128 bytes are a header line naming `written=` and `next=`; the rest of the file stays zero until written). The file is a ring: once the header says `wrapped`, the oldest lines were overwritten and the oldest one left starts at byte `next` of the ring, so read `{ tail -c +$((129 + NEXT)) FILE; tail -c +129 FILE \| head -c NEXT; } \| tr -d '\0'`. The header can lag the newest line or two. A path as for `NEURAL_FORGE_NGX_LOG`. Off by default. While it is on, a crash dump's or debugger's stack of an NGX call is not reliable (the trace changes the return addresses), so take crash dumps with it off. |
-| `NEURAL_FORGE_NGX_CORE=C:\path\_nvngx.dll` | NGX wrapper | Load NVIDIA's core from here instead of `NVIDIA_WINE_DLL_DIR`. |
+| `NEURAL_FORGE_NGX_FORWARD_ONLY=1` | NGX wrapper | For diagnosis: the wrapper only passes every DLSS call straight to NVIDIA's core, unchanged. It writes no DLSS records (the layer then holds nothing before or after DLSS, as without the wrapper), no trace and no NGX versions record, and hides no function from the game; NVIDIA's core is loaded as usual. If a game fails only on a Neural Forge Proton copy and still fails with this on, the cause is the wrapper being in the chain, not what it does with the calls. With `NEURAL_FORGE_NGX_LOG` set, the log's one line says the mode is on. Off by default. |
+| `NEURAL_FORGE_NGX_CORE=/path/_nvngx.dll` | NGX wrapper | For diagnosis: load NVIDIA's core from this file. By default the wrapper loads its own copy of the driver's core, `C:\windows\system32\neural-forge\_nvngx.dll` in the game's prefix (made and kept up to date on every start), so NGX finds the same DLSS files as with Proton's own setup. A path as for `NEURAL_FORGE_NGX_LOG`. The file's path must contain `nvngx.dll` in lower case (name it `_nvngx.dll`): NVIDIA's DLSS files take calls only from such a path, so under another name DLSS never starts; the log, the trace and `doctor` warn about it. |
+| `__NGX_LOG_LEVEL=2` | NVIDIA's NGX | NVIDIA's own NGX log, in the game's prefix: `pfx/drive_c/ProgramData/NVIDIA/NGX/models/nvngx_update.log` (rewritten each start). It says where NGX looked for DLSS's files, which it loaded, and why a feature is not supported. Works with or without Neural Forge. |
 
 ## The model on a second GPU
 
@@ -544,7 +546,8 @@ The CLI is installed as `~/.local/share/neural-forge/bin/neural-forge-cli`; add 
 `neural-forge-cli <command>`: `init`, `status`, `doctor`, `report [--appid ID] [--trace FILE]`, `games [--tested [GAME]]`,
 `enable GAME [--target-exe EXE[,EXE...]|auto] [--anti-cheat-ok]`, `disable GAME`, `config`, `import-binaries DIR`,
 `extract-model DIR [--network full|small]`, `install --appdir DIR`, `uninstall [--purge]`, `profile list|save|load|delete NAME`,
-`proton-tool [list|create SOURCE|update|remove NAME]` for the Proton copies (above),
+`proton-tool [list|create SOURCE|update|remove NAME]` for the Proton copies (above), `ngx-audit [CORE] [--driver-dir DIR]`
+(after an NVIDIA driver update: whether Neural Forge's NGX wrapper still fits the driver's NGX core),
 `game-settings list|show GAME|set GAME NAME VALUE|clear GAME [NAME]` for a game's own settings, and
 `shmctl status|set NAME VALUE|toggle NAME|capture [--frames N] [--view V]|capture --cancel|dump-cache [--holds K]|reset|lut FILE|none`
 for the live settings. `doctor`, `report` and `shmctl status` only look: they create and change nothing.
@@ -552,8 +555,12 @@ for the live settings. `doctor`, `report` and `shmctl status` only look: they cr
 from the driver, of every NGX file a game loaded in its last run with the folder it was loaded from (the game's own,
 the NGX models folder an over-the-air update fills, the driver's), and of the NGX files present in each switched-on
 game's folder and Proton prefix. A DLSS update by the game or NVIDIA, or a DLSS file you replaced yourself, shows there.
-The loaded files are recorded by the wrapper once a game has created a DLSS feature, so a game that has not run with
-Neural Forge on and created a DLSS feature has none yet.
+The loaded files are recorded by the wrapper once NVIDIA's NGX core is loaded in a game with Neural Forge on (with
+which core it loaded and why), and again after the game creates a DLSS feature; a game whose last run created none
+(DLSS never started) is marked so, and one whose NGX core could not be loaded says why.
+For each Neural Forge Proton copy, `doctor` also checks the wrapper chain without running anything: the copy's NGX
+wrapper is there, is a Wine builtin and is the file Neural Forge put there, its `proton` script sets the three DLL
+overrides the wrapper needs, and its Wine version is one whose DLL load order Neural Forge was checked against.
 `neural-forge-cli help [COMMAND]` (or `COMMAND --help`) has the details; an unknown or misspelt
 argument prints the usage and exits with status 2.
 
@@ -601,8 +608,9 @@ that: while it runs, or while a game's options cannot be changed safely, the pur
 names each game with the launch options to set by hand instead. Then it removes Neural Forge's Proton builds
 (`compatibilitytools.d/*-NeuralForge`), the config,
 everything under `~/.local/share/neural-forge` (the model, an imported DLL, captures),
-`~/.local/state/neural-forge`, `/tmp/neural-forge-$UID` and the Proton copies it made (choose another Proton for
-the games that used one).
+`~/.local/state/neural-forge`, `/tmp/neural-forge-$UID`, the Proton copies it made (choose another Proton for
+the games that used one) and the NGX wrapper's copy of NVIDIA's core in each game's prefix
+(`system32/neural-forge`).
 
 ## More known issues
 
