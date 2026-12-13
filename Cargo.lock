@@ -8172,10 +8172,12 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "xtask"
 version = "4.7.0"
 dependencies = [
+ "ash",
  "libc",
  "png 0.18.1",
  "regex",
  "roxmltree 0.21.2",
+ "rustix",
  "serde_json",
  "sha2 0.11.3",
  "similar 3.2.1",

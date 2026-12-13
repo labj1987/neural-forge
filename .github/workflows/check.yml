@@ -247,6 +247,7 @@ jobs:
           cargo xtask bench-report --self-test
           cargo xtask agreement --self-test
           cargo xtask hdr-encode selftest
+          cargo xtask finished-frame-probe --self-test
           cargo xtask gen-third-party-crates --self-test
           cargo xtask check-pins --self-test
           cargo xtask check-proton-scripts --self-test
