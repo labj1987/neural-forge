@@ -3326,6 +3326,8 @@ mod tests {
     }
 
     struct Rig {
+        /// One rig's test at a time: they share statics. Given back after everything else of the rig.
+        _turn: crate::gpu2_sink::Turn,
         _entry: ash::Entry,
         instance: ash::Instance,
         physical: vk::PhysicalDevice,
@@ -3373,6 +3375,7 @@ mod tests {
         }
 
         fn try_build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
+            let turn = crate::gpu2_sink::Turn::take();
             unsafe {
                 let entry = ash::Entry::load().ok()?;
                 let offered = entry.enumerate_instance_extension_properties(None).ok()?;
@@ -3480,6 +3483,7 @@ mod tests {
                     None,
                 ));
                 Some(Self {
+                    _turn: turn,
                     _entry: entry,
                     instance,
                     physical,

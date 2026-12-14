@@ -1611,6 +1611,39 @@ enum Read {
 }
 
 /// [`sink_path`]'s answer for a test.
+/// A test's turn at what the whole process shares (the sink's path, the presenter rig's instance, pools and counts): one
+/// test at a time, however many threads run them. A thread may hold it more than once (a test with two rigs). The last
+/// one given back leaves no sink path behind.
+#[cfg(test)]
+pub(crate) struct Turn;
+
+#[cfg(test)]
+static TURN: (Mutex<(Option<std::thread::ThreadId>, u32)>, std::sync::Condvar) = (Mutex::new((None, 0)), std::sync::Condvar::new());
+
+#[cfg(test)]
+impl Turn {
+    pub(crate) fn take() -> Self {
+        let me = std::thread::current().id();
+        let held = TURN.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = TURN.1.wait_while(held, |h| h.0.is_some_and(|t| t != me)).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *held = (Some(me), held.1 + 1);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut held = TURN.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.1 -= 1;
+        if held.1 == 0 {
+            set_sink_path(None);
+            held.0 = None;
+            TURN.1.notify_all();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn set_sink_path(path: Option<&'static str>) {
     *path_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Read::Read(path);
@@ -2481,6 +2514,7 @@ mod session_tests {
     /// The variable is read once per process: unset means no path, and the offload device asks for nothing.
     #[test]
     fn the_variable_unset_leaves_the_device_and_the_session_alone() {
+        let _turn = Turn::take();
         set_sink_path(None);
         assert_eq!(sink_path(), None, "no variable, no consumer");
         // The offload device's additions follow the variable alone (`offload::make_for` passes it).
