@@ -4,7 +4,7 @@ One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.
 
-## 4.7.0 — 2026-12-09
+## 4.7.0 — 2026-12-13
 
 **The second GPU with Ray Reconstruction**
 
