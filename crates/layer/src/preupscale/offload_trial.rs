@@ -2165,9 +2165,7 @@ mod tests {
     fn a_kept_verdict_ends_at_a_size_it_was_not_measured_for() {
         let stage = super::super::placement::Stage::Before;
         let (small, big) = (((1000, 1000), 1, stage), ((2000, 1000), 1, stage));
-        let mut t = Trial::default();
-        t.phase = Phase::KeptLocal("small".into(), small);
-        t.verdicts.push((small, Saved::KeptLocal("small".into())));
+        let mut t = Trial { phase: Phase::KeptLocal("small".into(), small), verdicts: vec![(small, Saved::KeptLocal("small".into()))], ..Trial::default() };
         t.kept_hold(((1100, 1000), 1, stage));
         assert!(matches!(&t.phase, Phase::KeptLocal(s, _) if s == "small"), "10 % more is the same measurement");
         t.trials = MAX_TRIALS;
