@@ -2908,6 +2908,8 @@ impl NeuralForgeDeviceInfo {
             let mut sfence = vk::Fence::null();
             let mut pool = vk::CommandPool::null();
             let r = (|afence: vk::Fence| -> Result<(), vk::Result> {
+                // Before the acquire: older validation layers (1.3.275) know no image to acquire until they are asked for.
+                let images = fns.get_swapchain_images(sc)?;
                 let (index, _) = fns.acquire_next_image(sc, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64, vk::Semaphore::null(), afence)?;
                 // SAFETY: the acquire signalled `afence`, which is this call's.
                 if unsafe { self.device.wait_for_fences(&[afence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) }.is_err() {
@@ -2926,7 +2928,7 @@ impl NeuralForgeDeviceInfo {
                 )?;
                 let cmd = cmds[0];
                 // SAFETY: `cmd` is from `pool` of this device's family.
-                let image = fns.get_swapchain_images(sc)?[index as usize];
+                let image = images[index as usize];
                 let range = vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .base_mip_level(0)
