@@ -826,8 +826,13 @@ impl Inline {
             s.slots[i].sound = wrong.is_none();
             verdicts.set(i, wrong.is_none());
             if let Some((image, guess, layout)) = wrong {
+                let layout = if layout == super::MVEC_UNSEEN {
+                    "not known (a buffer recorded before it was watched runs first)".to_string()
+                } else {
+                    format!("{layout:?}")
+                };
                 self.say_once(format!(
-                    "an input of a hold inside DLSS's buffer was read as {guess:?}, its layout before this buffer was recorded, but it is {layout:?} when the buffer runs (image {}): that hold carries nothing to the next",
+                    "an input of a hold inside DLSS's buffer was read as {guess:?}, its layout before this buffer was recorded, but it is {layout} when the buffer runs (image {}): that hold carries nothing to the next",
                     super::hex(image)
                 ));
             }
@@ -1008,7 +1013,12 @@ impl Inline {
             }),
             // The copy is at the colour input's extent; the source's extent stays (the vectors' unit,
             // `InlinePoint::mvec_scale`).
-            mvec_input: mvec.map(|_| Aux { image: staging.mvec, format: vk::Format::R16G16_SFLOAT, layout: Some(vk::ImageLayout::GENERAL), readable: true }),
+            // Not copied: DLSS's own, unread, so a frame the offload cannot send says why (`native::unsendable`: their
+            // layout unknown, not "DLSS names no motion vectors"); everything reading them checks `readable`.
+            mvec_input: match mvec {
+                Some(_) => Some(Aux { image: staging.mvec, format: vk::Format::R16G16_SFLOAT, layout: Some(vk::ImageLayout::GENERAL), readable: true }),
+                None => point.mvec_input.map(|a| Aux { readable: false, ..a }),
+            },
             depth_input: None,
             // The staging images, in `GENERAL` (set by the copies in), the rectangle at their corner and its edge
             // replicated over the rest of them.
@@ -2186,7 +2196,7 @@ mod tests {
         }
 
         fn ask(hold: u64) -> CacheAsk {
-            CacheAsk { hold, interval: 2, debug_mask: false }
+            CacheAsk { hold, interval: 2, debug_mask: false, at: crate::preupscale::placement::Hold::ALL_BEFORE }
         }
 
         /// The split hold (the reference): frame `f` uploaded, held in front of the game's buffer as hold
@@ -2433,8 +2443,8 @@ mod tests {
     }
 
     /// The split hold before Ray Reconstruction (`Target::pre_rr`) through `run_native_hold`, two frames: the colour
-    /// input becomes the original times the gain `pre_rr::frame_gains` gives for the answer the decode writes (taken from
-    /// a rig with the edit cache off, whose every hold runs the network as the hold before RR does), not the answer;
+    /// input becomes the original times the gain `pre_rr::frame_gains` gives for the linearized answer and actual
+    /// encoded proxy read back from the native pass;
     /// frame 2 reprojects the slot's history with the frame's vectors and jitter (it differs from the reference without
     /// history). Each step of the wiring is needed: without the edit cache's refresh frame 2 is a cached hold, without
     /// the early history decision or the frame's motion the history stays in place.
@@ -2452,8 +2462,41 @@ mod tests {
             let after = rig.split_frame(f, u64::from(f) + 1, false);
             assert!(rig.last_pre_rr, "frame {f}: the hold applied the gain");
             let original = Rig::input(f);
-            let lum = |px: &[u16]| -> Vec<f32> { px.chunks(4).map(|t| pre_rr::luminance([f16_to_f32(t[0]), f16_to_f32(t[1]), f16_to_f32(t[2])])).collect() };
-            let (answers, proxy) = (lum(&decoded), lum(&original));
+            // Read exactly the half-grid proxy and answer used by the apply, rather than scene HDR or its decode.
+            let (encoded, answer) = {
+                let res = rig.split.as_ref().unwrap();
+                (res.hdr.as_ref().unwrap().encoded_image(), res.native.as_ref().unwrap().answer())
+            };
+            let bytes = u64::from(W * H) * 8;
+            let (p, a) = (rig.host(bytes, vk::BufferUsageFlags::TRANSFER_DST), rig.host(bytes, vk::BufferUsageFlags::TRANSFER_DST));
+            rig.one_shot(|cmd| unsafe {
+                let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                rig.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[before],
+                    &[],
+                    &[],
+                );
+                rig.device.cmd_copy_image_to_buffer(cmd, encoded, vk::ImageLayout::GENERAL, rig.hosts[p].buffer, &[whole(W, H)]);
+                rig.device.cmd_copy_buffer(cmd, answer, rig.hosts[a].buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+                let read = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+                rig.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[read],
+                    &[],
+                    &[],
+                );
+            });
+            let lum = |px: &[u16]| -> Vec<f32> {
+                px.chunks(4).map(|t| pre_rr::luminance([0, 1, 2].map(|c| crate::preupscale::hdr::aces::srgb_eotf(f16_to_f32(t[c]))))).collect()
+            };
+            let (answers, proxy) = (lum(&rig.read(a)), lum(&rig.read(p)));
             let v = vector_of(f);
             let mvec = vec![(v[0], v[1]); (W * H) as usize];
             // The jitter's change from frame 0 to 1 (`split_frame`'s jitter), previous - current.
@@ -2482,7 +2525,7 @@ mod tests {
             assert_ne!(after, decoded, "frame {f}: the gain, not the answer");
             if f == 1 {
                 let fresh = pre_rr::frame_gains(&inputs(None)).0;
-                let apart = gains.iter().zip(&fresh).filter(|(a, b)| (*a - *b).abs() > 1e-2).count();
+                let apart = gains.iter().zip(&fresh).filter(|(a, b)| (*a - *b).abs() > 1e-4).count();
                 assert!(apart > 0, "frame 2 used the history: its gains differ from the reference without one");
             }
             history = Some(kept);

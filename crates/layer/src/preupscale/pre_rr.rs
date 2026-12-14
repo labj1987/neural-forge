@@ -7,7 +7,9 @@
 //! By default nothing is held before Ray Reconstruction (NGX's feature 13): its colour input is the noisy ray-traced
 //! light, and an edit made on it the way Super Resolution's input is edited flickers (each frame the network answers
 //! different noise, and RR accumulates a different edit every frame) and then ghosts. The mode answers that in four
-//! parts, after the reporter's write-up in #63 (the idea; no code was taken):
+//! parts. Gain history is adapted with permission from SpatialHub Neural v0.5.29, commit 784c28d,
+//! shaders/nr_blend.comp (gainNow, gainBefore and main) and nr_post.comp (guidedGain):
+//! https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344
 //!
 //! 1. **Ray Reconstruction's motion vectors** ([`motion_vectors`]): the record's, as NGX was given them; where the
 //!    record names none, the first image in the launch's parameter order that has the colour input's size, is
@@ -15,17 +17,14 @@
 //!    roughness and specular albedo, share that format and size but are drawn by the game as render targets later in
 //!    the parameter list). Their units are Super Resolution's: render pixels, x and y in the first two channels, so
 //!    the hold's reprojection is the same ([`reproject`]). The pick is logged once ([`pick_line`]).
-//! 2. **Its own history** ([`Histories`]): one slot, Ray Reconstruction's alone (Super Resolution's holds keep theirs in
-//!    the native pass), reprojected with those vectors and keeping [`KEEP`] of the previous answer each frame. The slot
-//!    starts again on a change of size, a new identification and a reset or scene cut ([`frame_keep`]; on the GPU also
-//!    the scene-cut detector's verdict for the frame).
-//! 3. **A luminance gain, not detail** ([`gain`]): the network's answer over the proxy it answered, each the mean of
-//!    the pixel's 3x3 neighbourhood of the network's grid, the answer smoothed through the history, clamped to
-//!    [`GAIN_MIN`]..[`GAIN_MAX`] and multiplied onto RR's colour input before RR runs ([`Gpu::record`]). RR keeps seeing its
-//!    own noise on light that changes slowly; fine detail added there would be denoised away by RR anyway.
-//! 4. **Against ghosting** ([`blend`]): the kept history is clamped to the minimum and maximum of this frame's answers
-//!    in the pixel's 3x3 (a TAA-style neighbourhood clamp), and without motion vectors an in-place history keeps at
-//!    most [`KEEP_IN_PLACE`].
+//! 2. **Its own gain history** ([`Histories`]): one slot, RR's alone, reprojected with its vectors. It starts again
+//!    on a size or identification change, reset or scene cut ([`frame_keep`], also checked on the GPU).
+//! 3. **A luminance gain** ([`current_gain`]): the sum of this frame's linear-light answers over the sum of the
+//!    proxies the network actually saw, in a 5x5 neighbourhood, clamped to [`GAIN_MIN`]..[`GAIN_MAX`]. The encoded
+//!    proxy and answer are linearized alike; full HDR colour is only multiplied by the resulting gain.
+//! 4. **Against ghosting** ([`blend`]): the previous gain is clamped to the current gain plus/minus 2.5 standard
+//!    errors of the 25 ratios (each clamped to 0.25..4), with a floor of 2% of the current gain. Keep 90% of that
+//!    bounded gain with vectors, 60% without. No previous frame's light is divided by this frame's noise.
 //!
 //! With the switch off the hold follows today's rule (Super Resolution only, [`holds_before`]); with it on, Ray
 //! Reconstruction is held unless the network is asked onto a second GPU ([`holds`]), and without Ray Reconstruction
@@ -44,8 +43,10 @@ use ash::vk;
 /// The switch: `1` turns the mode on; unset, empty or `0` leave it off. Read once, logged once.
 pub(crate) const ENV: &str = "NEURAL_FORGE_PRE_RR";
 
-/// How much of the previous (reprojected) answer a pixel keeps per frame with motion vectors.
-pub(crate) const KEEP: f32 = 0.85;
+/// How much of the previous (reprojected) gain a pixel keeps per frame with motion vectors.
+pub(crate) const KEEP: f32 = 0.90;
+const GAIN_CLIP: f32 = 2.5;
+const GAIN_FLOOR: f32 = 0.02;
 /// The most an in-place history (no motion vectors) keeps per frame: less, so a moving camera does not trail.
 pub(crate) const KEEP_IN_PLACE: f32 = 0.60;
 /// The gain's bounds.
@@ -238,7 +239,7 @@ impl Histories {
     }
 }
 
-/// A grid of single values (luminance), rows of `width`.
+/// A grid of single values (linear-light luminance), rows of `width`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Grid<'a> {
     pub width: u32,
@@ -253,8 +254,9 @@ impl Grid<'_> {
         self.values[y * self.width as usize + x]
     }
 
-    /// The minimum, maximum and mean of the 3x3 around (`x`, `y`), the edge repeated outside the grid.
-    pub(crate) fn neighbourhood(&self, x: u32, y: u32) -> (f32, f32, f32) {
+    /// The old answer-history recipe's 3x3 statistics, retained only for the regression comparison.
+    #[cfg(test)]
+    fn neighbourhood(&self, x: u32, y: u32) -> (f32, f32, f32) {
         let (mut lo, mut hi, mut sum) = (f32::INFINITY, f32::NEG_INFINITY, 0.0);
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -282,13 +284,34 @@ pub(crate) fn keep(has_history: bool, has_vectors: bool) -> f32 {
     }
 }
 
-/// This frame's smoothed answer: `current` blended toward the `history` (clamped first to this frame's answers'
-/// neighbourhood, `lo`..`hi`), keeping `keep` of it. A history that is not a number is not kept.
-pub(crate) fn blend(current: f32, history: Option<f32>, (lo, hi): (f32, f32), keep: f32) -> f32 {
-    match history.filter(|h| h.is_finite()) {
-        Some(h) => h.clamp(lo, hi) * keep + current * (1.0 - keep),
+/// Keep the previous gain only within this frame's uncertainty (SpatialHub Neural v0.5.29).
+pub(crate) fn blend(current: f32, history: Option<f32>, error: f32, keep: f32) -> f32 {
+    let reach = (GAIN_CLIP * error).max(GAIN_FLOOR * current);
+    match history.filter(|h| h.is_finite() && *h > 0.0) {
+        Some(h) => h.clamp(current - reach, current + reach) * keep + current * (1.0 - keep),
         None => current,
     }
+}
+
+/// Ratio of sums and standard error of the 25 bounded ratios, edge repeated, in linear proxy light.
+/// The dark-pixel threshold stays on the mean, as before.
+pub(crate) fn current_gain(answers: Grid<'_>, proxy: Grid<'_>, x: u32, y: u32) -> (f32, f32, bool) {
+    let (mut a_sum, mut p_sum, mut sum, mut squares) = (0.0, 0.0, 0.0, 0.0);
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let a = answers.at(i64::from(x) + dx, i64::from(y) + dy);
+            let p = proxy.at(i64::from(x) + dx, i64::from(y) + dy);
+            a_sum += a;
+            p_sum += p;
+            let ratio = (a / p.max(DARK)).clamp(0.25, 4.0);
+            sum += ratio;
+            squares += ratio * ratio;
+        }
+    }
+    let valid = a_sum.is_finite() && p_sum.is_finite() && p_sum / 25.0 > DARK;
+    let mean = sum / 25.0;
+    let error = ((squares / 25.0 - mean * mean).max(0.0) / 25.0).sqrt();
+    (gain(a_sum / 25.0, p_sum / 25.0), error, valid)
 }
 
 /// The gain for a pixel: the smoothed `answer` over the `proxy` (both neighbourhood means), in
@@ -312,7 +335,7 @@ pub(crate) struct FrameInputs<'a> {
     pub answers: Grid<'a>,
     /// The luminance of the proxy the network answered.
     pub proxy: Grid<'a>,
-    /// The previous frame's smoothed answers, when the slot has a history ([`Histories::frame`]).
+    /// The previous frame's kept gains, when the slot has a history ([`Histories::frame`]).
     pub history: Option<&'a [f32]>,
     /// Per grid texel, the motion vector in render pixels (`None`: no vectors, the history stays in place).
     pub mvec: Option<&'a [(f32, f32)]>,
@@ -320,7 +343,7 @@ pub(crate) struct FrameInputs<'a> {
     pub jitter_change: (f32, f32),
 }
 
-/// One frame of the mode on the network's grid, on the CPU: the gain per texel and the smoothed answers the slot keeps
+/// One frame of the mode on the network's grid, on the CPU: the gain per texel and the gains the slot keeps
 /// for the next frame. The GPU's apply follows the same steps.
 pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
     let (w, h) = (f.answers.width, f.answers.height);
@@ -330,7 +353,7 @@ pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
     for y in 0..h {
         for x in 0..w {
             let at = (y * w + x) as usize;
-            let (lo, hi, mean) = f.answers.neighbourhood(x, y);
+            let (now, error, valid) = current_gain(f.answers, f.proxy, x, y);
             let previous = f.history.and_then(|hist| {
                 let (px, py) = match f.mvec {
                     Some(mv) => reproject(x, y, mv[at], f.mv_scale, f.jitter_change),
@@ -343,10 +366,9 @@ pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
                 let (ix, iy) = (px.floor() as i64, py.floor() as i64);
                 (ix >= 0 && iy >= 0 && ix < i64::from(w) && iy < i64::from(h)).then(|| hist[iy as usize * w as usize + ix as usize])
             });
-            let smoothed = blend(mean, previous, (lo, hi), k);
-            let (_, _, proxy) = f.proxy.neighbourhood(x, y);
-            gains.push(gain(smoothed, proxy));
-            kept.push(smoothed);
+            let g = if valid { blend(now, previous, error, k) } else { 1.0 };
+            gains.push(g);
+            kept.push(g);
         }
     }
     (gains, kept)
@@ -724,25 +746,35 @@ mod tests {
     }
 
     #[test]
-    fn the_kept_history_is_clamped_to_this_frame_s_neighbourhood() {
-        #[rustfmt::skip]
-        let values = [
-            0.2, 0.3, 0.4,
-            0.3, 0.5, 0.6,
-            0.2, 0.4, 0.8,
-        ];
-        let grid = Grid { width: 3, height: 3, values: &values };
-        let (lo, hi, mean) = grid.neighbourhood(1, 1);
-        assert_eq!((lo, hi), (0.2, 0.8));
-        assert!((mean - 3.7 / 9.0).abs() < 1e-6);
-        // At the corner the edge repeats: (0, 0)'s 3x3 is 0.2 x4, 0.3 x4, 0.5.
-        assert_eq!(grid.neighbourhood(0, 0).0, 0.2);
-        assert_eq!(grid.neighbourhood(0, 0).1, 0.5);
-        // A history brighter than every answer around the pixel is pulled down to their maximum before it is kept.
-        assert!((blend(0.5, Some(5.0), (lo, hi), KEEP) - (0.8 * KEEP + 0.5 * (1.0 - KEEP))).abs() < 1e-6);
-        assert!((blend(0.5, Some(0.0), (lo, hi), KEEP) - (0.2 * KEEP + 0.5 * (1.0 - KEEP))).abs() < 1e-6);
-        assert_eq!(blend(0.5, None, (lo, hi), KEEP), 0.5);
-        assert_eq!(blend(0.5, Some(f32::NAN), (lo, hi), KEEP), 0.5);
+    fn the_kept_gain_is_clamped_to_this_frames_uncertainty() {
+        assert!((blend(1.0, Some(2.0), 0.04, KEEP) - 1.09).abs() < 1e-6);
+        assert!((blend(1.0, Some(0.5), 0.04, KEEP) - 0.91).abs() < 1e-6);
+        assert!((blend(1.0, Some(2.0), 0.0, KEEP) - 1.018).abs() < 1e-6, "2% floor");
+        for h in [None, Some(f32::NAN), Some(f32::INFINITY), Some(0.0), Some(-1.0)] {
+            assert_eq!(blend(1.0, h, 0.1, KEEP), 1.0);
+        }
+    }
+
+    #[test]
+    fn the_current_gain_uses_a_ratio_of_sums_and_the_standard_error_of_25_ratios() {
+        let proxy = [1.0; 25];
+        let mut answers = [1.0; 25];
+        answers[12] = 2.0;
+        let grid = |values| Grid { width: 5, height: 5, values };
+        let (g, error, valid) = current_gain(grid(&answers), grid(&proxy), 2, 2);
+        assert!(valid);
+        assert!((g - 1.04).abs() < 1e-6);
+        assert!((error - (0.96f32 / 625.0).sqrt()).abs() < 1e-6);
+        let (g, _, valid) = current_gain(grid(&answers), grid(&[0.0; 25]), 2, 2);
+        assert_eq!(g, 1.0);
+        assert!(!valid);
+        // Different proxy weights distinguish a ratio of sums from a mean of ratios; uncertainty caps each at 4.
+        let mut proxy = [1.0; 25];
+        proxy[12] = 0.01;
+        let (g, error, valid) = current_gain(grid(&[1.0; 25]), grid(&proxy), 2, 2);
+        assert!(valid);
+        assert!((g - 25.0 / 24.01).abs() < 1e-6);
+        assert!((error - (0.3456f32 / 25.0).sqrt()).abs() < 1e-6);
     }
 
     #[test]
@@ -785,13 +817,14 @@ mod tests {
         };
         let (gains, kept) = frame_gains(&inputs(None, None));
         assert_eq!(gains, vec![1.0; 4]);
-        assert_eq!(kept, vec![0.5; 4]);
-        // A history of 0.6 at texel 1 only, reached from texel 2 by a vector of -1: texel 2 keeps it (clamped to its
-        // neighbourhood, all 0.5 here, so the clamp alone already removes the ghost).
-        let history = [0.5, 0.6, 0.5, 0.5];
+        assert_eq!(kept, vec![1.0; 4]);
+        // Texel 2 reads texel 1's gain, bounded by the 2% floor around this frame's gain of 1.
+        let history = [1.0, 1.2, 1.0, 1.0];
         let mv = [(0.0, 0.0), (0.0, 0.0), (-1.0, 0.0), (0.0, 0.0)];
         let (gains, kept) = frame_gains(&inputs(Some(&history), Some(&mv)));
-        assert_eq!(kept[2], 0.5, "the ghost is clamped away");
+        assert!((kept[2] - 1.018).abs() < 1e-6, "the previous gain is clamped before blending");
+        assert_eq!(kept[1], kept[2], "both read texel 1");
+        assert_eq!(kept[3], 1.0);
         assert!(gains.iter().all(|g| (GAIN_MIN..=GAIN_MAX).contains(g)));
     }
 
@@ -823,8 +856,132 @@ mod tests {
             worst
         };
         let (without, with) = (swing(false), swing(true));
-        assert!(without > 0.03, "{without}");
+        assert!(without > 0.01, "{without}");
         assert!(with < without * 0.5, "{with} vs {without}");
+    }
+
+    /// The previous recipe, kept verbatim in the regression rig: 3x3 mean answer history, 85% with vectors,
+    /// 60% without, clamped to this frame's answer range, divided by this frame's proxy mean.
+    fn old_frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
+        let (w, h) = (f.answers.width, f.answers.height);
+        let (mut gains, mut kept) = (Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) as usize;
+                let (lo, hi, mean) = f.answers.neighbourhood(x, y);
+                let before = f.history.and_then(|history| {
+                    let (px, py) = f.mvec.map_or((x as f32 + 0.5, y as f32 + 0.5), |mv| reproject(x, y, mv[at], f.mv_scale, f.jitter_change));
+                    let (ix, iy) = (px.floor() as i64, py.floor() as i64);
+                    (px.is_finite() && py.is_finite() && ix >= 0 && iy >= 0 && ix < i64::from(w) && iy < i64::from(h))
+                        .then(|| history[(iy * i64::from(w) + ix) as usize])
+                });
+                let k = if f.mvec.is_some() { 0.85 } else { KEEP_IN_PLACE };
+                let smoothed = before.filter(|v| v.is_finite()).map_or(mean, |v| v.clamp(lo, hi) * k + mean * (1.0 - k));
+                gains.push(gain(smoothed, f.proxy.neighbourhood(x, y).2));
+                kept.push(smoothed);
+            }
+        }
+        (gains, kept)
+    }
+
+    /// A moving disc over still ground, 8 pixels/frame, fresh 1-sample multiplicative light noise, a known edit.
+    /// The paired scene has the same noise but no disc. Trail is mean absolute log2 gain difference in the band
+    /// just uncovered (outside the current 5x5 footprint); change is mean absolute log2 gain delta on still ground.
+    /// Noise draw follows the reference project's tests/hold_test.cpp (v0.5.29), so no random dependency is needed.
+    #[test]
+    fn moving_noisy_disc_keeps_gain_without_dragging_old_light_with_correct_wrong_or_no_vectors() {
+        const W: u32 = 192;
+        const H: u32 = 48;
+        let disc = |x: u32, y: u32, f: u32, margin: f32| {
+            let cx = 32.0 + (f % 16) as f32 * 8.0;
+            (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - 24.0).powi(2) < (12.0 + margin).powi(2)
+        };
+        let noise = |x: u32, y: u32, frame: u32| {
+            let mut hash = x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ frame.wrapping_mul(83492791);
+            let mut n = 0.0;
+            for _ in 0..3 {
+                hash ^= hash >> 16;
+                hash = hash.wrapping_mul(0x7feb352d);
+                hash ^= hash >> 15;
+                hash = hash.wrapping_mul(0x846ca68b);
+                hash ^= hash >> 16;
+                n += (hash & 0xffffff) as f32 / 16777216.0 - 0.5;
+            }
+            (1.2 * n).exp()
+        };
+        for mode in ["correct", "wrong", "none"] {
+            let mut measured = Vec::new();
+            for old in [true, false] {
+                let (mut hist, mut control_hist) = (None, None);
+                let mut last: Option<Vec<f32>> = None;
+                let (mut trail, mut change, mut trails, mut changes) = (0.0f64, 0.0f64, 0u64, 0u64);
+                for f in 0..64 {
+                    let (mut proxy, mut answers, mut control, mut control_answers, mut mv) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    for y in 0..H {
+                        for x in 0..W {
+                            let on_disc = disc(x, y, f, 0.0);
+                            let n = noise(x, y, f);
+                            let ground = 0.12 * n;
+                            let light = if on_disc { 0.4 * n } else { ground };
+                            // The answer carries this exact noise draw; only the known network gain changes.
+                            let ground_gain = 1.3 + 0.08 * (n - 1.0);
+                            proxy.push(light);
+                            answers.push(light * if on_disc { 0.65 } else { ground_gain });
+                            control.push(ground);
+                            control_answers.push(ground * ground_gain);
+                            mv.push(if mode == "wrong" {
+                                (8.0, 0.0)
+                            } else if on_disc {
+                                (-8.0, 0.0)
+                            } else {
+                                (0.0, 0.0)
+                            });
+                        }
+                    }
+                    let grid = |values| Grid { width: W, height: H, values };
+                    // Without the disc, correct vectors are zero everywhere: no phantom moving foreground.
+                    let control_mv = vec![if mode == "wrong" { (8.0, 0.0) } else { (0.0, 0.0) }; (W * H) as usize];
+                    let frame = |answers, proxy, history| FrameInputs {
+                        answers: grid(answers),
+                        proxy: grid(proxy),
+                        history,
+                        mvec: (mode != "none").then_some(mv.as_slice()),
+                        mv_scale: (1.0, 1.0),
+                        jitter_change: (0.0, 0.0),
+                    };
+                    let run = if old { old_frame_gains } else { frame_gains };
+                    let (gains, kept) = run(&frame(&answers, &proxy, hist.as_deref()));
+                    let control_frame =
+                        FrameInputs { mvec: (mode != "none").then_some(control_mv.as_slice()), ..frame(&control_answers, &control, control_hist.as_deref()) };
+                    let (control_gains, control_kept) = run(&control_frame);
+                    if f >= 16 && f % 16 >= 3 {
+                        for y in 3..H - 3 {
+                            for x in 3..W - 3 {
+                                let at = (y * W + x) as usize;
+                                if disc(x, y, f - 1, 0.0) && !disc(x, y, f, 3.0) {
+                                    trail += f64::from((gains[at] / control_gains[at]).log2().abs());
+                                    trails += 1;
+                                }
+                                if !(8..H - 8).contains(&y) {
+                                    change += f64::from((gains[at] / last.as_ref().unwrap()[at]).log2().abs());
+                                    changes += 1;
+                                }
+                            }
+                        }
+                    }
+                    assert!(gains.iter().all(|v| v.is_finite() && (GAIN_MIN..=GAIN_MAX).contains(v)));
+                    last = Some(gains);
+                    hist = Some(kept);
+                    control_hist = Some(control_kept);
+                }
+                assert!(trails > 0 && changes > 0);
+                measured.push((trail / trails as f64, change / changes as f64));
+            }
+            let (old, new) = (measured[0], measured[1]);
+            eprintln!("pre-RR moving disc ({mode} vectors): old trail {:.6}, change {:.6}; new trail {:.6}, change {:.6} stops", old.0, old.1, new.0, new.1);
+            assert!(new.0 < 0.05 && old.0 > 0.05, "{mode}: trail {measured:?}");
+            assert!(new.1 < 0.05 && old.1 > 0.05, "{mode}: change {measured:?}");
+        }
     }
 
     /// The apply's slot starts again where the network's frame kept no history (a game reset, a scene cut the host saw,
@@ -861,6 +1018,6 @@ mod tests {
             mv_scale: (1.0, 1.0),
             jitter_change: (0.0, 0.0),
         };
-        assert_eq!(frame_gains(&f).1[1], 0.5, "no history: this frame's mean");
+        assert_eq!(frame_gains(&f).1[1], 1.0, "no history: this frame's gain");
     }
 }

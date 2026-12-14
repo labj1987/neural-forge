@@ -4,18 +4,14 @@
 // network's answer, a luminance gain is multiplied onto RR's colour input, so RR keeps its own noise and only the
 // slowly changing light moves. The GPU side of `preupscale::pre_rr::frame_gains` (its CPU reference), step for step.
 //
-// Two dispatches over the colour input's extent (`p.stage`):
-// 0. Per pixel: the answer as the decode would write it (`decoded`, preupscale_decode.comp's functions, copied:
-//    keep the two the same), the minimum, maximum and mean of its luminance in the 3x3 around the pixel (the edge
-//    repeated), and the mean of the original's luminance there. The mean answer is blended toward the slot's
-//    history (clamped first to the minimum..maximum, kept `p.keep`, none when 0), read where the pixel was in the
-//    previous frame (`p.motion`: the native pass's motion field, as native_composite.comp reprojects; in place
-//    without; none off the frame, at a non-number vector, or where the scene-cut detector cut this frame), and
-//    written to the other history buffer for the next frame; the gain = smoothed / original mean, within 0.5..2, 1 where the original is dark or
-//    either is not a number, goes to `u_gain`.
-// 1. Per pixel: the colour input's rgb times its gain (alpha untouched).
-// With an unusable exposure value the colour input is not written (as the decode); stage 0 then writes gain 1 and a
-// history that is not a number, so the next frame has none.
+// Gain history adapted with the author's written permission from SpatialHub Neural v0.5.29, commit 784c28d:
+// shaders/nr_blend.comp (gainNow, gainBefore, kGain* and main), shaders/nr_post.comp (guidedGain).
+// Permission: https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344
+// Two dispatches: stage 0 sums linear-light answer and actual encoded proxy in a 5x5, bounds the previous GAIN
+// to now +/- max(2.5 standard errors of the 25 bounded ratios, 2% of now), and keeps p.keep of it (90% with
+// vectors, 60% in place). Stage 1 multiplies RR's noisy colour by the gain, leaving alpha untouched.
+// Reprojection, jitter, cuts and unusable-exposure handling are shared with the hold. Histories hold gains.
+// With an unusable exposure stage 0 writes gain 1 and NaN history, and stage 1 leaves the colour untouched.
 //
 // Set 0 is preupscale_decode.comp's (the same layout and bindings); the push constants start with its Params.
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -27,7 +23,7 @@ layout(set = 0, binding = 2, std430) readonly buffer Exposure {
 } u_exposure;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D u_answer;
 
-// The slot's two history buffers (f32 luminance per pixel, rows of the colour input's width): `p.flip` reads one and
+// The slot's two history buffers (f32 gain per pixel, rows of the colour input's width): `p.flip` reads one and
 // writes the other.
 layout(set = 1, binding = 0, std430) buffer HistoryA { float v[]; } u_history_a;
 layout(set = 1, binding = 1, std430) buffer HistoryB { float v[]; } u_history_b;
@@ -53,20 +49,12 @@ layout(push_constant) uniform Params {
   uint cut_check;    // 1: u_state.cut drops the history
 } p;
 
-const float KNEE = 0.75;
-const float K = 5.770780;
-const float CLAMPED = 0.999;
-const float FADE_SRGB = 0.954;
-const float FADE_LINEAR = 0.9;
-const uint KEEP_CLAMPED = 1u;
 const uint LINEAR = 2u;
-const uint ACES = 4u;
-const float ACES_WHITE = 3.0;
-const float HALF_MAX = 65504.0;
-// pre_rr::GAIN_MIN, GAIN_MAX, DARK.
 const float GAIN_MIN = 0.5;
 const float GAIN_MAX = 2.0;
 const float DARK = 1.0e-4;
+const float GAIN_CLIP = 2.5;
+const float GAIN_FLOOR = 0.02;
 
 bool exposure_ok(float e) {
   return e > 1e-6 && e < 65504.0;
@@ -77,75 +65,11 @@ float srgb_eotf(float s) {
   return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
 }
 
-float shoulder_inverse(float y) {
-  y = min(y, 1.0 - 1e-4);
-  return y >= KNEE ? KNEE - log(1.0 - (y - KNEE) / 0.25) / K : y;
-}
-
-float decode(float answer, float inv_scale) {
-  float v = (p.flags & LINEAR) != 0u ? (isnan(answer) ? 0.0 : clamp(answer, 0.0, 1.0)) : srgb_eotf(answer);
-  return min(shoulder_inverse(v) * inv_scale, HALF_MAX);
-}
-
-float aces(float x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-
-vec3 aces3(vec3 x) {
-  return vec3(aces(x.r), aces(x.g), aces(x.b));
-}
-
-float srgb_oetf(float c) {
-  c = clamp(c, 0.0, 1.0);
-  return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-
-bool finite3(vec3 v) {
-  return !any(isnan(v)) && !any(isinf(v));
-}
-
-vec3 sanitized(vec3 v) {
-  return mix(clamp(v, vec3(0.0), vec3(HALF_MAX)), vec3(0.0), bvec3(isnan(v.r) || isinf(v.r), isnan(v.g) || isinf(v.g), isnan(v.b) || isinf(v.b)));
-}
-
-vec3 aces_decode(vec3 original, vec3 answer, float exposure, bool recover) {
-  if (!finite3(original) || !finite3(answer)) {
-    return original;
-  }
-  vec3 hdr = sanitized(original);
-  vec3 x = hdr * exposure;
-  vec3 curve = aces3(x);
-  vec3 ratio = x / max(curve, vec3(1e-6));
-  if (!finite3(ratio) || any(lessThan(ratio, vec3(0.0)))) {
-    return hdr;
-  }
-  vec3 result = vec3(srgb_eotf(answer.r), srgb_eotf(answer.g), srgb_eotf(answer.b)) * ratio / exposure;
-  if (recover) {
-    float preserve = smoothstep(1.0, 8.0, max(x.r, max(x.g, x.b)));
-    float shoulder = smoothstep(0.75, 0.99, max(srgb_oetf(curve.r), max(srgb_oetf(curve.g), srgb_oetf(curve.b))));
-    result = mix(result, hdr, preserve * shoulder);
-  }
-  return finite3(result) ? clamp(result, vec3(0.0), vec3(HALF_MAX)) : original;
-}
-
-// What preupscale_decode.comp writes at `at` (rgb).
-vec3 decoded(ivec2 at, vec3 original, float e) {
-  vec3 encoded = imageLoad(u_encoded, at).rgb;
-  vec3 answer = imageLoad(u_answer, at).rgb;
-  bool keep = (p.flags & KEEP_CLAMPED) != 0u;
-  if ((p.flags & ACES) != 0u) {
-    return aces_decode(original, answer, e * ACES_WHITE / p.paper_white, keep);
-  }
-  float inv_scale = p.paper_white / e;
-  vec3 result = vec3(decode(answer.r, inv_scale), decode(answer.g, inv_scale), decode(answer.b, inv_scale));
-  float peak = max(encoded.r, max(encoded.g, encoded.b));
-  if (keep && peak >= CLAMPED) {
-    result = original;
-  } else if (keep) {
-    float fade = (p.flags & LINEAR) != 0u ? FADE_LINEAR : FADE_SRGB;
-    result = mix(result, original, smoothstep(fade, CLAMPED, peak));
-  }
-  return result;
+// Compare the answer with exactly the proxy the network saw, in the same linear light.
+// Full scene colour would change the ratio through the encode's shoulder / ACES curve.
+vec3 linear_light(vec3 code) {
+  return (p.flags & LINEAR) != 0u ? clamp(code, vec3(0.0), vec3(1.0))
+    : vec3(srgb_eotf(code.r), srgb_eotf(code.g), srgb_eotf(code.b));
 }
 
 float luminance(vec3 rgb) {
@@ -181,27 +105,27 @@ void main() {
     imageStore(u_colour, ivec2(xy), vec4(original.rgb * g, original.a));
     return;
   }
-  float lo = uintBitsToFloat(0x7f800000u);
-  float hi = uintBitsToFloat(0xff800000u);
-  float answers = 0.0;
-  float originals = 0.0;
+  float answers = 0.0, proxies = 0.0, sum = 0.0, squares = 0.0;
   ivec2 last = ivec2(p.size) - 1;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
       ivec2 q = clamp(ivec2(xy) + ivec2(dx, dy), ivec2(0), last);
-      vec3 original = imageLoad(u_colour, q).rgb;
-      float a = luminance(decoded(q, original, e));
-      lo = min(lo, a);
-      hi = max(hi, a);
+      float a = luminance(linear_light(imageLoad(u_answer, q).rgb));
+      float proxy = luminance(linear_light(imageLoad(u_encoded, q).rgb));
       answers += a;
-      originals += luminance(original);
+      proxies += proxy;
+      float ratio = clamp(a / max(proxy, DARK), 0.25, 4.0);
+      sum += ratio;
+      squares += ratio * ratio;
     }
   }
-  float mean = answers / 9.0;
-  float proxy = originals / 9.0;
-  float smoothed = mean;
+  float mean = sum / 25.0;
+  float error = sqrt(max(squares / 25.0 - mean * mean, 0.0) / 25.0);
+  bool valid = finite(answers) && finite(proxies) && proxies / 25.0 > DARK;
+  float now = valid ? clamp(answers / proxies, GAIN_MIN, GAIN_MAX) : 1.0;
+  float g = now;
   bool cut = p.cut_check != 0u && u_state.cut != 0u;
-  if (p.keep > 0.0 && !cut) {
+  if (valid && p.keep > 0.0 && !cut) {
     // pre_rr::reproject: the texel's centre plus its vector times the scale plus the jitter's change.
     uint from = at;
     bool inside = true;
@@ -216,18 +140,15 @@ void main() {
       }
     }
     float h = p.flip == 0u ? u_history_a.v[from] : u_history_b.v[from];
-    if (inside && finite(h)) {
-      smoothed = clamp(h, lo, hi) * p.keep + mean * (1.0 - p.keep);
+    if (inside && finite(h) && h > 0.0) {
+      float reach = max(GAIN_CLIP * error, GAIN_FLOOR * now);
+      g = clamp(h, now - reach, now + reach) * p.keep + now * (1.0 - p.keep);
     }
-  }
-  float g = 1.0;
-  if (finite(smoothed) && finite(proxy) && proxy > DARK) {
-    g = clamp(smoothed / proxy, GAIN_MIN, GAIN_MAX);
   }
   u_gain.g[at] = g;
   if (p.flip == 0u) {
-    u_history_b.v[at] = smoothed;
+    u_history_b.v[at] = g;
   } else {
-    u_history_a.v[at] = smoothed;
+    u_history_a.v[at] = g;
   }
 }

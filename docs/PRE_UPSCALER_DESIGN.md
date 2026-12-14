@@ -2153,8 +2153,11 @@ from the frame after the identification, no Ray Reconstruction line).
 Nothing is held before Ray Reconstruction by default (the section above). Issue #63's reporter ran the model before
 RR in their own project and wrote up what made it stable: the first attempt flickered (each frame the network
 answers different path-tracing noise, and RR accumulates a different edit every frame), then ghosted. Their four
-fixes are the design of an opt-in mode, `NEURAL_FORGE_PRE_RR=1`, implemented here from the write-up (no code
-taken). Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; its GPU apply is
+fixes are the design of an opt-in mode, `NEURAL_FORGE_PRE_RR=1`. The gain history is adapted from
+SpatialHub Neural **v0.5.29, commit `784c28d`**, `shaders/nr_blend.comp` (`gainNow`, `gainBefore`, `kGain*`, `main`)
+and `shaders/nr_post.comp` (`guidedGain`), with the author's
+[written permission](https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344).
+`docs/CHANGES.md` 0.5.29 explains why keeping the old answer ghosted. Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; its GPU apply is
 `shaders/preupscale_rr_gain.comp`. It is wired (below) and checked on lavapipe, but not yet run in a game; what remains
 is listed at the end.
 
@@ -2167,22 +2170,28 @@ is listed at the end.
    `motion vectors 0x...` lines in Cyberpunk 2077 on both RR evaluate variants (16 and 50 launches). The pick is
    logged once. Units are Super Resolution's (render pixels, x and y in the first two channels), so the hold's
    reprojection rule is reused (`prev = x + mv * MV.Scale + jitter[t-1] - jitter[t]`, `pre_rr::reproject`).
-2. **Its own history.** One slot, RR's alone (`pre_rr::Histories`; Super Resolution's holds keep theirs in the native
-   pass). It keeps `KEEP` = 85% of the reprojected previous
-   answer each frame and starts again on a size change, a new identification of DLSS's inputs, or a reset (the
-   game's, a gap, or a scene cut: the hold's existing detector, `scene_cut.rs`).
-3. **A luminance gain on RR's input, not detail.** Per texel of the network's grid: the 3x3 mean of the answers'
-   luminance, smoothed through the history, over the 3x3 mean of the proxy's luminance, clamped to 0.5..2 (1 where
-   the proxy is dark or a value is not a number), multiplied onto RR's colour input before RR evaluates
-   (`pre_rr::gain`, `pre_rr::Gpu::record`). The finest detail is given up there: RR would denoise it away anyway.
-4. **Against ghosting.** The kept history is clamped to the minimum and maximum of this frame's answers in the
-   texel's 3x3 before blending (`pre_rr::blend`); without motion vectors an in-place history keeps at most
-   `KEEP_IN_PLACE` = 60%.
+2. **Its own gain history.** One slot, RR's alone (`pre_rr::Histories`; Super Resolution's holds keep theirs in
+   the native pass). The two history buffers hold gains, never previous frames' light. The slot starts again on a
+   size or identification change, the game's reset, a gap or a scene cut (the existing detector, `scene_cut.rs`).
+3. **This frame's gain and uncertainty.** Sum the answer's luminance and the proxy's luminance over the pixel's
+   **5x5** neighbourhood (edge repeated), then divide the sums and clamp to **0.5..2**. Compute the standard error
+   of the **25 individual ratios**, each clamped to **0.25..4**:
+   `error = sqrt(max(mean(ratio²) - mean(ratio)², 0) / 25)`.
+   Both images are put into the same linear light (sRGB EOTF, or unchanged with the linear transfer). The denominator
+   is **the stored encoded proxy the network really saw**, `u_encoded`, not the full HDR colour input: exposure,
+   the shoulder and ACES can make those different. Comparing that proxy to its answer cancels their shared noise
+   instead of treating the tone curve as a network edit. A dark proxy neighbourhood (mean <= `1e-4`) or unusable
+   light gives gain 1. An unusable exposure skips the colour write and invalidates the next history, as before.
+4. **Keep the gain within this frame's uncertainty.** Read the previous gain where the pixel was according to RR's
+   motion vectors and the jitter change. There is none on a first frame, off the picture, with a nonfinite vector,
+   at a cut or after reset. Clamp it to `now +/- max(2.5 * error, 0.02 * now)` and blend **90%** of that bounded
+   history with **10%** of `now`; without vectors keep **60%** in place. Multiply RR's own noisy colour input by
+   that kept gain (alpha untouched). No old answer is divided by this frame's light.
 
 With the switch off, the hold's rule is unchanged (`pre_rr::holds_before(false, rr)` is `!rr`); with it on and no
 RR running, nothing changes (`pre_rr::holds`). `pre_rr::frame_gains` is the CPU reference of one frame on
 the grid; the tests check the resets, the motion-vector pick, the clamp, the gain's bounds and that
-the history halves the frame-to-frame swing of a flickering answer.
+the gain stays stable under fresh noise in a synthetic moving scene, also with wrong or absent vectors.
 
 How it is wired:
 
@@ -2199,9 +2208,8 @@ How it is wired:
   (`HdrPass::ensure_pre_rr`: its own two history buffers and gain buffer, nothing Super Resolution's holds read) and
   marks the cache's hold `armed`, so the edit cache refreshes every time (the edit it carries is the answer's, which
   this hold does not write). `HdrPass::record_decode` then records the gain shader in place of the decode: stage 0
-  computes, per pixel, the decoded answer exactly as the decode would write it, the 3x3 minimum, maximum and mean of
-  its luminance, the 3x3 mean of the original's, the blend toward the slot's history and the gain, and writes the next
-  history; stage 1 multiplies the colour input by the gain. The lavapipe test
+  computes, per pixel, the 5x5 ratio of sums and the standard error in linear proxy light, bounds and blends the
+  previous gain and writes that gain to the next history; stage 1 multiplies the full colour input by the gain. The lavapipe test
   `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames,
   and `a_split_hold_before_ray_reconstruction_applies_the_gain_with_its_history` runs the split native hold with it.
 - **A second GPU.** With the network asked onto another GPU (`NEURAL_FORGE_OFFLOAD_GPU`) a hold before RR would write
@@ -2221,7 +2229,7 @@ placements equal with the switch on and off), and `record_decode` with no `pre_r
   shaders read: the edit cache's accumulated f32 field, or DLSS's packed halves with the cache off), its `MV.Scale` and
   the jitter's change, as `pre_rr::reproject` (`NativePass::gain_buffers` bound by `pre_rr::Gpu::bind_pass`, the
   frame's decision from `NativePass::gain_frame` given by `pre_rr::Gpu::set_frame`), keeping
-  `KEEP`; without vectors it stays in place and keeps `KEEP_IN_PLACE`. The slot starts again where the network's
+  `KEEP` = 90%; without vectors it stays in place and keeps `KEEP_IN_PLACE` = 60%. The slot starts again where the network's
   frame keeps no history (a game reset, a scene cut seen on the host, a gap: `pre_rr::frame_keep`) and, on the GPU,
   where the scene-cut detector cut this frame (the native state's `cut` word, which `native_composite.comp` reads
   too). Because the apply's push constants need that decision, a hold before RR decides the frame's history before
@@ -2230,6 +2238,25 @@ placements equal with the switch on and off), and `record_decode` with no `pre_r
   `the_ray_reconstruction_slot_restarts_on_a_reset_or_a_cut`, and
   `without_the_switch_the_write_back_is_the_decode_byte_for_byte` (an RR-shaped frame decoded with no hold before RR
   is byte for byte what a pass without the apply writes).
+
+Synthetic regression (`pre_rr::tests::moving_noisy_disc_keeps_gain_without_dragging_old_light_with_correct_wrong_or_no_vectors`):
+a disc crosses still ground at 8 pixels/frame with a fresh 1-sample noise draw, paired with the same ground and noise
+without the disc. A known gain edits each material; a small noise-dependent perturbation makes the stability check
+nontrivial. Trail is mean absolute `log2(gain / control_gain)` in the band just uncovered, outside the current 5x5
+footprint; change is mean absolute frame-to-frame `log2` gain difference on still ground. After 16 warm-up frames,
+the test measures 39 frames away from the disc's wrap, and requires **both metrics below 0.05 stops for the new
+recipe and above 0.05 for the old** (3x3 mean-answer history, 85%/60%):
+
+| Vectors | Old trail | New trail | Old change | New change |
+|---|---:|---:|---:|---:|
+| Correct | 0.342291 | 0.027146 | 0.305406 | 0.003563 |
+| Wrong (+8 everywhere) | 0.112275 | 0.027637 | 0.306186 | 0.011938 |
+| None (in place) | 0.290176 | 0.018855 | 0.240700 | 0.010108 |
+
+All values are stops, from this CPU synthetic scene, not the reference project's network or a real game. GPU tests
+also compare the linear, sRGB and ACES transfers with the actual encoded proxy, including an identity answer on
+highlights and resuming after unusable exposure. The split-hold reference reads back the network's proxy and answer,
+linearizing both, instead of comparing a decoded answer against full scene colour.
 
 Still to do: the A/B against the after-RR path in Cyberpunk 2077 with path tracing on an NVIDIA GPU (recorded with
 `vw`, as every game run), including the cost of running the network on every frame there; it is also the first check

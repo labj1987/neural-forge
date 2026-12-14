@@ -303,6 +303,20 @@ mod tests {
     use super::reference::*;
     use super::*;
 
+    /// A 10-bit SDR frame composes with the sRGB transfer and an HDR10 one with PQ (the second GPU's present takes both).
+    #[test]
+    fn the_transfer_follows_the_real_ten_bit_format() {
+        use neural_forge_protocol::enums::proxy_format::*;
+        for format in [SDR10_RGB, SDR10_BGR] {
+            assert_eq!(Transfer::for_format(format), Some(Transfer::Srgb), "format {format}");
+        }
+        if enabled() {
+            for format in [PQ10_RGB, PQ10_BGR] {
+                assert!(matches!(Transfer::for_format(format), Some(Transfer::Pq { .. })), "format {format}");
+            }
+        }
+    }
+
     #[test]
     fn the_settings_parse_and_clamp() {
         assert!(parse_enabled(None));
