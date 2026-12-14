@@ -3853,6 +3853,9 @@ name = "neural-forge-protocol"
 version = "4.7.0"
 dependencies = [
  "libc",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
