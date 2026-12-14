@@ -566,8 +566,15 @@ pub(crate) struct Second {
     /// (`present_loop`), so a program below the layer can tell which game frame a shown frame came from.
     pub present_id: bool,
     /// The frames go to a finished-frame sink's [`crate::gpu2_sink::Pool`] instead of a real swapchain: no surface query,
-    /// no acquire and no present reaches the driver. Made by the tests of this slice; slice 4 reads the environment.
+    /// no acquire and no present reaches the driver.
     sink: bool,
+    /// The sink's connection to its consumer, when the sink is on: driven by the presenter thread, and kept across
+    /// swapchains (a resize retires the generation, it does not end the session).
+    session: Mutex<Option<Arc<Mutex<crate::gpu2_sink::Session>>>>,
+    /// The sink's pool does not need the GPU to export timelines (the test rig's lavapipe device cannot): the
+    /// production path always asks [`crate::gpu2_sink::Pool::new`], which refuses such a GPU.
+    #[cfg(test)]
+    sink_no_export: bool,
     /// The test's injected failure of the presenter's upload: its submit is refused.
     fail_upload: AtomicBool,
     /// A swapchain of the game is being shown on it (one at a time: its queue is one presenter's).
@@ -610,11 +617,26 @@ impl Second {
             import,
             present_id,
             sink,
+            session: Mutex::new(None),
+            #[cfg(test)]
+            sink_no_export: false,
             fail_upload: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             failed: Mutex::new(None),
             header,
         }
+    }
+
+    /// The sink's session, when the sink is on and a swapchain has been made: the presenter thread pumps it, and the
+    /// frame path reads `ready` from it.
+    pub(crate) fn sink_session(&self) -> Option<Arc<Mutex<crate::gpu2_sink::Session>>> {
+        self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The game's end for the sink: END to the consumer and the pools destroyed, once every presenter is joined.
+    pub(crate) fn shutdown(&self) {
+        let Some(session) = self.sink_session() else { return };
+        session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shutdown();
     }
 
     /// Why the second GPU stopped showing frames this session, if it did.
@@ -645,8 +667,37 @@ impl Second {
         // into the pool's images under a handle of the layer's own.
         if self.sink {
             let generation = POOL_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let texels = u64::from(info.image_extent.width) * u64::from(info.image_extent.height);
-            let pool = crate::gpu2_sink::Pool::new_without_export(
+            // The session's budget, not the texel count: drivers align image memory, so the actual allocations run
+            // above three times the texel bytes and a texel-priced budget refuses every real pool.
+            let budget = crate::gpu2_sink::BUDGET;
+            #[cfg(test)]
+            let pool = if self.sink_no_export {
+                crate::gpu2_sink::Pool::new_without_export(
+                    &self.device,
+                    &self.instance,
+                    self.physical,
+                    self.family,
+                    self.queue,
+                    info.image_extent,
+                    info.image_format,
+                    generation,
+                    budget,
+                )
+            } else {
+                crate::gpu2_sink::Pool::new(
+                    &self.device,
+                    &self.instance,
+                    self.physical,
+                    self.family,
+                    self.queue,
+                    info.image_extent,
+                    info.image_format,
+                    generation,
+                    budget,
+                )
+            };
+            #[cfg(not(test))]
+            let pool = crate::gpu2_sink::Pool::new(
                 &self.device,
                 &self.instance,
                 self.physical,
@@ -655,15 +706,52 @@ impl Second {
                 info.image_extent,
                 info.image_format,
                 generation,
-                // The three images, priced as they will actually be allocated.
-                crate::gpu2_sink::IMAGES as u64 * texels * texel_bytes(info.image_format).unwrap_or(4),
-            )
-            .map_err(|why| format!("the sink's pool could not be made ({why})"))?;
+                budget,
+            );
+            let pool = pool.map_err(|why| format!("the sink's pool could not be made ({why})"))?;
             let pool = Arc::new(Mutex::new(pool));
             let images = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).images();
             let handle = register_pool(pool.clone());
             // SAFETY: as the contract.
             unsafe { self.shower.create_pool(&pool, handle, info) };
+            // The session outlives the swapchain: a resize retires the generation and CONFIGs a higher one, it does
+            // not end the connection. A generation the budget cannot hold leaves the sink paused until one is freed.
+            let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match session.as_mut() {
+                None => {
+                    let (device_uuid, driver_uuid) = unsafe { crate::gpu2_sink::uuids(&self.instance, self.physical) };
+                    let maker = {
+                        let (device, instance, physical, family, queue) = (self.device.clone(), self.instance.clone(), self.physical, self.family, self.queue);
+                        #[cfg(test)]
+                        let export = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).timeline_export;
+                        // The extent and format come from the session (the live swapchain's), not from the first
+                        // swapchain: a resize followed by a reconnect must not make the old size.
+                        move |generation: u64, extent: vk::Extent2D, format: vk::Format| {
+                            // A GPU that cannot export timelines only happens in the test rig (production asks
+                            // `Pool::new`, which refuses such a GPU), and there the pool is made without it.
+                            #[cfg(test)]
+                            let made = if export {
+                                crate::gpu2_sink::Pool::new(&device, &instance, physical, family, queue, extent, format, generation, budget)
+                            } else {
+                                crate::gpu2_sink::Pool::new_without_export(&device, &instance, physical, family, queue, extent, format, generation, budget)
+                            };
+                            #[cfg(not(test))]
+                            let made = crate::gpu2_sink::Pool::new(&device, &instance, physical, family, queue, extent, format, generation, budget);
+                            made.map(|p| Arc::new(Mutex::new(p)))
+                        }
+                    };
+                    let path = crate::gpu2_sink::sink_path().expect("the sink is on");
+                    *session = Some(Arc::new(Mutex::new(crate::gpu2_sink::Session::new(path, device_uuid, driver_uuid, pool.clone(), maker))));
+                }
+                Some(session) => {
+                    // A generation that cannot take the new pool pauses the session (frames are dropped before the
+                    // upload) until the retired generation is gone; the presenter adopts the session's live pool
+                    // (None while paused) after every pump.
+                    if let Err(why) = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(pool) {
+                        crate::log!("[present2] the sink's resize failed: {why}");
+                    }
+                }
+            }
             return Ok((handle, images.to_vec(), vk::PresentModeKHR::FIFO));
         }
         let s = &self.surface;
@@ -989,8 +1077,12 @@ impl Shared {
 /// The presenter's resources on the second device.
 struct SecondSide {
     swapchain: vk::SwapchainKHR,
-    /// The finished-frame sink's pool the frames go into, when there is one (else `swapchain` is real).
+    /// The finished-frame sink's pool the frames go into, when there is one (else `swapchain` is real). The session
+    /// owns the live pool and the presenter adopts it after a pump when it changed (a pause's resume, a new
+    /// generation): `admit` carries the swapchain's numbers the shower's record is made with, so the new pool's
+    /// images are admitted under the same handle.
     sink: Option<Arc<Mutex<crate::gpu2_sink::Pool>>>,
+    admit: Option<(vk::Format, vk::ColorSpaceKHR, vk::Extent2D, vk::ImageUsageFlags)>,
     images: Vec<vk::Image>,
     stages: Vec<Stage>,
     pool: vk::CommandPool,
@@ -1053,6 +1145,8 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Signal {
     pub queue: vk::Queue,
+    /// The family of `queue` on the game's device: the game's window's command pool is made there.
+    pub family: u32,
     pub lock: Arc<Mutex<()>>,
 }
 
@@ -1071,6 +1165,8 @@ pub(crate) struct Virtual {
     pub shared: Arc<Shared>,
     second: Arc<Second>,
     signal: Signal,
+    /// The game's own window: a real swapchain of the game's device for this surface, with one frame shown in it.
+    window: Mutex<Option<vk::SwapchainKHR>>,
     inner: Mutex<Inner>,
 }
 
@@ -1133,6 +1229,15 @@ pub(crate) unsafe fn sink_frame(info: &vk::PresentInfoKHR) -> u64 {
         next = node.p_next;
     }
     number
+}
+
+/// Points the layer's handle at `pool` instead of the pool it stood for: the session's live pool changed (a pause's
+/// resume, a new generation), and the game's handle stands for the new one from now on.
+fn retarget_pool(swapchain: vk::SwapchainKHR, pool: Arc<Mutex<crate::gpu2_sink::Pool>>) {
+    let mut all = POOLS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = all.iter_mut().find(|(h, _)| *h == swapchain) {
+        entry.1 = pool;
+    }
 }
 
 /// Unregisters the pool of one of the layer's pool handles.
@@ -1409,6 +1514,8 @@ impl Virtual {
                 }
             }
             // The presenter's own: a pool for its queue's family, one buffer, a fence, the acquire's semaphore.
+            let sink = crate::gpu2_present::pool(swapchain);
+            let admit = sink.as_ref().map(|_| (info.image_format, info.image_color_space, info.image_extent, info.image_usage));
             let sd = &second.device;
             let side = (|| -> ash::prelude::VkResult<SecondSide> {
                 let pool = sd.create_command_pool(
@@ -1422,16 +1529,7 @@ impl Virtual {
                     Ok((cmds[0], fence, acquired))
                 });
                 match made {
-                    Ok((cmd, fence, acquired)) => Ok(SecondSide {
-                        swapchain,
-                        sink: crate::gpu2_present::pool(swapchain),
-                        images: Vec::new(),
-                        stages: Vec::new(),
-                        pool,
-                        cmd,
-                        fence,
-                        acquired,
-                    }),
+                    Ok((cmd, fence, acquired)) => Ok(SecondSide { swapchain, sink, admit, images: Vec::new(), stages: Vec::new(), pool, cmd, fence, acquired }),
                     Err(e) => {
                         sd.destroy_command_pool(pool, None);
                         Err(e)
@@ -1468,8 +1566,28 @@ impl Virtual {
                 shared: Arc::new(Shared::new()),
                 second: second.clone(),
                 signal: game.signal.clone(),
+                window: Mutex::new(None),
             })
         }
+    }
+
+    /// The game's window swapchain, replacing any it has (destroyed here): the sink shows the game's frames to its
+    /// consumer, so the window would never get a buffer of its own without one.
+    ///
+    /// # Safety
+    /// `sc` is a real swapchain of the game's device for this surface and nothing of it is in use.
+    pub(crate) unsafe fn set_window(&self, sc: vk::SwapchainKHR) {
+        let old = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(sc);
+        if let Some(old) = old {
+            // SAFETY: as the contract; the game's device is live until it is destroyed.
+            unsafe { ash::khr::swapchain::Device::new(&self.second.instance, &self.game).destroy_swapchain(old, None) };
+        }
+    }
+
+    /// The window swapchain, taken (null without one): the game recreated its swapchain, and this one is destroyed
+    /// once its successor -- made with it as `oldSwapchain` -- is.
+    pub(crate) fn take_window(&self) -> vk::SwapchainKHR {
+        self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(vk::SwapchainKHR::null)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1770,6 +1888,9 @@ impl Virtual {
             if let Some((_, pool, _)) = inner.pool.take() {
                 d.destroy_command_pool(pool, None);
             }
+            if let Some(window) = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                ash::khr::swapchain::Device::new(&self.second.instance, d).destroy_swapchain(window, None);
+            }
             for s in &self.stages {
                 s.stage.destroy(d);
                 d.destroy_fence(s.fence, None);
@@ -1806,7 +1927,7 @@ unsafe fn present_loop(
     second: &Second,
     ring: &Ring,
     shared: &Shared,
-    side: SecondSide,
+    mut side: SecondSide,
     sources: &[(usize, vk::Fence)],
     bytes: u64,
     extent: vk::Extent2D,
@@ -1817,6 +1938,68 @@ unsafe fn present_loop(
     let mut logged = 0u64;
     let mut presents = 0u64;
     loop {
+        // The sink's connection, driven here and never blocking: a consumer that is not there costs the game nothing.
+        if second.sink_session().is_some() {
+            let session = second.sink_session().expect("just checked");
+            let mut session = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: the second device is live and this thread owns its queue until the side is given back.
+            if let Err(why) = unsafe { session.pump() } {
+                shared.fail(second, format!("the sink's session failed ({why})"));
+                ring.close();
+                break;
+            }
+            // The session owns the live pool: a pause's resume, or a fresh generation after a refused resize,
+            // changes it. The presenter adopts the new one here -- the registry entry behind the game's handle
+            // follows it, and the shower's finished-frame path is admitted to the new pool's images.
+            if let Some(live) = session.pool() {
+                let changed = side.sink.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &live));
+                if changed {
+                    let (format, color_space, extent, usage) = side.admit.expect("a sink side carries its admission");
+                    let info = vk::SwapchainCreateInfoKHR::default()
+                        .image_format(format)
+                        .image_color_space(color_space)
+                        .image_extent(extent)
+                        .image_usage(usage)
+                        .min_image_count(3);
+                    // SAFETY: the second device is live, `side.swapchain` is this thread's handle, and no game
+                    // frame is in flight for it (the ring's slots are the presenter's alone between takes).
+                    unsafe { second.shower.create_pool(&live, side.swapchain, &info) };
+                    retarget_pool(side.swapchain, live.clone());
+                    side.sink = Some(live.clone());
+                    side.images = live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).images().to_vec();
+                }
+            }
+        }
+        if said.elapsed() >= Duration::from_secs(1) {
+            said = Instant::now();
+            let (n, us) = (shared.copies.swap(0, Ordering::Relaxed), shared.copy_us.swap(0, Ordering::Relaxed));
+            if let Some(mean) = us.checked_div(n) {
+                shared.last_copy_us.store(mean, Ordering::Relaxed);
+            }
+            let (shown, skipped) = ring.counts();
+            let copy_ms = shared.last_copy_us.load(Ordering::Relaxed) as f64 / 1000.0;
+            if second.failed().is_none() {
+                // The sink's Status line: what the viewer got, or why nobody is getting anything -- never a claim
+                // that the second GPU shows frames when no consumer receives them.
+                let line = match second.sink_session() {
+                    Some(session) => {
+                        let g = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if g.ready() {
+                            let (delivered, dropped, _) = g.counts();
+                            format!("sent to the viewer: {delivered} sent, {dropped} dropped")
+                        } else {
+                            not_showing_line(g.reason().as_deref().unwrap_or("no viewer yet"))
+                        }
+                    }
+                    None => showing_line(&second.name, shown, skipped, copy_ms),
+                };
+                second.publish(&line);
+            }
+            if shown >= logged + 3600 {
+                logged = shown;
+                crate::log!("[present2] {}", showing_line(&second.name, shown, skipped, copy_ms));
+            }
+        }
         // SAFETY: take queries only Ready slots under the ring lock; claim cannot reset those fences meanwhile.
         let frame = match ring.take(Duration::from_millis(100), |k| unsafe { game.get_fence_status(sources[k].1) }) {
             Ok(Take::Closed) => break,
@@ -1863,20 +2046,25 @@ unsafe fn present_loop(
             ring.done(k, false);
             continue;
         }
+        // No consumer, or one not READY: the frame is dropped before the upload and the model work, and the game
+        // keeps its pace. Losing the consumer is not a GPU error, so the session simply reconnects.
+        if let Some(session) = second.sink_session() {
+            let ready = { session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ready() };
+            if !ready {
+                ring.done(k, false);
+                session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drop_frame();
+                continue;
+            }
+        }
         let (src, _) = sources[k];
         if let Some(Metadata(m)) = shared.hdr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             // SAFETY: the real swapchain, this thread's.
             unsafe { second.shower.set_hdr_metadata(side.swapchain, &m) };
         }
         let t = Instant::now();
-        // A slot both devices import is the same memory: nothing to copy.
-        if src as *const u8 != side.stages[k].ptr.cast_const() {
-            // SAFETY: both mappings are `bytes` long and distinct; the game's copy finished and nothing reads the
-            // second device's buffer (its last upload was waited for).
-            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, side.stages[k].ptr, bytes as usize) };
-        }
-        // The pool's next image, polled (never waited on): a full pool drops this frame -- no upload, no model work
-        // -- and the next present is tried. A full pool is not an error.
+        // The pool's next image, polled (never waited on) and asked for BEFORE anything is copied: a full pool drops
+        // this frame -- no copy, no upload, no model work -- and the next present is tried. A full pool is not an
+        // error.
         let offered = match &side.sink {
             Some(pool) => match pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acquire() {
                 Ok(Some(i)) => i,
@@ -1892,6 +2080,12 @@ unsafe fn present_loop(
             },
             None => usize::MAX,
         };
+        // A slot both devices import is the same memory: nothing to copy.
+        if src as *const u8 != side.stages[k].ptr.cast_const() {
+            // SAFETY: both mappings are `bytes` long and distinct; the game's copy finished and nothing reads the
+            // second device's buffer (its last upload was waited for).
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, side.stages[k].ptr, bytes as usize) };
+        }
         // SAFETY: the real swapchain and the presenter's own objects, on this thread only.
         let acquired = std::cell::Cell::new(false);
         let shown = unsafe {
@@ -1989,30 +2183,31 @@ unsafe fn present_loop(
                 if suboptimal {
                     shared.note(vk::Result::SUBOPTIMAL_KHR);
                 }
+                // FRAME after the finish: the pool recorded the image's release and its ready signal, so the frame is
+                // ready for the consumer with the value it carries. A session that is not READY dropped this frame
+                // above, before the upload.
+                if let (Some(pool), Some(session)) = (&side.sink, second.sink_session()) {
+                    let info = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last();
+                    if let Some(info) = info {
+                        session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).frame(info);
+                    }
+                }
             }
             Err(e) => {
                 ring.done(k, false);
+                // An image handed out above that was not delivered: back to the pool as abandoned, so its memory is
+                // not left held (and the retired pool can be reclaimed) when a frame fails after the acquire -- on
+                // the upload, on the present, or on the delivery itself.
+                if let (Some(pool), Some(i)) = (&side.sink, (offered != usize::MAX).then_some(offered)) {
+                    if let Err(why) = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).abandon(i) {
+                        crate::log!("[present2] the frame the sink did not take was left held: {why}");
+                    }
+                }
                 match frame_verdict(e, acquired.get()) {
                     Verdict::Stale(r) => shared.note(r),
                     Verdict::Busy => {}
                     _ => shared.fail(second, format!("showing a frame failed ({e:?})")),
                 }
-            }
-        }
-        if said.elapsed() >= Duration::from_secs(1) {
-            said = Instant::now();
-            let (n, us) = (shared.copies.swap(0, Ordering::Relaxed), shared.copy_us.swap(0, Ordering::Relaxed));
-            if let Some(mean) = us.checked_div(n) {
-                shared.last_copy_us.store(mean, Ordering::Relaxed);
-            }
-            let (shown, skipped) = ring.counts();
-            let copy_ms = shared.last_copy_us.load(Ordering::Relaxed) as f64 / 1000.0;
-            if second.failed().is_none() {
-                second.publish(&showing_line(&second.name, shown, skipped, copy_ms));
-            }
-            if shown >= logged + 3600 {
-                logged = shown;
-                crate::log!("[present2] {}", showing_line(&second.name, shown, skipped, copy_ms));
             }
         }
     }
@@ -3116,6 +3311,12 @@ mod tests {
         /// record of its own (the finished-frame path, as on a game's device) and every swapchain command the driver
         /// is asked for through it is counted.
         fn with_sink() -> Option<Self> {
+            Self::with_sink_at("/nowhere/nf-sink-rig.sock")
+        }
+
+        /// [`Rig::with_sink`], with the session's consumer path: a test can listen there and drive the session like
+        /// a real consumer.
+        fn with_sink_at(path: &'static str) -> Option<Self> {
             unsafe {
                 let mut rig = Self::with(false, false)?;
                 let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
@@ -3131,7 +3332,11 @@ mod tests {
                     &info,
                     false,
                 );
-                let second = Arc::new(Second::new(
+                // The channel's header, so a test reads the Status line the presenter publishes.
+                let channel = neural_forge_protocol::ShmHeader::default();
+                channel.init_defaults();
+                let channel: &'static neural_forge_protocol::ShmHeader = Box::leak(Box::new(channel));
+                let mut second = Second::new(
                     rig.other.0.clone(),
                     rig.instance.clone(),
                     rig.physical,
@@ -3143,11 +3348,24 @@ mod tests {
                     false,
                     false,
                     true,
-                    None,
-                ));
+                    Some(channel),
+                );
+                // Lavapipe answers the timeline query with export=false, so the test's pool does not need it.
+                second.sink_no_export = true;
+                // The rig's sink has a path (the session needs one) and no consumer.
+                crate::gpu2_sink::set_sink_path(Some(path));
+                let second = Arc::new(second);
                 rig.second = second;
                 Some(rig)
             }
+        }
+
+        /// The rig's sink session, made READY: the rig has no consumer, and the frames go to the pool as they do
+        /// with one that never reads.
+        fn ready_sink(rig: &Rig) {
+            let session = rig.second.sink_session().expect("the rig's second has a session");
+            let mut g = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.force_ready();
         }
 
         /// The pool of the rig's one sink target (the tests run one at a time, with `--test-threads=1`).
@@ -3205,7 +3423,7 @@ mod tests {
                 instance: &self.instance,
                 physical: self.physical,
                 // The test's one queue, used by one thread: the game's and the layer's own.
-                signal: Signal { queue: self.queue, lock: Arc::default() },
+                signal: Signal { queue: self.queue, family: 0, lock: Arc::default() },
                 import: self.import,
             };
             unsafe { Virtual::create(&game, &self.second, info, old) }.map(|h| lookup(h).expect("registered"))
@@ -3543,6 +3761,7 @@ mod tests {
         let Some(rig) = Rig::with_sink() else { return };
         let before = driver_counts();
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        Rig::ready_sink(&rig);
         let pool = rig.sink();
         for n in 0..6u64 {
             let shade = 10 + 20 * n as u8;
@@ -3560,7 +3779,26 @@ mod tests {
         assert_eq!(rig.second.failed(), None, "a full pool would not be an error, and none filled here");
         assert_eq!(driver_counts(), before, "the driver's swapchain and surface commands were never called");
         assert!(unsafe { destroy(Rig::handle(&v)) });
-        assert!(pool.lock().unwrap().reclaim().is_ok(), "every image was released, so the pool is given back");
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "every image was released, so the pool is given back");
+    }
+
+    /// No consumer and no READY: the frame is dropped before the upload and the model work, the game keeps its pace,
+    /// and the pool's image is never offered.
+    #[test]
+    fn a_frame_with_no_ready_consumer_is_dropped_before_the_upload() {
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        // No `Rig::ready_sink`: the session waits for a consumer that is not there.
+        for n in 0..3u64 {
+            assert_eq!(rig.frame(&v, 10 + 20 * n as u8), vk::Result::SUCCESS, "frame {n}");
+            rig.wait_for(&v, n + 1);
+        }
+        assert_eq!(v.ring.counts(), (0, 3), "every frame was dropped before the upload");
+        assert!(pool.lock().unwrap().last().is_none(), "the pool never took a frame");
+        assert_eq!(rig.second.failed(), None, "a consumer that is not there is not a GPU error");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the pool is given back");
     }
 
     /// The three images are held by the consumer: the frames that find the pool full are dropped without an upload and
@@ -3569,6 +3807,7 @@ mod tests {
     fn a_full_pool_drops_frames_and_carries_on_when_the_consumer_releases_them() {
         let Some(rig) = Rig::with_sink() else { return };
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        Rig::ready_sink(&rig);
         let pool = rig.sink();
         let t = Instant::now();
         for n in 0..6u64 {
@@ -3590,7 +3829,7 @@ mod tests {
         assert_eq!(rig.texel(&pool, info.index as usize)[2], 200);
         rig.release(&pool, 4);
         assert!(unsafe { destroy(Rig::handle(&v)) });
-        assert!(pool.lock().unwrap().reclaim().is_ok(), "every image was released, so the pool is given back");
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "every image was released, so the pool is given back");
     }
 
     /// An injected failure where the pool hands out an image, where the frame is uploaded and where it is delivered:
@@ -3600,6 +3839,7 @@ mod tests {
         // The acquire: the pool's read of the released timeline fails, so no image is ever offered.
         let Some(rig) = Rig::with_sink() else { return };
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        Rig::ready_sink(&rig);
         let pool = rig.sink();
         pool.lock().unwrap().set_fail_step(Some(4));
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
@@ -3607,12 +3847,13 @@ mod tests {
         assert!(rig.second.failed().expect("the presenter stopped").contains("the sink's pool did not hand out an image"));
         pool.lock().unwrap().set_fail_step(None);
         assert!(unsafe { destroy(Rig::handle(&v)) });
-        assert!(pool.lock().unwrap().reclaim().is_ok(), "nothing was offered, so the retired pool is given back");
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the retired pool is given back");
         drop(v);
 
         // The upload: the frame's submit fails, so the image is held and never delivered.
         let Some(rig) = Rig::with_sink() else { return };
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        Rig::ready_sink(&rig);
         let pool = rig.sink();
         rig.second.fail_upload.store(true, Ordering::Release);
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
@@ -3620,15 +3861,14 @@ mod tests {
         assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
         assert!(pool.lock().unwrap().last().is_none(), "no frame was delivered");
         assert!(unsafe { destroy(Rig::handle(&v)) });
-        let why = pool.lock().unwrap().reclaim().expect_err("the frame that never finished quarantines its image");
-        assert!(why.contains("not all released"), "{why}");
-        pool.lock().unwrap().abandon(0).expect("the image was offered");
-        assert!(pool.lock().unwrap().reclaim().is_ok(), "the pool is given back once the unfinished frame is abandoned");
+        // The frame that never finished gave its image back where it failed, so nothing holds the pool.
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "the failed frame's image was given back, so the pool is freed");
         drop(v);
 
         // The delivery: the pool's own submit of the finished frame fails.
         let Some(rig) = Rig::with_sink() else { return };
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        Rig::ready_sink(&rig);
         let pool = rig.sink();
         pool.lock().unwrap().set_fail_step(Some(3));
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
@@ -3636,7 +3876,198 @@ mod tests {
         assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
         assert!(pool.lock().unwrap().last().is_none(), "nothing was submitted, so the sequence never rose");
         assert!(unsafe { destroy(Rig::handle(&v)) });
-        pool.lock().unwrap().abandon(0).expect("the image was offered");
-        assert!(pool.lock().unwrap().reclaim().is_ok());
+        // The failed delivery gave the image back too, so the retired pool is free.
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "the delivered-then-failed frame's image was given back");
+    }
+
+    /// The session owns the live pool, and the presenter adopts it: the first consumer dies holding the pool, the
+    /// session retires that generation and makes a fresh one for the next consumer, and the game's handle stands
+    /// for the new pool from then on -- the new consumer's frames carry the game's pixels.
+    #[test]
+    fn a_new_consumer_after_the_first_dies_gets_frames_with_the_game_s_pixels() {
+        use neural_forge_protocol::finished_frame::{accept_consumer, header, listen_consumer, recv, send, Hello, Packet};
+        use std::os::unix::fs::PermissionsExt;
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("nf-present-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path: &'static str = Box::leak(dir.join("consumer.sock").to_str().unwrap().to_string().into_boxed_str());
+        let listener = listen_consumer(path).expect("the consumer listens");
+        let Some(rig) = Rig::with_sink_at(path) else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        // The Status line's reading of the session, so the assertions watch what the presenter publishes.
+        let line = || rig.second.header.expect("the rig carries the channel's header").second_gpu_present_line().to_string();
+        // Before any viewer arrives, the line says so and never claims the second GPU shows the frames. The Status
+        // line is published as frames are shown, so each turn shows one.
+        let mut shown = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if line().starts_with("second GPU does not show the frames: ") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the Status line never said the frames are not shown: {}", line());
+            shown += 1;
+            assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS, "the frame before the viewer");
+            rig.wait_for(&v, shown);
+        }
+        let (device_uuid, driver_uuid) = unsafe { crate::gpu2_sink::uuids(&rig.instance, rig.physical) };
+        let hello = || {
+            Packet::Hello(Hello {
+                h: header("HELLO", 0, 0),
+                device_uuid: device_uuid.clone(),
+                driver_uuid: driver_uuid.clone(),
+                formats: vec![126, 44, 37],
+                color_spaces: vec![0],
+            })
+        };
+        let recv_within = |socket: &std::os::fd::OwnedFd, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match recv(socket) {
+                    Ok(pair) => return pair,
+                    Err(_) => {
+                        assert!(Instant::now() < deadline, "the consumer never saw {what}");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        let accept_within = |listener: &std::os::fd::OwnedFd| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match accept_consumer(listener) {
+                    Ok(socket) => return socket,
+                    Err(_) => {
+                        assert!(Instant::now() < deadline, "the session never reached the consumer");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        };
+        // The first consumer: it greets itself, reads the setup, and takes two frames.
+        let socket = accept_within(&listener);
+        send(&socket, &hello(), &[]).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (_, fds) = recv_within(&socket, "a setup packet");
+            held.extend(fds);
+        }
+        assert_eq!(held.len(), 5, "the three images and the two timelines are the first consumer's");
+        let first = rig.sink();
+        let generation = rig.second.sink_session().expect("the rig's session").lock().unwrap().generation();
+        for n in 0..2u64 {
+            let shade = 10 + 40 * n as u8;
+            assert_eq!(rig.frame(&v, shade), vk::Result::SUCCESS, "frame {n}");
+            rig.wait_for(&v, n + 1);
+            let (_, _) = recv_within(&socket, "the frame");
+            let info = first.lock().unwrap().last().expect("the pool took the frame");
+            assert_eq!(rig.texel(&first, info.index as usize)[2], shade, "the first consumer's pixels");
+            rig.release(&first, info.sequence);
+        }
+        // With frames sent, the Status line counts them; it is published as frames are shown, so show more.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if line().starts_with("sent to the viewer: ") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the Status line never counted the sent frames: {}", line());
+            shown += 1;
+            assert_eq!(rig.frame(&v, 30), vk::Result::SUCCESS, "the frame after the viewer connected");
+            rig.wait_for(&v, shown);
+        }
+        // The consumer dies: its generation is retired with its offered images, and the session makes a fresh pool
+        // for the next one. The game's handle must stand for that fresh pool from then on.
+        drop(socket);
+        drop(held);
+        drop(listener);
+        let listener = listen_consumer(path).expect("the consumer listens again");
+        let socket = accept_within(&listener);
+        send(&socket, &hello(), &[]).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (_, fds) = recv_within(&socket, "the new generation's setup packet");
+            held.extend(fds);
+        }
+        assert_eq!(held.len(), 5, "the new generation's descriptors are the second consumer's");
+        let second = rig.second.sink_session().expect("the rig's session").lock().unwrap().pool().expect("the session has a live pool");
+        assert!(!Arc::ptr_eq(&first, &second), "the new consumer is served by a fresh generation");
+        assert!(rig.second.sink_session().expect("the rig's session").lock().unwrap().generation() > generation, "the generation rose");
+        // The presenter adopted the session's live pool: the registry entry behind the game's handle is it.
+        assert!(Arc::ptr_eq(&rig.sink(), &second), "the game's handle stands for the session's live pool");
+        for n in 0..2u64 {
+            let shade = 200 + 20 * n as u8;
+            assert_eq!(rig.frame(&v, shade), vk::Result::SUCCESS, "frame after the reconnect");
+            rig.wait_for(&v, 3 + n);
+            let (_, _) = recv_within(&socket, "the frame after the reconnect");
+            let info = second.lock().unwrap().last().expect("the fresh pool took the frame");
+            assert_eq!(rig.texel(&second, info.index as usize)[2], shade, "the second consumer's pixels");
+            rig.release(&second, info.sequence);
+        }
+        assert_eq!(rig.second.failed(), None, "the reconnect is not an error");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(second.lock().unwrap().reclaim(true).is_ok(), "every image was released, so the fresh pool is given back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pool's budget is the sink's own ([`crate::gpu2_sink::BUDGET`]), not the texel count: a driver that aligns
+    /// image memory reports more than `w * h * 4` per image, and the texel budget would refuse every real pool of
+    /// such an extent (lavapipe does: 100x100 BGRA needs 44800 bytes where the texels are 40000).
+    #[test]
+    fn the_pool_budget_takes_the_drivers_aligned_image_not_just_the_texels() {
+        let Some(rig) = Rig::with_sink_at("/nowhere/nf-sink-budget.sock") else { return };
+        let info = rig.info(vk::SwapchainKHR::null()).image_extent(vk::Extent2D { width: 100, height: 100 });
+        let v = rig.create(&info, None).expect("the swapchain takes the aligned images");
+        let pool = rig.sink();
+        assert_eq!(pool.lock().unwrap().extent().width, 100, "the pool is of the swapchain's extent");
+        let allocated = pool.lock().unwrap().total_allocated();
+        let texels = 3 * 100 * 100 * 4;
+        assert!(allocated > texels, "the driver's images are bigger than the texels: {allocated} > {texels}");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the pool is given back");
+    }
+
+    /// The game's window under the sink: made on the game's device with the headless surface, recreated twice with
+    /// the predecessor named as `oldSwapchain` and destroyed after each, all under validation. The layer's own queue
+    /// needs the offload's choice, which these tests do not set, so the record is given the rig's as that.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_game_window_is_made_resized_and_destroyed() {
+        let Some(rig) = Rig::new() else { return };
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
+        let exts = [ash::khr::swapchain::NAME.as_ptr()];
+        let create = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
+        // The record's maker stores the instance's gipa from the noted setup: `gpu2_window`'s surface queries.
+        crate::note_native(rig.game.handle(), crate::preupscale::native::Setup::for_test(&rig._entry, &rig.instance, rig.physical, 0));
+        let mut record = crate::device::NeuralForgeDeviceInfo::new(
+            Some(Arc::new(rig.instance.clone())),
+            crate::device::SurfaceQueries { caps: None, formats: None },
+            rig.physical,
+            Arc::new(rig.game.clone()),
+            counting_gdpa(&rig._entry),
+            &create,
+            false,
+        );
+        // SAFETY: the one queue the rig's game device was made with.
+        let queue = unsafe { rig.game.get_device_queue(0, 0) };
+        assert_ne!(queue, vk::Queue::null());
+        record.set_gpu2_signal(Signal { queue, family: 0, lock: Arc::new(Mutex::new(())) });
+        let fns = ash::khr::swapchain::Device::new(&rig.instance, &rig.game);
+        let mut prev = vk::SwapchainKHR::null();
+        for _ in 0..3 {
+            // SAFETY: the rig's game device and surface are live; `prev` is the window swapchain this call's
+            // predecessor made (null for the first), and the record's next pointers are the driver's own.
+            let sc = unsafe { record.gpu2_window(&rig.info(prev), prev) }.expect("the window's swapchain is made");
+            // SAFETY: `prev` is a real swapchain of the game's device, superseded by `sc`, which named it as its old
+            // one (null for the first round).
+            unsafe {
+                if prev != vk::SwapchainKHR::null() {
+                    fns.destroy_swapchain(prev, None);
+                }
+            }
+            prev = sc;
+        }
+        // SAFETY: `prev` is the last window swapchain, and nothing of it is in use.
+        unsafe { fns.destroy_swapchain(prev, None) };
     }
 }

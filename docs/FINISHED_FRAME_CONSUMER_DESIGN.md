@@ -42,7 +42,7 @@ failure uses existing `Shared::fail` / OUT_OF_DATE / game-device fallback. IPC a
   copy fences. `Second::create_swapchain` (549) branches to a three-image export pool **before any surface
   support/caps/formats/modes query**. `Virtual::create/build` (1003/1096) accept either target; no real
   swapchain/oldSwapchain is passed to the driver for a pool. `SecondSide` (875), `destroy` (891),
-  `Virtual::retire/release_second` (1527/1541) drain either target; Second/session retains quarantined pools.
+  `Virtual::retire/release_second` (1527/1541) drain either target; the session retains the retired pool until reclaimed.
 - `present_loop` (1610) replaces only target acquisition and final delivery: pool acquire polls releases;
   upload, `HostShower` processing, model, composition, HUD and sharpening stay on the existing second device.
   Add target methods for images/acquire/finish/destroy; the WSI implementation keeps today's calls.
@@ -120,12 +120,17 @@ replace that probe sequence with counter-only polling and test ownership barrier
 - Slow consumer/full socket: three held images stop processing; latest source wins in the existing staging ring.
   Bound pending packets to three FRAMEs plus setup/control; EAGAIN keeps one pending offer and stops new work.
   Once an offer might be delivered, never reclaim it as a dropped frame. Viewer repeats its private copy.
-- Crash/EOF/stopped peer/no releases: stop offers; no timeout proves GPU completion. Quarantine that pool,
-  never overwrite it. Reconnect creates new session/generation and fresh timelines/images. Retain at most two
-  pools total and ≤256 MiB of actual export allocations, including quarantined pools; otherwise suspend sink
-  until safe reclamation or game restart. Status says waiting/delivered/dropped/quarantined, never viewer-displayed.
+- Crash/EOF/stopped peer/no releases: stop offers; no timeout proves GPU completion. A retired pool's Vulkan
+  objects are destroyed once our submits' fences are done; the shared memory and semaphore payload stay while
+  the consumer imports them (the imported FDs keep the external backing alive). The consumer's release decides
+  reuse only, never destruction. A retired pool is destroyed when its submitted fences are done AND (RETIRED
+  arrived, or the peer's connection is gone): no permanent quarantine. Reconnect creates new session/generation
+  and fresh timelines/images. Retain at most two pools total and ≤256 MiB of actual export allocations,
+  including the retired one; otherwise the sink pauses (frames dropped) until a pool is freed or game restart.
+  Status says waiting/delivered/dropped, never viewer-displayed.
 - Resize: retire old generation, create an independent pool, await READY; game recreation never waits for
-  RETIRED. Reclaim normally only after releases, RETIRED and own fences complete; unreleased pools quarantine.
+  RETIRED. Reclaim once the submitted fences are done and RETIRED has arrived (or the peer's connection is gone);
+  the consumer's releases decide reuse of a live pool, not destruction of a retired one.
   Exhausted budget leaves virtual presents dropping until safe space exists; HDR recreation uses stated fallback.
 - Game exit: stop offers, best-effort END, join the presenter without consumer waits, drain own work only.
   Imports/FDs hold external backing references; consumer treats EOF as terminal, drains its own GPU uses and

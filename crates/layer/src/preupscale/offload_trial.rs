@@ -1088,6 +1088,16 @@ pub(crate) fn reset_for_test() {
     with_finished(|t| *t = Trial::default());
 }
 
+/// Tests: the process's finished-frame trial kept the model on the game's GPU and waits for the hand-over
+/// ([`Trial::expects_handover`]).
+#[cfg(test)]
+pub(crate) fn kept_local_for_test() {
+    with_finished(|t| {
+        t.finished = true;
+        t.phase = Phase::Local(Local::new(true, ((1485, 836), 1), Duration::from_millis(20), Duration::ZERO, Instant::now()));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

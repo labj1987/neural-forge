@@ -22,7 +22,7 @@ pub const REASON_MAX_BYTES: usize = 256;
 /// Most entries in HELLO's `formats`/`color_spaces` lists.
 const MAX_LIST: usize = 64;
 
-const FORMAT_B8G8R8A8_UNORM: i32 = 126;
+const FORMAT_B8G8R8A8_UNORM: i32 = 44;
 const FORMAT_R8G8B8A8_UNORM: i32 = 37;
 const COLOR_SPACE_SRGB_NONLINEAR: i32 = 0;
 
@@ -37,6 +37,13 @@ pub struct Header {
 
 pub fn header(type_: &'static str, session: u64, generation: u64) -> Header {
     Header { version: 1, type_, session, generation }
+}
+
+impl Header {
+    /// The packet's session and generation identifiers.
+    pub fn ids(&self) -> (u64, u64) {
+        (self.session, self.generation)
+    }
 }
 
 macro_rules! message {
@@ -735,11 +742,11 @@ mod tests {
     const UUID: &str = "0123456789abcdef0123456789abcdef";
 
     fn hello() -> Packet {
-        Packet::Hello(Hello { h: header("HELLO", 0, 0), device_uuid: UUID.into(), driver_uuid: UUID.into(), formats: vec![37, 126], color_spaces: vec![0] })
+        Packet::Hello(Hello { h: header("HELLO", 0, 0), device_uuid: UUID.into(), driver_uuid: UUID.into(), formats: vec![37, 44], color_spaces: vec![0] })
     }
 
     fn config_g(session: u64, generation: u64) -> Packet {
-        Packet::Config(Config::new(header("CONFIG", session, generation), UUID.into(), UUID.into(), 64, 48, 126, 0xF))
+        Packet::Config(Config::new(header("CONFIG", session, generation), UUID.into(), UUID.into(), 64, 48, 44, 0xF))
     }
 
     fn image_g(session: u64, generation: u64, index: u32) -> Packet {
@@ -852,7 +859,7 @@ mod tests {
     fn oversized_and_truncated_packets_are_errors() {
         let _lock = lock();
         let (a, b) = pair(true);
-        let pad = vec!["126"; 5000].join(",");
+        let pad = vec!["44"; 6000].join(",");
         let raw = format!(
             r#"{{"version":1,"type":"HELLO","session":0,"generation":0,"device_uuid":"{UUID}","driver_uuid":"{UUID}","formats":[{pad}],"color_spaces":[0]}}"#
         );
@@ -1168,14 +1175,14 @@ mod tests {
         // An HDR-capable viewer lists formats and colour spaces v1 does not use.
         let mut h = hello();
         if let Packet::Hello(m) = &mut h {
-            m.formats = vec![126, 226, -7];
+            m.formats = vec![44, 226, -7];
             m.color_spaces = vec![0, 2, 9];
         }
         assert_eq!(parse(&h.to_bytes().unwrap(), 0).unwrap(), h);
-        assert_eq!(pick_v1_pair(&[70, 126, 37], &[5, 0]), Some((126, 0)));
-        assert_eq!(pick_v1_pair(&[37, 126], &[0]), Some((37, 0)));
+        assert_eq!(pick_v1_pair(&[70, 44, 37], &[5, 0]), Some((44, 0)));
+        assert_eq!(pick_v1_pair(&[37, 44], &[0]), Some((37, 0)));
         assert_eq!(pick_v1_pair(&[], &[0]), None);
-        assert_eq!(pick_v1_pair(&[126], &[]), None);
+        assert_eq!(pick_v1_pair(&[44], &[]), None);
         assert_eq!(pick_v1_pair(&[70, 226], &[0, 2]), None);
     }
 

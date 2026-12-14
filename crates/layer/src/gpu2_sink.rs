@@ -5,9 +5,13 @@
 #![allow(dead_code)]
 
 use ash::vk;
+#[cfg(test)]
+use neural_forge_protocol::finished_frame::Ready;
+use neural_forge_protocol::finished_frame::{connect_producer, pick_v1_pair, recv, send, Config, End, Frame, Handshake, Image, Packet, Retire, Side, Sync};
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::Mutex;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The images of a pool: CONFIG's `image_count` and the three IMAGE packets.
 pub const IMAGES: usize = 3;
@@ -255,12 +259,13 @@ impl Pool {
         generation: u64,
         budget: u64,
     ) -> Result<Self, String> {
-        Self::make(device, instance, physical, family, queue, extent, format, generation, budget, true)
+        Self::with_export(device, instance, physical, family, queue, extent, format, generation, budget, true)
     }
 
     /// The same pool where the GPU cannot export timelines: for the lavapipe test runs (their GPU answers
     /// the OPAQUE_FD timeline query with export=false), and for the presenter's sink target while the sink's
     /// consumer is in the same process as the pool.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_without_export(
         device: &ash::Device,
@@ -273,11 +278,12 @@ impl Pool {
         generation: u64,
         budget: u64,
     ) -> Result<Self, String> {
-        Self::make(device, instance, physical, family, queue, extent, format, generation, budget, false)
+        Self::with_export(device, instance, physical, family, queue, extent, format, generation, budget, false)
     }
 
+    /// [`Self::new`], with the timeline-export requirement the caller chooses.
     #[allow(clippy::too_many_arguments)]
-    fn make(
+    pub fn with_export(
         device: &ash::Device,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
@@ -430,6 +436,16 @@ impl Pool {
         self.generation
     }
 
+    /// The pool's image extent (a fresh generation's pool is built to the live swapchain's size).
+    pub fn extent(&self) -> vk::Extent2D {
+        self.extent
+    }
+
+    /// The pool's image format (a fresh generation's pool is built to the live swapchain's format).
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
     /// CONFIG's image numbers: width, height, format and usage of the queried tuple.
     pub fn config_tuple(&self) -> (u32, u32, i32, u32) {
         (self.extent.width, self.extent.height, self.format.as_raw(), USAGE.as_raw())
@@ -499,6 +515,11 @@ impl Pool {
     /// The released timeline (the consumer's; polled, never GPU-waited and never signalled here).
     pub fn released(&self) -> vk::Semaphore {
         self.released
+    }
+
+    /// The ready timeline (ours; every finish signals it to the frame's sequence).
+    pub fn ready(&self) -> vk::Semaphore {
+        self.ready
     }
 
     /// Whether one of the pool's submits is done (its fence signalled). An unreadable status is an error
@@ -635,12 +656,14 @@ impl Pool {
         self.slots.retire();
     }
 
-    /// Frees the pool once every image is released and no submitted submit of ours is pending; otherwise
-    /// says why it stays. Only a fence that was really submitted holds the pool back: an image never
-    /// submitted has an unsignalled fence for ever, and a pool retired after one or two frames must not
-    /// leak on it. A quarantined image that never finished and was not abandoned keeps the pool for good.
-    /// An unreadable counter or fence is an error, not "not yet".
-    pub fn reclaim(&mut self) -> Result<(), String> {
+    /// Frees the pool once our own submits using it are done and its generation has been acknowledged (`acknowledged`:
+    /// the consumer answered RETIRED, or its connection is gone); otherwise says why it stays. Only a fence that was
+    /// really submitted holds the pool back: an image never submitted has an unsignalled fence for ever, and a pool
+    /// retired after one or two frames must not leak on it. The consumer's release decides when an image may be reused,
+    /// not when the pool is destroyed: the shared memory and the semaphore payload live on through the consumer's
+    /// imports, and Vulkan keeps them alive while an import holds a reference. An unreadable counter or fence is an
+    /// error, not "not yet".
+    pub fn reclaim(&mut self, acknowledged: bool) -> Result<(), String> {
         if !self.retired {
             return Err("the pool is not retired".into());
         }
@@ -651,19 +674,36 @@ impl Pool {
         if self.fail_step == Some(4) {
             return Err("the released timeline could not be read (injected): the device may be lost".into());
         }
-        // SAFETY: `self.released` is live.
-        let released = unsafe { self.device.get_semaphore_counter_value(self.released) }
+        // The counter read stays: an error on it is the device being gone, which ends the sink.
+        let _released = unsafe { self.device.get_semaphore_counter_value(self.released) }
             .map_err(|e| format!("the released timeline could not be read ({e:?}): the device may be lost"))?;
-        if !self.slots.all_released(released) {
-            return Err("images were not all released".into());
-        }
         for i in 0..IMAGES {
             if self.slots.fence_submitted(i) && !self.fence_done(i)? {
                 return Err("a submit of ours is pending".into());
             }
         }
+        if !acknowledged {
+            return Err("the generation was not acknowledged (no RETIRED, and the peer is still connected)".into());
+        }
         self.destroy();
         Ok(())
+    }
+
+    /// Waits, bounded by `timeout`, for every submit of ours on the pool's fences to be done: only then may the pool's
+    /// objects be destroyed. False on timeout; the caller then leaves the pool undestroyed.
+    pub fn wait_submitted(&self, timeout: Duration) -> bool {
+        let fences: Vec<vk::Fence> = (0..IMAGES).filter(|&i| self.slots.fence_submitted(i)).map(|i| self.fences[i]).collect();
+        if fences.is_empty() {
+            return true;
+        }
+        // SAFETY: the fences are live and belong to this device.
+        unsafe { self.device.wait_for_fences(&fences, true, timeout.as_nanos() as u64) }.is_ok()
+    }
+
+    /// Whether `reclaim`'s error is the device being gone -- a counter or a fence that could not be read -- rather
+    /// than "not yet": the session ends on it, as it does on a lost device.
+    pub fn is_lost(why: &str) -> bool {
+        why.contains("may be lost")
     }
 
     /// Destroys the images, memories, timelines and fences (every one of the pool's submits done).
@@ -694,8 +734,8 @@ mod tests {
     use std::os::fd::{AsRawFd, IntoRawFd};
     use std::time::{Duration, Instant};
 
-    const EXTENT: vk::Extent2D = vk::Extent2D { width: 64, height: 48 };
-    const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+    pub(super) const EXTENT: vk::Extent2D = vk::Extent2D { width: 64, height: 48 };
+    pub(super) const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
     fn new_pool(device: &ash::Device, instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, budget: u64) -> Pool {
         // SAFETY: `family` is a family of the device's.
@@ -705,7 +745,7 @@ mod tests {
 
     /// A device with the timeline feature and the three export extensions the pool's objects need
     /// (`test_device` enables neither). `None` where the GPU lacks them, so the test skips.
-    fn sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
+    pub(super) fn sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
         // SAFETY: the loaded entry; the instance and device handles are created here. The entry is returned so its
         // library handle outlives them.
         let made = unsafe {
@@ -785,6 +825,22 @@ mod tests {
         assert!(fits_budget(&[1 << 62, 1 << 62, 1 << 62], 3 << 62), "exactly the total passes");
         assert!(!fits_budget(&[1 << 62, 1 << 62, 1 << 62], (3 << 62) - 1), "one byte short is refused");
         assert!(fits_budget(&[1 << 63, 1 << 63, 1 << 63], u64::MAX), "a saturating total passes a maximal budget");
+    }
+
+    /// What the game's swapchain must be for the sink to take it: 8 bit BGRA8 or RGBA8 in sRGB nonlinear. An HDR, a
+    /// 10 bit or an sRGB-encoded swapchain is refused before anything is activated.
+    #[test]
+    fn the_swapchain_formats_v1_carries_are_the_only_ones_the_sink_takes() {
+        let srgb_nonlinear = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        assert_eq!(v1_refusal(vk::Format::B8G8R8A8_UNORM, srgb_nonlinear), None);
+        assert_eq!(v1_refusal(vk::Format::R8G8B8A8_UNORM, srgb_nonlinear), None);
+        let srgb = v1_refusal(vk::Format::B8G8R8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR).expect("sRGB encoded is refused");
+        assert!(srgb.contains("sRGB encoded"), "{srgb}");
+        let ten = v1_refusal(vk::Format::A2B10G10R10_UNORM_PACK32, srgb_nonlinear).expect("10 bit is refused");
+        assert!(ten.contains("10 bit"), "{ten}");
+        let hdr = v1_refusal(vk::Format::B10G11R11_UFLOAT_PACK32, srgb_nonlinear).expect("HDR is refused");
+        assert!(hdr.contains("HDR"), "{hdr}");
+        assert!(v1_refusal(vk::Format::D16_UNORM, srgb_nonlinear).is_some(), "anything else is refused too");
     }
 
     #[test]
@@ -907,7 +963,7 @@ mod tests {
         // All three out and the consumer has released nothing: acquire is none, never a wait.
         assert_eq!(pool.acquire().unwrap(), None);
         // Reclaim refuses before retire; the released-and-quarantined path is its own test.
-        let err = pool.reclaim().unwrap_err();
+        let err = pool.reclaim(true).unwrap_err();
         assert!(err.contains("retired"), "{err}");
         // The consumer releases value 1: only image 0 is free, its own fence signalled too.
         release_as_consumer(1, begin_next(&device));
@@ -929,42 +985,108 @@ mod tests {
         while !(0..IMAGES).all(|i| pool.fence_done(i).unwrap()) {
             std::thread::yield_now();
         }
-        assert_eq!(pool.reclaim(), Ok(()));
+        assert_eq!(pool.reclaim(true), Ok(()));
         unsafe {
             device.destroy_fence(consumer_fence, None);
             device.destroy_command_pool(cp, None);
         };
     }
 
+    /// A quarantined image is never reused, and the pool goes with the acknowledgement of its generation: the
+    /// consumer's release decides reuse, not destruction.
     #[test]
-    fn a_quarantined_pool_is_kept_and_never_reused() {
+    fn a_quarantined_pool_is_never_reused_and_goes_on_acknowledgement() {
         let Some((_e, instance, physical, device, family)) = sink_device() else { return };
         let mut pool = new_pool(&device, &instance, physical, family, 64 << 20);
         assert_eq!(pool.acquire().unwrap(), Some(0));
         pool.retire();
-        // The frame never finished: nothing will release it, so reclaim refuses for good.
-        let err = pool.reclaim().unwrap_err();
-        assert!(err.contains("released"), "{err}");
         assert_eq!(pool.acquire().unwrap(), None, "retired: no new offer");
-        // Freed anyway so the test destroys what it created.
-        pool.destroy();
-        assert_eq!(pool.reclaim().unwrap_err(), "the pool is already freed");
+        // Not acknowledged: the pool stays, whatever the images.
+        let err = pool.reclaim(false).unwrap_err();
+        assert!(err.contains("not acknowledged"), "{err}");
+        // Acknowledged, and nothing of ours was submitted: it goes, quarantined image and all.
+        assert_eq!(pool.reclaim(true), Ok(()));
+        assert_eq!(pool.reclaim(true).unwrap_err(), "the pool is already freed");
         assert_eq!(pool.abandon(0).unwrap_err(), "the pool is already freed");
     }
 
-    /// A resize that lands mid-frame: the pool is retired with an image still out, the caller's work on
-    /// it is cancelled, and the image becomes reclaimable instead of quarantined for good.
+    /// A resize that lands mid-frame: the pool is retired with an image still out, and the caller's work on
+    /// it is cancelled. The quarantined image was never reused, and the pool goes on acknowledgement.
     #[test]
     fn an_abandoned_image_makes_a_retired_pool_reclaimable() {
         let Some((_e, instance, physical, device, family)) = sink_device() else { return };
         let mut pool = new_pool(&device, &instance, physical, family, 64 << 20);
         assert_eq!(pool.acquire().unwrap(), Some(0));
         pool.retire();
-        assert!(pool.reclaim().unwrap_err().contains("released"), "quarantined until the caller says it is over");
         assert_eq!(pool.abandon(1).unwrap_err(), "image 1 was not acquired");
         pool.abandon(0).unwrap();
-        // Image 0 was never submitted: its unsignalled fence must not hold the pool either.
-        assert_eq!(pool.reclaim(), Ok(()), "a pool retired after one frame must not leak");
+        // Image 0 was never submitted: nothing holds the pool but the acknowledgement.
+        assert_eq!(pool.reclaim(true), Ok(()), "a pool retired after one frame must not leak");
+    }
+
+    /// A pool whose submit waits for a timeline value that has not arrived holds the pool: our own Vulkan objects
+    /// are destroyed only once our submits using them are done. Once the value arrives the submit is done and the
+    /// pool goes.
+    #[test]
+    fn a_pending_submit_holds_the_pool_until_it_is_done() {
+        let Some((_e, instance, physical, _first, family)) = sink_device() else { return };
+        // A device with two queues of the family: the pending submit sits on the first, and the second signals the
+        // timeline it waits for -- a signal queued behind the wait on the same queue would never run.
+        // SAFETY: the instance is live, the family is its own, and the timeline feature and the exports are enabled.
+        let device = unsafe {
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            let names = [
+                ash::khr::external_memory_fd::NAME.as_ptr(),
+                ash::khr::external_semaphore_fd::NAME.as_ptr(),
+                ash::khr::timeline_semaphore::NAME.as_ptr(),
+                ash::khr::swapchain::NAME.as_ptr(),
+            ];
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
+            let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
+            instance.create_device(physical, &info, None).expect("the two-queue device builds")
+        };
+        let mut pool = new_pool(&device, &instance, physical, family, 64 << 20);
+        let cp = unsafe {
+            device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .unwrap()
+        };
+        let command = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )
+        }
+        .unwrap()[0];
+        // SAFETY: fresh buffer, valid begin info.
+        unsafe { device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap() };
+        // The finish waits for a released value the consumer has not reached: the submit (and its fence) stays
+        // pending. The released timeline is waited on, not signalled by the pool: the pool signals its own ready
+        // timeline with the frame's sequence, and a jumped-to value there would make that signal go backwards.
+        let released = pool.released();
+        let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &[(released, 999)], 1).unwrap();
+        assert_eq!(info.sequence, 1);
+        pool.retire();
+        assert!(!pool.wait_submitted(Duration::from_millis(50)), "the pending submit holds the pool");
+        let err = pool.reclaim(true).unwrap_err();
+        assert!(err.contains("pending"), "{err}");
+        // The released timeline arrives at the awaited value: the submit is done, and the pool goes.
+        let signals = [999u64];
+        let semaphores = [released];
+        let mut signal = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
+        let submit = [vk::SubmitInfo::default().signal_semaphores(&semaphores).push_next(&mut signal)];
+        // SAFETY: the timeline is live on this device, and this test is the consumer.
+        let other = unsafe { device.get_device_queue(family, 1) };
+        unsafe {
+            device.queue_submit(other, &submit, vk::Fence::null()).unwrap();
+            device.queue_wait_idle(other).unwrap();
+        }
+        assert!(pool.wait_submitted(Duration::from_secs(5)), "the submit is done");
+        assert_eq!(pool.reclaim(true), Ok(()));
+        // SAFETY: nothing of the test is in use.
+        unsafe { device.destroy_command_pool(cp, None) };
     }
 
     /// A finish that fails at any of its three driver steps leaves the sequence where it was (the next
@@ -1031,7 +1153,7 @@ mod tests {
         while !pool.fence_done(0).unwrap() {
             std::thread::yield_now();
         }
-        assert_eq!(pool.reclaim(), Ok(()));
+        assert_eq!(pool.reclaim(true), Ok(()));
         // SAFETY: nothing of the test is in use.
         unsafe {
             device.destroy_fence(consumer_fence, None);
@@ -1123,7 +1245,7 @@ mod tests {
         while !pool.fence_done(0).unwrap() {
             std::thread::yield_now();
         }
-        assert_eq!(pool.reclaim(), Ok(()));
+        assert_eq!(pool.reclaim(true), Ok(()));
         // SAFETY: nothing of the test is in use.
         unsafe {
             device.destroy_fence(consumer_fence, None);
@@ -1152,9 +1274,9 @@ mod tests {
         pool.abandon(1).unwrap();
         pool.abandon(2).unwrap();
         pool.fail_step = Some(4);
-        assert!(pool.reclaim().unwrap_err().contains("injected"), "reclaim surfaces the same error");
+        assert!(pool.reclaim(true).unwrap_err().contains("injected"), "reclaim surfaces the same error");
         pool.fail_step = None;
-        assert_eq!(pool.reclaim(), Ok(()), "nothing was ever submitted");
+        assert_eq!(pool.reclaim(true), Ok(()), "nothing was ever submitted");
     }
 
     /// The memory type is the first allowed DEVICE_LOCAL one: a host-only type is refused with a reason.
@@ -1418,7 +1540,7 @@ mod tests {
         while !pool.fence_done(0).unwrap() {
             std::thread::yield_now();
         }
-        assert_eq!(pool.reclaim(), Ok(()));
+        assert_eq!(pool.reclaim(true), Ok(()));
         // SAFETY: nothing of the second device is in use; the pool's memory is freed by its reclaim above.
         unsafe {
             device2.destroy_semaphore(released2, None);
@@ -1430,5 +1552,1323 @@ mod tests {
             device2.destroy_device(None);
             device.destroy_command_pool(cp, None);
         };
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The session: one connection to one consumer, driven by the presenter thread and never blocking.
+
+/// How long the session waits before reaching for a consumer that is not there.
+const CONNECT_EVERY: Duration = Duration::from_millis(250);
+/// How long the session waits at most after a refusal or a broken consumer before reaching again: the reaching is
+/// doubled each time, up to this.
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// How many recent reasons `Session::say` remembers, so a reason that alternates with another is still said once.
+const SAID_HISTORY: usize = 8;
+/// The sink's budget: the live pool and one retired generation at most, and this many bytes of the second GPU's
+/// memory between them. Above it the sink pauses (frames are dropped, the game keeps its pace) until a pool can be
+/// freed.
+pub const BUDGET: u64 = 256 << 20;
+
+/// A descriptor for a packet type whose descriptors the GPU cannot export (SYNC on a GPU without timeline export):
+/// the consumer in the test process reads the pool's timelines itself.
+fn null_fd() -> OwnedFd {
+    // SAFETY: `open` of a read-only file; the descriptor is owned here.
+    std::fs::File::open("/dev/null").map(Into::into).unwrap_or_else(|_| unsafe { OwnedFd::from_raw_fd(libc::dup(0)) })
+}
+
+/// Where the sink's consumer listens (`NEURAL_FORGE_SECOND_GPU_SINK`), read once: an absolute path to the socket the
+/// consumer made. Unset or blank is no sink at all, and nothing of the path is read again.
+pub fn sink_path() -> Option<&'static str> {
+    let mut state = path_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(*state, Read::Unread) {
+        let path = neural_forge_protocol::env::var("NEURAL_FORGE_SECOND_GPU_SINK");
+        match &path {
+            Some(p) => crate::log!("[present2] the finished frame goes to the consumer at {p} (NEURAL_FORGE_SECOND_GPU_SINK)"),
+            None => crate::log!("[present2] NEURAL_FORGE_SECOND_GPU_SINK is not set: the finished frame has no consumer"),
+        }
+        crate::logging::flush();
+        // Leaked once per read: the answer outlives the lock as a `&'static str`, and it is one path per process.
+        *state = Read::Read(path.map(|p| -> &'static str { Box::leak(p.into_boxed_str()) }));
+    }
+    match *state {
+        Read::Read(path) => path,
+        Read::Unread => None,
+    }
+}
+
+/// The slot, so a test can give the process the answer it wants: the variable is read once, and the tests each want
+/// their own.
+fn path_slot() -> &'static Mutex<Read> {
+    static PATH: Mutex<Read> = Mutex::new(Read::Unread);
+    &PATH
+}
+
+/// Whether the variable has been read yet.
+enum Read {
+    Unread,
+    Read(Option<&'static str>),
+}
+
+/// [`sink_path`]'s answer for a test.
+#[cfg(test)]
+pub(crate) fn set_sink_path(path: Option<&'static str>) {
+    *path_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Read::Read(path);
+}
+
+/// The second GPU's UUIDs for CONFIG and HELLO: `deviceUUID` and `driverUUID`, as the consumer compares them.
+///
+/// # Safety
+/// `instance` is live and `physical` one of its devices.
+pub(crate) unsafe fn uuids(instance: &ash::Instance, physical: vk::PhysicalDevice) -> (String, String) {
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id).push_next(&mut driver);
+    // SAFETY: as the contract; the chain holds only what the device offers and outlives the call.
+    unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    (hex(&id.device_uuid), hex(&id.driver_uuid))
+}
+
+/// Makes a fresh generation's pool on the second GPU, to the live swapchain's size and format.
+type PoolMaker = Box<dyn Fn(u64, vk::Extent2D, vk::Format) -> Result<Arc<Mutex<Pool>>, String> + Send>;
+
+/// A retired generation: its pool, the generation it was (RETIRED names it), whether the consumer acknowledged
+/// that generation's RETIRE (or its connection is gone), and whether its "stays" was already logged.
+struct Retired {
+    pool: Arc<Mutex<Pool>>,
+    generation: u64,
+    acked: bool,
+    stay_said: bool,
+}
+
+/// One consumer connection. The presenter thread drives it from [`Session::pump`], which never blocks and never waits
+/// for the consumer. Losing the consumer is not a GPU error: the live pool is retired -- quarantining the images that
+/// were offered and whose frame never finished -- and a fresh session and pool take its place.
+pub struct Session {
+    path: String,
+    device_uuid: String,
+    driver_uuid: String,
+    /// Makes a fresh generation's pool on the second GPU (a reconnect, a resume after a pause, or the first
+    /// generation after a failed one).
+    maker: PoolMaker,
+    /// The session's live pool: the one owner, adopted by the presenter after every pump. None while the session is
+    /// paused (a refused resize, or a peer that left before its setup): frames are dropped before the upload.
+    live: Option<Arc<Mutex<Pool>>>,
+    /// The live swapchain's extent and format: what a fresh pool is built to (a resize followed by a reconnect must
+    /// not make the old size).
+    shape: (vk::Extent2D, vk::Format),
+    /// Whether the connected peer was sent the pool's descriptors (IMAGE and SYNC): only a peer that held them
+    /// quarantines its generation on the way out, and only a peer that did not gets no fresh pool.
+    sent_setup: bool,
+    /// How long the session waits before reaching for a consumer again after a refusal or a broken connection.
+    backoff: Duration,
+    /// Retired generations, reclaimed from the presenter thread: at most one, so two pools in all.
+    retired: Vec<Retired>,
+    /// Whether the connected consumer has HELLO'd: a resize before that has nothing to CONFIG.
+    greeted: bool,
+    /// The test seam's socket buffer, in bytes (0 leaves the kernel's default).
+    #[cfg(test)]
+    test_socket_buffer: i32,
+    socket: Option<OwnedFd>,
+    hand: Handshake,
+    session: u64,
+    generation: u64,
+    /// Whether a consumer is READY for the live generation: only then does a frame go out.
+    ready: bool,
+    /// Packets to send with their descriptors: an EAGAIN keeps the front and its FDs for the next pump.
+    outbox: std::collections::VecDeque<(Packet, Vec<OwnedFd>)>,
+    /// The earliest pump that reaches for a consumer again (no sleeping: the presenter polls).
+    next_try: Instant,
+    /// The earliest pump that tries again to make a pool that could not be made.
+    next_pool: Instant,
+    delivered: u64,
+    dropped: u64,
+    quarantined: u64,
+    /// Whether the pool's timelines can be exported (SYNC carries their descriptors).
+    pub exported: bool,
+    /// Why the sink is not delivering now, for the Status line.
+    reason: Option<String>,
+    /// The recent reasons [`Session::say`] has said, newest last: a reason is logged once, even when it alternates
+    /// with another (a refused consumer that comes back every backoff would otherwise fill the log).
+    said: std::collections::VecDeque<String>,
+}
+
+impl Session {
+    /// A session for `pool` (the first generation), reaching for the consumer at `path` every 250 ms.
+    pub fn new(
+        path: &str,
+        device_uuid: String,
+        driver_uuid: String,
+        pool: Arc<Mutex<Pool>>,
+        maker: impl Fn(u64, vk::Extent2D, vk::Format) -> Result<Arc<Mutex<Pool>>, String> + Send + 'static,
+    ) -> Self {
+        let (generation, exported, shape) = {
+            let locked = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (locked.generation(), locked.timeline_export, (locked.extent(), locked.format()))
+        };
+        Self {
+            path: path.to_string(),
+            device_uuid,
+            driver_uuid,
+            maker: Box::new(maker),
+            live: Some(pool),
+            shape,
+            sent_setup: false,
+            backoff: CONNECT_EVERY,
+            retired: Vec::new(),
+            socket: None,
+            hand: Handshake::new(Side::Producer),
+            session: 0,
+            generation,
+            ready: false,
+            outbox: std::collections::VecDeque::new(),
+            greeted: false,
+            #[cfg(test)]
+            test_socket_buffer: 0,
+            next_try: Instant::now(),
+            next_pool: Instant::now(),
+            delivered: 0,
+            dropped: 0,
+            quarantined: 0,
+            exported,
+            reason: None,
+            said: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The live generation's pool, when the session has one (None while paused: frames are dropped before the
+    /// upload). The presenter adopts this after every pump: the session owns "the live pool".
+    pub fn pool(&self) -> Option<Arc<Mutex<Pool>>> {
+        self.live.clone()
+    }
+
+    /// Whether a frame may go out now: a consumer is connected and READY for the live generation.
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    /// The session's numbers: delivered, dropped for want of a consumer, and pools a peer left quarantined.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (self.delivered, self.dropped, self.quarantined)
+    }
+
+    /// The socket buffer the next connection asks for, so a test can fill it with a handful of packets.
+    #[cfg(test)]
+    pub fn set_socket_buffer(&mut self, bytes: i32) {
+        self.test_socket_buffer = bytes;
+    }
+
+    /// A test rig with no consumer: the generation is READY, so the frames go to the pool as they do with a
+    /// consumer that never reads.
+    #[cfg(test)]
+    pub fn force_ready(&mut self) {
+        self.ready = true;
+        self.greeted = true;
+    }
+
+    /// How many packets are queued and not yet sent (the EAGAIN tests read it).
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// The session's id on the wire (`HELLO`'s and CONFIG's `session`).
+    #[cfg(test)]
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// The generation of the live pool (CONFIG's `generation`).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The Status line's reason: why the sink is not delivering now, whatever [`Session::say`] last logged.
+    pub fn reason(&self) -> Option<String> {
+        self.reason.clone()
+    }
+
+    /// How long the session waits before reaching for a consumer again after a refusal (the tests read it).
+    #[cfg(test)]
+    pub fn backoff(&self) -> Duration {
+        self.backoff
+    }
+
+    /// How many distinct reasons [`Session::say`] remembers (the tests read it).
+    #[cfg(test)]
+    pub fn said_count(&self) -> usize {
+        self.said.len()
+    }
+
+    /// How often a reason containing `needle` was said (the tests read it: one reason, however often it comes back,
+    /// is said once).
+    #[cfg(test)]
+    pub fn said_of(&self, needle: &str) -> usize {
+        self.said.iter().filter(|s| s.contains(needle)).count()
+    }
+
+    /// One pump: reach for a consumer if there is nothing to reach for, send what is queued, take one packet if one is
+    /// there, and free a retired generation that can be freed. Never blocks, never waits for the consumer.
+    ///
+    /// # Safety
+    /// The second device is live and its queue is this thread's.
+    pub unsafe fn pump(&mut self) -> Result<(), String> {
+        if self.socket.is_none() && Instant::now() >= self.next_try {
+            match connect_producer(&self.path) {
+                Ok(fd) => {
+                    #[cfg(test)]
+                    if self.test_socket_buffer > 0 {
+                        let bytes = self.test_socket_buffer;
+                        // SAFETY: the socket was just connected and is live.
+                        unsafe {
+                            libc::setsockopt(
+                                fd.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_SNDBUF,
+                                &bytes as *const i32 as *const _,
+                                std::mem::size_of::<i32>() as _,
+                            );
+                        }
+                    }
+                    self.socket = Some(fd);
+                    // A new session: the generation rises, and the consumer's HELLO starts the setup again.
+                    self.session += 1;
+                    self.generation += 1;
+                    self.hand = Handshake::new(Side::Producer);
+                    self.ready = false;
+                    self.greeted = false;
+                    self.outbox.clear();
+                    self.say(format!("connected to the consumer at {}", self.path));
+                }
+                // No consumer yet: reach again later, and say why once.
+                Err(e) => {
+                    self.next_try = Instant::now() + self.backoff;
+                    self.say(format!("no consumer at {} yet ({e})", self.path));
+                    return self.reclaim();
+                }
+            }
+        }
+        self.reclaim()?;
+        // A pause ends when the retired generations are gone: a fresh pool of the current size takes the live
+        // place, and a greeted consumer is CONFIGured again at the risen generation.
+        if self.live.is_none() && self.retired.is_empty() && Instant::now() >= self.next_pool {
+            match self.fresh_pool() {
+                Ok(pool) => {
+                    let (width, height, format, usage) = {
+                        let locked = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.shape = (locked.extent(), locked.format());
+                        locked.config_tuple()
+                    };
+                    self.live = Some(pool);
+                    if self.greeted {
+                        if let Err(why) = self.setup(width, height, format, usage) {
+                            self.say(format!("the fresh generation could not be set up ({why})"));
+                        }
+                    }
+                }
+                // Not at every frame: memory that is not there now is asked for again a little later.
+                Err(why) => {
+                    self.next_pool = Instant::now() + CONNECT_EVERY;
+                    self.say(format!("a fresh pool could not be made ({why})"));
+                }
+            }
+        }
+        self.flush();
+        let Some(socket) = self.socket_dup() else { return Ok(()) };
+        // One packet per pump: the presenter's own work comes first, and a consumer that sends nothing costs it
+        // nothing.
+        match recv(&socket) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            // The consumer went away: not a GPU error. Its offered images are quarantined, and a fresh session and
+            // pool take the live one's place.
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => {
+                self.disconnect(format!("the consumer closed the connection ({e})"));
+            }
+            Err(e) => self.disconnect(format!("the connection failed ({e})")),
+            Ok((packet, _fds)) => {
+                if let Err(why) = self.deliver(packet) {
+                    self.disconnect(why);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The connection's descriptor, duplicated so the session can hand it to `send`/`recv` while it holds `&mut self`.
+    fn socket_dup(&self) -> Option<OwnedFd> {
+        // SAFETY: `dup` on a live descriptor; the copy is owned here and closed when it drops.
+        let socket = self.socket.as_ref()?;
+        let raw = unsafe { libc::dup(socket.as_fd().as_raw_fd()) };
+        (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    /// Sends the queued packets, keeping the front and its descriptors when the socket is full.
+    fn flush(&mut self) {
+        let Some(socket) = self.socket_dup() else { return };
+        while let Some((packet, fds)) = self.outbox.front() {
+            match send(&socket, packet, fds) {
+                Ok(()) => {
+                    self.outbox.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    self.disconnect(format!("sending to the consumer failed ({e})"));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Queues `packet` with its descriptors, after the handshake's own check.
+    fn queue(&mut self, packet: Packet, fds: Vec<OwnedFd>) -> Result<(), String> {
+        self.hand.sent(&packet).map_err(|e| format!("handshake: {e}"))?;
+        self.outbox.push_back((packet, fds));
+        Ok(())
+    }
+
+    /// What one received packet means, in the v1 order the handshake enforces.
+    fn deliver(&mut self, packet: Packet) -> Result<(), String> {
+        self.hand.received(&packet).map_err(|e| format!("handshake: {e}"))?;
+        match packet {
+            Packet::Hello(m) => {
+                if m.device_uuid != self.device_uuid || m.driver_uuid != self.driver_uuid {
+                    return Err(format!(
+                        "the consumer is on another GPU (device {} driver {}, this one is {} {})",
+                        m.device_uuid, m.driver_uuid, self.device_uuid, self.driver_uuid
+                    ));
+                }
+                // A paused session (a refused resize) has no live pool: this peer is about to be sent descriptors,
+                // so a fresh generation is made now, of the live swapchain's size.
+                if self.live.is_none() {
+                    let pool = self.fresh_pool()?;
+                    {
+                        let locked = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.shape = (locked.extent(), locked.format());
+                    }
+                    self.live = Some(pool);
+                }
+                self.greeted = true;
+                // A greeted consumer ends the reaching back: the backoff is for the consumer that is not there.
+                self.backoff = CONNECT_EVERY;
+                let (width, height, format, usage) = self.live.as_ref().unwrap().lock().unwrap_or_else(std::sync::PoisonError::into_inner).config_tuple();
+                // The pool's own format and colour space must be in the consumer's lists: a consumer that takes only
+                // R8G8B8A8 cannot take a B8G8R8A8 pool's frames.
+                if !m.formats.contains(&format) || pick_v1_pair(&[format], &m.color_spaces).is_none() {
+                    return Err(format!("the consumer takes no v1 pair for format {format} at {width}x{height}"));
+                }
+                // Generations retired before this HELLO never got a RETIRE on the wire (a resize before the greeting
+                // puts nothing out, and the handshake only knows generations whose CONFIG it sent): this consumer
+                // never saw them, so it acknowledges them all, and the next pump frees them.
+                for r in &mut self.retired {
+                    r.acked = true;
+                }
+                self.setup(width, height, format, usage)?;
+            }
+            Packet::Ready(_) => {
+                self.ready = true;
+                self.say("the consumer is ready".into());
+            }
+            Packet::Retired(m) => {
+                // The consumer answered the RETIRE of that generation: its pool may be freed once our submits
+                // using it are done. A RETIRED for a generation the sink does not have is a broken consumer.
+                let (_, generation) = m.h.ids();
+                let mut answered = false;
+                for r in &mut self.retired {
+                    if r.generation == generation {
+                        r.acked = true;
+                        answered = true;
+                    }
+                }
+                if !answered {
+                    return Err(format!("the consumer answered the RETIRE of generation {generation}, which the sink does not have"));
+                }
+                self.reclaim()?;
+            }
+            Packet::End(m) => return Err(format!("the consumer ended the session ({})", m.reason)),
+            Packet::Error(m) => return Err(format!("the consumer refused the session ({})", m.reason)),
+            other => return Err(format!("the consumer sent {other:?} outside the setup")),
+        }
+        Ok(())
+    }
+
+    /// CONFIG, the three IMAGEs and SYNC for the live generation.
+    fn setup(&mut self, width: u32, height: u32, format: i32, usage: u32) -> Result<(), String> {
+        let (session, generation) = (self.session, self.generation);
+        let ids = move |t: &'static str| neural_forge_protocol::finished_frame::header(t, session, generation);
+        let config = Packet::Config(Config::new(ids("CONFIG"), self.device_uuid.clone(), self.driver_uuid.clone(), width, height, format, usage));
+        self.queue(config, Vec::new())?;
+        let live = self.live.as_ref().unwrap().clone();
+        let mut images = Vec::new();
+        for index in 0..IMAGES {
+            let (size, kind) = live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).image_allocation(index);
+            let packet = Packet::Image(Image { h: ids("IMAGE"), index: index as u32, allocation_size: size, memory_type_index: kind });
+            let fd = live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).image_fd(index).map_err(|e| format!("exporting an image failed ({e})"))?;
+            images.push((packet, vec![fd]));
+        }
+        for (packet, fds) in images {
+            self.queue(packet, fds)?;
+        }
+        let sync = if self.exported {
+            let (ready, released) =
+                live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sync_fds().map_err(|e| format!("exporting the timelines failed ({e})"))?;
+            vec![ready, released]
+        } else {
+            // The non-export path exists only on the test rig (`Pool::new` requires timeline export): SYNC has no
+            // descriptors to carry, and the in-process consumer releases the pool's timeline itself.
+            vec![null_fd(), null_fd()]
+        };
+        self.queue(Packet::Sync(Sync { h: ids("SYNC") }), sync)?;
+        #[cfg(test)]
+        if !self.exported {
+            // The test rig's consumer sends no READY: the session records it itself, once SYNC has gone.
+            self.hand.received(&Packet::Ready(Ready { h: ids("READY") })).map_err(|e| format!("handshake: {e}"))?;
+            self.ready = true;
+        }
+        self.sent_setup = true;
+        Ok(())
+    }
+
+    /// FRAME for a finished frame, once a consumer is READY. A frame with no consumer is dropped before the upload
+    /// never happens, so it is not counted here.
+    pub fn frame(&mut self, info: FrameInfo) {
+        if !self.ready {
+            return;
+        }
+        let packet = Packet::Frame(Frame {
+            h: neural_forge_protocol::finished_frame::header("FRAME", self.session, self.generation),
+            index: info.index,
+            source_present: info.source_present,
+            sequence: info.sequence,
+            ready_value: info.ready_value,
+            release_value: info.release_value,
+        });
+        match self.queue(packet, Vec::new()) {
+            Ok(()) => self.delivered += 1,
+            Err(why) => crate::log!("[present2] the frame was not offered to the consumer: {why}"),
+        }
+    }
+
+    /// A frame dropped for want of a READY consumer: counted, and the pool's image is handed back.
+    pub fn drop_frame(&mut self) {
+        self.dropped += 1;
+    }
+
+    /// Puts `pool` in the live generation's place after a resize: the old one is retired (its offered images
+    /// quarantined if their frame never finished), and a CONFIG of a higher generation goes out without waiting for
+    /// RETIRED. When the budget cannot take the new generation (a generation is still retired, or the bytes do not
+    /// fit), the sink pauses instead: the new pool (which never saw a submit) is dropped, the live generation is
+    /// retired, frames are dropped before the upload, and the next pump makes a pool of the current size as soon as
+    /// the retired generation is gone.
+    pub fn replace(&mut self, pool: Arc<Mutex<Pool>>) -> Result<(), String> {
+        let bytes = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total_allocated();
+        self.reclaim()?;
+        let live_bytes = self.live.as_ref().map(|p| p.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total_allocated()).unwrap_or(0);
+        let retired_bytes: u64 = self.retired.iter().map(|r| r.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total_allocated()).sum();
+        if !self.retired.is_empty() || bytes + live_bytes + retired_bytes > BUDGET {
+            let why = format!(
+                "the sink's budget is full ({} retired generation(s), {:.0} MiB of {:.0} MiB)",
+                self.retired.len(),
+                (bytes + live_bytes + retired_bytes) as f64 / (1u64 << 20) as f64,
+                BUDGET as f64 / (1u64 << 20) as f64
+            );
+            // The pool that could not take its place never saw a submit of ours: it is destroyed at once (dropping it
+            // frees nothing). The resume makes the size it had, not the one being left.
+            {
+                let mut refused = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.shape = (refused.extent(), refused.format());
+                refused.retire();
+                refused.destroy();
+            }
+            self.sent_setup = false;
+            if let Some(old) = self.live.take() {
+                let left = self.generation;
+                old.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire();
+                self.retired.push(Retired { pool: old, generation: left, acked: false, stay_said: false });
+                if self.greeted {
+                    // RETIRE ends the generation being left, so the consumer knows why no CONFIG follows.
+                    let last_sequence =
+                        self.retired.last().unwrap().pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().map(|f| f.sequence).unwrap_or(0);
+                    self.queue(
+                        Packet::Retire(Retire { h: neural_forge_protocol::finished_frame::header("RETIRE", self.session, left), last_sequence }),
+                        Vec::new(),
+                    )?;
+                }
+            }
+            self.ready = false;
+            self.say(format!("the sink pauses: {why}"));
+            return Ok(());
+        }
+        // The wire's generation is the session's counter, and CONFIG must raise it within the session.
+        let left = self.generation;
+        let left_over = self.live.take();
+        self.live = Some(pool);
+        if let Some(old) = left_over {
+            old.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire();
+            self.retired.push(Retired { pool: old, generation: left, acked: false, stay_said: false });
+        }
+        self.shape = {
+            let locked = self.live.as_ref().unwrap().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (locked.extent(), locked.format())
+        };
+        self.generation = left + 1;
+        if self.greeted {
+            // RETIRE ends the generation being left, and only then may a CONFIG of a higher generation go.
+            let last_sequence =
+                self.retired.last().unwrap().pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last().map(|f| f.sequence).unwrap_or(0);
+            self.queue(Packet::Retire(Retire { h: neural_forge_protocol::finished_frame::header("RETIRE", self.session, left), last_sequence }), Vec::new())?;
+            let (width, height, format, usage) = self.live.as_ref().unwrap().lock().unwrap_or_else(std::sync::PoisonError::into_inner).config_tuple();
+            self.ready = false;
+            self.setup(width, height, format, usage)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the session for the game's exit: END if the socket takes it, then nothing waits for the consumer. The
+    /// pools go with the device's teardown, which frees what is safe to free.
+    pub fn end(&mut self) {
+        if let Some(socket) = &self.socket {
+            let packet = Packet::End(End {
+                h: neural_forge_protocol::finished_frame::header("END", self.session, self.generation),
+                reason: "the game ended".to_string(),
+            });
+            let _ = send(socket, &packet, &[]);
+        }
+        self.socket = None;
+        self.outbox.clear();
+    }
+
+    /// Frees a retired generation whose submits are done and whose generation the consumer acknowledged (or whose
+    /// connection is gone). A pool that cannot be freed yet stays (and keeps the sink's budget), which is why the
+    /// sink pauses rather than fails; the "stays" is logged once per pool. A counter or fence that could not be read
+    /// is the device being gone, and ends the sink.
+    fn reclaim(&mut self) -> Result<(), String> {
+        let mut kept = Vec::new();
+        for mut r in std::mem::take(&mut self.retired) {
+            let acked = r.acked || self.socket.is_none();
+            let freed = r.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reclaim(acked);
+            match freed {
+                Ok(()) => {}
+                Err(why) if Pool::is_lost(&why) => return Err(why),
+                Err(why) => {
+                    if !r.stay_said {
+                        crate::log!("[present2] the retired generation's pool stays: {why}");
+                        r.stay_said = true;
+                    }
+                    r.acked = acked;
+                    kept.push(r);
+                }
+            }
+        }
+        self.retired = kept;
+        Ok(())
+    }
+
+    /// A fresh generation's pool, of the live swapchain's size and format.
+    fn fresh_pool(&mut self) -> Result<Arc<Mutex<Pool>>, String> {
+        let generation = self.generation + 1;
+        let (extent, format) = self.shape;
+        let pool = (self.maker)(generation, extent, format)?;
+        self.generation = generation;
+        Ok(pool)
+    }
+
+    /// The consumer is gone (or another GPU's): the reaching backs off (doubled, up to [`BACKOFF_MAX`]), and only a
+    /// peer that was sent the pool's descriptors leaves its generation retired with its offered images quarantined --
+    /// a peer refused before its setup never held them, and the live pool stays for the next consumer. A fresh pool
+    /// is made when the next consumer HELLOs. Never a GPU error.
+    fn disconnect(&mut self, why: String) {
+        self.say(why);
+        self.socket = None;
+        self.outbox.clear();
+        self.ready = false;
+        self.greeted = false;
+        self.hand = Handshake::new(Side::Producer);
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        self.next_try = Instant::now() + self.backoff;
+        let sent = std::mem::replace(&mut self.sent_setup, false);
+        if sent {
+            if let Some(old) = self.live.take() {
+                old.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire();
+                self.retired.push(Retired { pool: old, generation: self.generation, acked: false, stay_said: false });
+                self.quarantined += 1;
+            }
+        }
+    }
+
+    /// The game's end: END if the socket takes it, then every pool destroyed -- the live one and any retired
+    /// generation -- once our own submits using them are done, bounded by [`crate::FENCE_WAIT_TIMEOUT`]; a pool whose
+    /// submits are still pending is left undestroyed and logged, never destroyed under a live submit. The consumer is
+    /// never waited for, and the descriptors it holds outlive the pool through its own file descriptors.
+    pub fn shutdown(&mut self) {
+        self.end();
+        let pools: Vec<Arc<Mutex<Pool>>> = self.live.take().into_iter().chain(self.retired.drain(..).map(|r| r.pool)).collect();
+        for pool in pools {
+            let mut locked = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if locked.wait_submitted(crate::FENCE_WAIT_TIMEOUT) {
+                locked.destroy();
+            } else {
+                crate::log!(
+                    "[present2] a pool was not destroyed at the game's end: a submit of ours was pending past {} s",
+                    crate::FENCE_WAIT_TIMEOUT.as_secs()
+                );
+            }
+        }
+    }
+
+    /// Says `why` and logs it once: a recent reason is never logged twice, so a consumer that never comes -- or one
+    /// that alternates reasons -- does not fill the log. [`Session::reason`] still reports it.
+    fn say(&mut self, why: String) {
+        self.reason = Some(why.clone());
+        if self.said.iter().any(|s| *s == why) {
+            return;
+        }
+        if self.said.len() == SAID_HISTORY {
+            self.said.pop_front();
+        }
+        self.said.push_back(why.clone());
+        crate::log!("[present2] the finished-frame sink: {why}");
+        crate::logging::flush();
+    }
+}
+
+/// Why the game's swapchain cannot go to a v1 consumer, answered before anything is activated. v1 carries 8 bit
+/// BGRA8 or RGBA8 in sRGB nonlinear and nothing else ([`pick_v1_pair`]), so an HDR, 10 bit or sRGB-encoded swapchain is
+/// refused here: the game keeps its normal window, and the second GPU shows nothing.
+pub fn v1_refusal(format: vk::Format, color_space: vk::ColorSpaceKHR) -> Option<String> {
+    let f = format.as_raw();
+    let c = color_space.as_raw();
+    if pick_v1_pair(&[f], &[c]).is_some() {
+        return None;
+    }
+    let kind = match format {
+        vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32 => "sRGB encoded",
+        vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32 => "10 bit",
+        vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R16G16B16A16_SFLOAT => "HDR",
+        _ => "not 8 bit BGRA8 or RGBA8",
+    };
+    Some(format!("{kind} swapchain (format {f}, colour space {c}), and v1 carries 8 bit BGRA8 or RGBA8 in sRGB nonlinear only"))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::gpu2_sink::tests::{sink_device, EXTENT, FORMAT};
+    use crate::preupscale::offload::{sink_additions, SinkAdditions};
+    use neural_forge_protocol::finished_frame::{accept_consumer, listen_consumer, recv, send, Hello, Packet};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    /// A consumer in this process: a listener at a path of its own, and the socket it accepts.
+    struct Peer {
+        dir: PathBuf,
+        listener: OwnedFd,
+        socket: Option<OwnedFd>,
+    }
+
+    static PEERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    impl Peer {
+        fn new() -> Self {
+            let n = PEERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("nf-sink-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("consumer.sock");
+            let listener = listen_consumer(path.to_str().unwrap()).expect("the consumer listens");
+            Self { dir, listener, socket: None }
+        }
+
+        /// The same consumer with a socket buffer that holds a handful of packets: the producer's sends report
+        /// EAGAIN, which must keep the packet and its descriptors.
+        fn small() -> Self {
+            let peer = Self::new();
+            // SAFETY: `listener` is the peer's own socket.
+            for name in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                let value: libc::c_int = 2048;
+                let rc = unsafe {
+                    libc::setsockopt(peer.listener.as_raw_fd(), libc::SOL_SOCKET, name, &value as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
+                };
+                assert_eq!(rc, 0, "the consumer's socket buffer could not be shrunk");
+            }
+            peer
+        }
+
+        /// The same path with a fresh listener: the next consumer.
+        fn reopen(&mut self) {
+            let _ = std::fs::remove_file(self.dir.join("consumer.sock"));
+            self.listener = listen_consumer(self.dir.join("consumer.sock").to_str().unwrap()).expect("the consumer listens again");
+            self.socket = None;
+        }
+
+        fn path(&self) -> String {
+            self.dir.join("consumer.sock").to_str().unwrap().to_string()
+        }
+
+        /// Waits, without sleeping, for the producer to connect.
+        fn accept(&mut self, session: &mut Session) -> OwnedFd {
+            loop {
+                if let Some(socket) = self.socket.as_ref() {
+                    // SAFETY: the consumer's own socket is live.
+                    return unsafe { OwnedFd::from_raw_fd(libc::dup(socket.as_raw_fd())) };
+                }
+                match accept_consumer(&self.listener) {
+                    Ok(socket) => {
+                        let copy = unsafe { OwnedFd::from_raw_fd(libc::dup(socket.as_raw_fd())) };
+                        self.socket = Some(socket);
+                        return copy;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("the consumer could not accept: {e}"),
+                }
+                // SAFETY: the test's device is live and this thread is the presenter.
+                unsafe { session.pump() }.expect("no consumer is not a GPU error");
+                std::thread::yield_now();
+            }
+        }
+
+        /// One packet the producer sent, or `None` when it sent nothing yet (never waits).
+        fn read(&self, session: &mut Session, socket: &OwnedFd) -> Option<(Packet, Vec<OwnedFd>)> {
+            for _ in 0..200 {
+                if let Ok(pair) = recv(socket) {
+                    return Some(pair);
+                }
+                // SAFETY: as above.
+                unsafe { session.pump() }.expect("the session goes on");
+                std::thread::yield_now();
+            }
+            None
+        }
+
+        /// The consumer's READY for the live generation, where the session waits for it (a GPU that exports timelines).
+        fn ready(&self, session: &mut Session, socket: &OwnedFd) {
+            if session.exported {
+                let h = neural_forge_protocol::finished_frame::header("READY", session.session(), session.generation());
+                self.say(socket, Packet::Ready(Ready { h }));
+            }
+            for _ in 0..200 {
+                if session.ready() {
+                    return;
+                }
+                // SAFETY: as above.
+                unsafe { session.pump() }.expect("the session goes on");
+            }
+            panic!("the session never got READY");
+        }
+
+        fn read_until(&self, session: &mut Session, socket: &OwnedFd, want: impl Fn(&Packet) -> bool, what: &str) -> (Packet, Vec<OwnedFd>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some((packet, fds)) = self.read(session, socket) {
+                    if want(&packet) {
+                        return (packet, fds);
+                    }
+                }
+                assert!(Instant::now() < deadline, "the consumer never saw {what}");
+            }
+        }
+
+        /// The kinds of the next `n` packets, in the order the consumer receives them.
+        fn kinds(&self, session: &mut Session, socket: &OwnedFd, n: usize) -> Vec<String> {
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let (packet, fds) = match self.read(session, socket) {
+                    Some(pair) => pair,
+                    None => break,
+                };
+                drop(fds);
+                let kind = match packet {
+                    Packet::Hello(_) => "HELLO",
+                    Packet::Config(_) => "CONFIG",
+                    Packet::Image(_) => "IMAGE",
+                    Packet::Sync(_) => "SYNC",
+                    Packet::Ready(_) => "READY",
+                    Packet::Frame(_) => "FRAME",
+                    Packet::Retire(_) => "RETIRE",
+                    Packet::Retired(_) => "RETIRED",
+                    Packet::End(_) => "END",
+                    Packet::Error(_) => "ERROR",
+                };
+                out.push(kind.to_string());
+            }
+            out
+        }
+
+        /// The peer dies: its end of the stream closes, which the producer sees as the end of the connection.
+        fn kill(&mut self) {
+            self.socket = None;
+        }
+
+        fn say(&self, socket: &OwnedFd, packet: Packet) {
+            send(socket, &packet, &[]).expect("the consumer's packet goes out");
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.dir.join("consumer.sock"));
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A session on the test GPU, with a maker that builds the next generation's pool the same way.
+    fn make_session(path: &str, device: &ash::Device, instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, generation: u64) -> Session {
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let pool = Pool::new_without_export(device, instance, physical, family, queue, EXTENT, FORMAT, generation, BUDGET).expect("the pool builds");
+        let maker = {
+            let (device, instance, physical) = (device.clone(), instance.clone(), physical);
+            move |generation: u64, extent: vk::Extent2D, format: vk::Format| {
+                let queue = unsafe { device.get_device_queue(family, 0) };
+                Pool::new_without_export(&device, &instance, physical, family, queue, extent, format, generation, BUDGET)
+                    .map(|p| Arc::new(Mutex::new(p)))
+                    .map_err(|why| why.to_string())
+            }
+        };
+        Session::new(path, "a".repeat(32), "b".repeat(32), Arc::new(Mutex::new(pool)), maker)
+    }
+
+    fn hello(device_uuid: &str, driver_uuid: &str, session: u64, generation: u64) -> Packet {
+        Packet::Hello(Hello {
+            h: neural_forge_protocol::finished_frame::header("HELLO", session, generation),
+            device_uuid: device_uuid.to_string(),
+            driver_uuid: driver_uuid.to_string(),
+            formats: vec![126, 44, 37],
+            color_spaces: vec![0],
+        })
+    }
+
+    fn gpu() -> (ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32) {
+        match sink_device() {
+            Some(parts) => parts,
+            None => {
+                eprintln!("SKIP the session's tests: the GPU has neither VK_EXT_external_memory_fd nor the timeline export");
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// The variable is read once per process: unset means no path, and the offload device asks for nothing.
+    #[test]
+    fn the_variable_unset_leaves_the_device_and_the_session_alone() {
+        set_sink_path(None);
+        assert_eq!(sink_path(), None, "no variable, no consumer");
+        // The offload device's additions follow the variable alone (`offload::make_for` passes it).
+        let (_entry, instance, physical, _device, _family) = gpu();
+        let names = [ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME, ash::khr::timeline_semaphore::NAME];
+        let offered = |n: &std::ffi::CStr| names.iter().any(|x| x.to_str() == Ok(n.to_str().unwrap()));
+        // SAFETY: the instance is live and `physical` one of its devices.
+        let asked = unsafe { sink_additions(&instance, physical, offered, sink_path().is_some()) };
+        assert!(matches!(asked, SinkAdditions::NotAsked), "nothing is asked for when the variable is unset");
+        set_sink_path(Some("/nowhere/nf-sink.sock"));
+        assert_eq!(sink_path(), Some("/nowhere/nf-sink.sock"), "the answer is the variable's, read once");
+    }
+
+    /// No consumer at the path: the session reaches every 250 ms, never blocks, never fails, and no frame goes out.
+    #[test]
+    fn no_consumer_keeps_the_session_waiting_and_no_frame_goes_out() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let path = "/nowhere/nf-sink.sock";
+        let mut session = make_session(path, &device, &instance, physical, family, 1);
+        for _ in 0..40 {
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("no consumer is not a GPU error");
+        }
+        assert!(!session.ready(), "no peer, no READY");
+        assert!(session.reason().expect("the session said why").contains("no consumer"));
+        assert_eq!(session.counts(), (0, 0, 0), "nothing delivered, nothing dropped by the session");
+        session.frame(FrameInfo { index: 0, source_present: 1, sequence: 1, ready_value: 1, release_value: 1 });
+        assert_eq!(session.counts().0, 0, "a frame with no READY consumer is not delivered");
+        assert_eq!(session.queued(), 0, "and it is not even queued for the next consumer");
+    }
+
+    /// A consumer that connects late: HELLO, CONFIG, the three IMAGEs and SYNC cross, READY makes it deliver, and
+    /// FRAME carries the pool's own numbers.
+    #[test]
+    fn a_consumer_that_connects_late_gets_the_generation_and_then_the_frames() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        let generation = session.generation();
+        // HELLO is the one packet that uses session/generation 0.
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        let _ = generation;
+        let (config, _) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Config(_)), "CONFIG");
+        let Packet::Config(c) = config else { unreachable!() };
+        assert_eq!((c.width, c.height, c.format, c.color_space), (EXTENT.width, EXTENT.height, 44, 0), "the pool's own tuple");
+        let mut fds = Vec::new();
+        for index in 0..3u32 {
+            let (packet, got) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Image(_)), "IMAGE");
+            let Packet::Image(i) = packet else { unreachable!() };
+            assert_eq!(i.index, index);
+            assert!(i.allocation_size > 0 && i.memory_type_index < 64);
+            assert_eq!(got.len(), 1, "IMAGE carries the image's memory");
+            fds.extend(got);
+        }
+        let (sync, sync_fds) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Sync(_)), "SYNC");
+        assert!(matches!(sync, Packet::Sync(_)));
+        assert_eq!(sync_fds.len(), 2, "SYNC carries both timelines");
+        drop(fds);
+        assert_eq!(session.ready(), !session.exported, "READY is the consumer's word, not SYNC's");
+        peer.ready(&mut session, &socket);
+        let pool = session.pool().expect("the session has a live pool");
+        assert_eq!(pool.lock().unwrap().acquire().unwrap(), Some(0));
+        // v1 requires both timeline values to be the frame's sequence.
+        let info = FrameInfo { index: 0, source_present: 7, sequence: 1, ready_value: 1, release_value: 1 };
+        session.frame(info);
+        let (frame, none) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Frame(_)), "FRAME");
+        assert!(none.is_empty(), "FRAME carries no descriptor");
+        let Packet::Frame(f) = frame else { unreachable!() };
+        assert_eq!((f.index, f.source_present, f.sequence, f.ready_value), (0, 7, 1, 1));
+        assert_eq!(session.counts().0, 1, "one frame delivered");
+        // A frame with the consumer gone is dropped, not delivered, and the peer's pool is quarantined.
+        drop(socket);
+        peer.kill();
+        let before = session.generation();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.counts().2 == 0 && Instant::now() < deadline {
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("a lost consumer is not a GPU error");
+            std::thread::yield_now();
+        }
+        session.drop_frame();
+        assert_eq!(session.counts(), (1, 1, 1), "delivered, dropped, and the peer's pool quarantined");
+        assert!(session.pool().is_none(), "a peer that held the pool's descriptors leaves the session without one");
+        // The next consumer gets a new session, the quarantined generation ended on the wire, and a fresh
+        // generation's CONFIG at a risen generation.
+        peer.reopen();
+        let socket = peer.accept(&mut session);
+        assert!(session.generation() > before, "a new session rose");
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        let (config, _) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Config(_)), "the fresh generation's CONFIG");
+        let text = format!("{config:?}");
+        assert!(text.contains(&format!("generation: {}", session.generation())), "{text}");
+    }
+
+    /// A consumer on another GPU is refused, and the session goes on with a fresh pool of a new generation.
+    #[test]
+    fn a_consumer_on_another_gpu_is_refused_and_the_live_pool_stays() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        let old = session.pool().expect("the session has a live pool");
+        peer.say(&socket, hello(&"c".repeat(32), &"b".repeat(32), 0, 0));
+        // SAFETY: as above.
+        unsafe { session.pump() }.expect("the refusal is not a GPU error");
+        assert!(!session.ready());
+        assert!(session.reason().expect("the session said why").contains("another GPU"));
+        // The refusal came before any descriptor was sent: the peer never held the pool, so the pool stays.
+        let now = session.pool().expect("the live pool stays");
+        assert!(Arc::ptr_eq(&old, &now), "a peer refused before its setup never held the pool's descriptors");
+        let old_gen = old.lock().unwrap().generation();
+        let now_gen = now.lock().unwrap().generation();
+        assert_eq!(old_gen, now_gen, "the same pool, never a fresh one");
+    }
+
+    /// A consumer that takes only R8G8B8A8 is refused for a B8G8R8A8 pool: the pool's own format must be in the
+    /// consumer's lists (`pick_v1_pair` alone would have accepted the pair).
+    #[test]
+    fn a_consumer_taking_another_format_is_refused() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        let old = session.pool().expect("the session has a live pool");
+        peer.say(
+            &socket,
+            Packet::Hello(neural_forge_protocol::finished_frame::Hello {
+                h: neural_forge_protocol::finished_frame::header("HELLO", 0, 0),
+                device_uuid: "a".repeat(32),
+                driver_uuid: "b".repeat(32),
+                formats: vec![37],
+                color_spaces: vec![0],
+            }),
+        );
+        // SAFETY: the test's device is live and this thread is the presenter.
+        unsafe { session.pump() }.expect("the refusal is not a GPU error");
+        assert!(session.reason().expect("the session said why").contains("no v1 pair"));
+        let now = session.pool().expect("the live pool stays");
+        assert!(Arc::ptr_eq(&old, &now), "nothing was sent, so no fresh generation was made");
+        assert_eq!(session.counts().2, 0, "nothing quarantined");
+    }
+
+    /// A refused consumer that comes back is backed off (doubled each refusal, reset by a greeting) and its reason
+    /// is said once.
+    #[test]
+    fn a_refused_consumer_is_backed_off_and_its_reason_said_once() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let mut socket = peer.accept(&mut session);
+        for expected in [500u64, 1000, 2000] {
+            peer.say(&socket, hello(&"c".repeat(32), &"b".repeat(32), 0, 0));
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("the refusal is not a GPU error");
+            assert_eq!(session.backoff(), Duration::from_millis(expected), "each refusal reaches again later");
+            peer.reopen();
+            socket = peer.accept(&mut session);
+        }
+        assert_eq!(session.said_of("another GPU"), 1, "the same reason is said once, however often it comes back");
+    }
+
+    /// A RETIRED for a generation the sink does not have is a broken consumer: the session ends it.
+    #[test]
+    fn a_retired_for_another_generation_ends_the_session() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Config(_)), "CONFIG");
+        session.replace(fresh_pool(&device, &instance, physical, family, 9)).expect("the resize fits");
+        let generation = session.generation() + 99;
+        peer.say(
+            &socket,
+            Packet::Retired(neural_forge_protocol::finished_frame::Retired {
+                h: neural_forge_protocol::finished_frame::header("RETIRED", session.session(), generation),
+                last_sequence: 0,
+            }),
+        );
+        // SAFETY: the test's device is live and this thread is the presenter.
+        unsafe { session.pump() }.expect("a broken consumer is not a GPU error");
+        // The handshake refuses a RETIRED without a matching RETIRE; the session's own generation match is the
+        // second line of the same refusal.
+        assert!(
+            session.reason().expect("the session said why").contains("RETIRED without a matching RETIRE"),
+            "{}",
+            session.reason().expect("the session said why")
+        );
+    }
+
+    /// The game's exit with a consumer that never answers: END goes out if the socket takes it, the pools are
+    /// destroyed, and nothing waits for the consumer.
+    #[test]
+    fn the_game_s_exit_ends_the_session_without_waiting_for_the_consumer() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        let (end, _) = {
+            session.shutdown();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok((packet, _)) = recv(&socket) {
+                    break (packet, ());
+                }
+                assert!(Instant::now() < deadline, "END never arrived");
+                std::thread::yield_now();
+            }
+        };
+        let Packet::End(e) = end else { panic!("the consumer got {end:?}") };
+        assert_eq!(e.reason, "the game ended");
+        // A session with no consumer at all ends just as fast.
+        let mut alone = make_session("/nowhere/nf-sink.sock", &device, &instance, physical, family, 9);
+        alone.shutdown();
+    }
+
+    /// A second pool of the same GPU and a higher generation, for the resize tests.
+    fn fresh_pool(device: &ash::Device, instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, generation: u64) -> Arc<Mutex<Pool>> {
+        fresh_pool_at(device, instance, physical, family, generation, EXTENT, FORMAT)
+    }
+
+    /// A pool of the given size and format, for the maker's contract (a fresh generation takes the live swapchain's).
+    fn fresh_pool_at(
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        family: u32,
+        generation: u64,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Arc<Mutex<Pool>> {
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        Arc::new(Mutex::new(Pool::new_without_export(device, instance, physical, family, queue, extent, format, generation, BUDGET).expect("the pool builds")))
+    }
+
+    /// A resize: the old generation is retired, the session CONFIGs the higher generation without waiting for
+    /// RETIRED. A second resize while the first generation is still retired pauses the sink (the new pool never saw
+    /// a submit and is dropped); once the retired generations are acknowledged and their submits are done, the next
+    /// pump makes a fresh generation and CONFIGs it.
+    #[test]
+    fn a_resize_retires_the_old_generation_and_a_pause_resumes_on_acknowledgement() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let first = fresh_pool(&device, &instance, physical, family, 1);
+        let maker = {
+            let (device, instance, physical) = (device.clone(), instance.clone(), physical);
+            move |generation: u64, extent: vk::Extent2D, format: vk::Format| Ok(fresh_pool_at(&device, &instance, physical, family, generation, extent, format))
+        };
+        let mut session = Session::new(&path, "a".repeat(32), "b".repeat(32), first.clone(), maker);
+        let socket = peer.accept(&mut session);
+        let second = fresh_pool(&device, &instance, physical, family, 2);
+        let first_generation = session.generation();
+        // A resize before the consumer greets itself puts nothing on the wire: the old generation is retired with
+        // no RETIRE, and the consumer's HELLO acknowledges it (it never saw that generation).
+        session.replace(second.clone()).expect("the second generation fits");
+        assert_eq!(session.generation(), first_generation + 1, "the generation rose without waiting for RETIRED");
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        // The unheard-of retired generation is acknowledged by the greeting: the next pump frees it, and the live
+        // generation is configured with no RETIRE before it.
+        assert_eq!(peer.kinds(&mut session, &socket, 5), vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+        // Where the GPU exports timelines a new generation waits for its consumer's READY; where it cannot (the test
+        // rig) the session is READY at once.
+        assert_eq!(session.ready(), !session.exported, "the generation's READY follows SYNC");
+        assert_eq!(session.counts().2, 0, "the acknowledged unheard-of generation is not quarantined");
+        // A second resize retires the live generation and raises the wire's generation.
+        session.replace(fresh_pool(&device, &instance, physical, family, 3)).expect("the second resize fits");
+        let (retire_live, _) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Retire(_)), "the live generation's RETIRE");
+        assert_eq!(peer.kinds(&mut session, &socket, 5), vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+        // A third resize while that generation is still retired pauses the sink: the session says why, the live
+        // generation is retired, and no CONFIG follows.
+        let bigger = vk::Extent2D { width: 96, height: 80 };
+        let refused = fresh_pool_at(&device, &instance, physical, family, 4, bigger, vk::Format::B8G8R8A8_UNORM);
+        session.replace(refused.clone()).expect("the resize pauses, it does not fail");
+        assert!(refused.lock().unwrap().destroyed, "the refused pool is freed, not leaked");
+        assert!(session.reason().expect("the session said why").contains("budget"), "the pause names the budget");
+        assert_eq!(session.generation(), first_generation + 2, "the paused sink does not rise to a new generation");
+        assert!(session.pool().is_none(), "a paused session has no live pool");
+        let (retire_paused, _) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Retire(_)), "the paused generation's RETIRE");
+        // The consumer answers both RETIREs: their generations are acknowledged, and the pools go with them.
+        let answer = |retire: &Packet| match retire {
+            Packet::Retire(r) => Packet::Retired(neural_forge_protocol::finished_frame::Retired {
+                h: neural_forge_protocol::finished_frame::header("RETIRED", session.session(), r.h.ids().1),
+                last_sequence: r.last_sequence,
+            }),
+            other => panic!("not a RETIRE: {other:?}"),
+        };
+        peer.say(&socket, answer(&retire_live));
+        peer.say(&socket, answer(&retire_paused));
+        // SAFETY: the test's device is live and this thread is the presenter.
+        for _ in 0..20 {
+            unsafe { session.pump() }.expect("no consumer is not a GPU error");
+        }
+        assert_eq!(session.generation(), first_generation + 3, "the resumed generation rose");
+        let resumed = session.pool().expect("the resumed session has a live pool");
+        assert_eq!(resumed.lock().unwrap().extent(), bigger, "the resume makes the size of the resize that was refused");
+        assert_eq!(peer.kinds(&mut session, &socket, 5), vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+    }
+
+    /// A consumer that dies while holding an image: not a GPU error. Its generation is quarantined, a fresh
+    /// generation is live, and the next consumer gets that generation's CONFIG.
+    #[test]
+    fn a_peer_that_dies_holding_an_image_is_quarantined_and_the_next_peer_takes_its_place() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        let socket = peer.accept(&mut session);
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (_, fds) = peer.read_until(&mut session, &socket, |_| true, "a setup packet");
+            held.extend(fds);
+        }
+        assert_eq!(held.len(), 5, "the three images and the two timelines are the consumer's now");
+        peer.ready(&mut session, &socket);
+        let before = session.generation();
+        drop(socket);
+        peer.kill();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.counts().2 == 0 && Instant::now() < deadline {
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("a lost consumer is not a GPU error");
+            std::thread::yield_now();
+        }
+        assert_eq!(session.counts(), (0, 0, 1), "nothing delivered, nothing dropped: one generation quarantined");
+        assert!(session.pool().is_none(), "a peer that held the pool's descriptors leaves the session without one");
+        assert!(!session.ready(), "a quarantined generation does not deliver");
+        // The next consumer connects to the same path: a new session rises, and the fresh generation is CONFIGured.
+        drop(held);
+        peer.reopen();
+        let socket = peer.accept(&mut session);
+        assert!(session.generation() > before, "a new session rose");
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        let (config, _) = peer.read_until(&mut session, &socket, |p| matches!(p, Packet::Config(_)), "the new generation's CONFIG");
+        let text = format!("{config:?}");
+        assert!(text.contains(&format!("generation: {}", session.generation())), "{text}");
+    }
+
+    /// A full socket: EAGAIN keeps every packet and its descriptors, and each goes out exactly once, in order.
+    #[test]
+    fn a_full_socket_holds_the_packets_and_their_descriptors_until_the_consumer_reads() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::small();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        session.set_socket_buffer(2048);
+        let socket = peer.accept(&mut session);
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        let mut kinds: Vec<&'static str> = Vec::new();
+        let mut fds = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while kinds.len() < 5 && Instant::now() < deadline {
+            if let Some((packet, got)) = peer.read(&mut session, &socket) {
+                match packet {
+                    Packet::Config(_) => kinds.push("CONFIG"),
+                    Packet::Image(_) => {
+                        for fd in &got {
+                            // SAFETY: the descriptor came from the session's own export.
+                            assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0, "an EAGAIN send closed a descriptor");
+                        }
+                        kinds.push("IMAGE");
+                    }
+                    Packet::Sync(_) => kinds.push("SYNC"),
+                    other => panic!("unexpected packet {other:?}"),
+                }
+                fds.extend(got);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(kinds, vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"], "nothing lost, nothing sent twice, in order");
+        drop(fds);
+        assert!(session.queued() == 0, "the setup went out");
+        peer.ready(&mut session, &socket);
+        // The smallest socket buffer the kernel allows (4608 bytes) holds only a handful of packets, so the frames
+        // queue and the session keeps the front and its descriptors until the consumer reads.
+        for sequence in 1..=60u64 {
+            session.frame(FrameInfo { index: 0, source_present: sequence, sequence, ready_value: sequence, release_value: sequence });
+        }
+        for _ in 0..20 {
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("a full socket is not a GPU error");
+        }
+        assert!(session.queued() > 0, "the socket took every frame: nothing was held by EAGAIN");
+        let mut seen: Vec<u64> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.len() < 60 && Instant::now() < deadline {
+            if let Some((Packet::Frame(f), _)) = peer.read(&mut session, &socket) {
+                seen.push(f.sequence);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(seen, (1..=60u64).collect::<Vec<_>>(), "every frame went out once, in order");
+        assert_eq!(session.counts().0, 60, "delivered counts every frame that went out");
+        assert_eq!(session.queued(), 0);
+    }
+
+    /// A counter that cannot be read is the device being gone, and ends the sink rather than waiting for a
+    /// retired generation that will never be released.
+    #[test]
+    fn a_lost_device_ends_the_sink_rather_than_waiting_for_it() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let first = fresh_pool(&device, &instance, physical, family, 1);
+        let mut session = Session::new("/nowhere/nf-sink.sock", "a".repeat(32), "b".repeat(32), first.clone(), {
+            let (device, instance, physical) = (device.clone(), instance.clone(), physical);
+            move |generation: u64, extent: vk::Extent2D, format: vk::Format| Ok(fresh_pool_at(&device, &instance, physical, family, generation, extent, format))
+        });
+        session.replace(fresh_pool(&device, &instance, physical, family, 2)).expect("the resize fits");
+        first.lock().unwrap().set_fail_step(Some(4));
+        // SAFETY: the test's device is live and this thread is the presenter.
+        let why = unsafe { session.pump() }.unwrap_err();
+        assert!(Pool::is_lost(&why), "a lost device ends the sink: {why}");
+        assert!(why.contains("may be lost"));
     }
 }

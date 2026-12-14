@@ -308,6 +308,20 @@ fn post_action(status: Option<native_post::Status>, offload: bool, trial_local: 
     }
 }
 
+/// The finished frame's trial's hand-over expectations ([`offload_trial`]): (a hand-over to the game's GPU, one back).
+/// `sink_here`: this device is the second GPU's and delivers to the finished-frame sink, so no hand-over takes it.
+#[cfg(target_arch = "x86_64")]
+fn trial_handover(choice_on: bool, sink_here: bool) -> (bool, bool) {
+    if choice_on && !sink_here {
+        if offload::given_up() {
+            offload_trial::clear_back();
+        }
+        (offload_trial::expects_handover(), offload_trial::back_pending())
+    } else {
+        (false, false)
+    }
+}
+
 /// A native hold ([`native::run_native_hold`]).
 ///
 /// # Safety
@@ -7060,14 +7074,8 @@ impl Session {
                 }
             }
             let status = self.post_server.as_ref().map(native_post::PostServer::status);
-            let (trial, back) = if choice_on {
-                if offload::given_up() {
-                    offload_trial::clear_back();
-                }
-                (offload_trial::expects_handover(), offload_trial::back_pending())
-            } else {
-                (false, false)
-            };
+            let sink_here = crate::gpu2_sink::sink_path().is_some() && crate::device::gpu2_hosts(device.handle());
+            let (trial, back) = trial_handover(choice_on, sink_here);
             let moved = choice_on && self.post_offload && offload::moved_to_hold(device.handle());
             match post_action(status, self.post_offload, trial, back, moved) {
                 PostAction::Wait => {
@@ -9044,6 +9052,20 @@ mod tests {
         assert!(kept.starts_with("second GPU: not used: the game's GPU is faster ("), "{kept}");
         shm.set_layer_reason("native network running");
         assert!(native_line_due(&kept, "native network running", &shm.layer_reason(), false));
+        offload_trial::reset_for_test();
+    }
+
+    /// The trial's hand-over must not take the second GPU from the sink; with no sink on the device it goes as before.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_trial_handover_never_takes_the_device_from_the_sink() {
+        let _state = offload::TEST_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        offload_trial::reset_for_test();
+        offload_trial::kept_local_for_test();
+        assert!(offload_trial::expects_handover(), "the trial waits for the hand-over");
+        assert_eq!(trial_handover(true, false), (true, false), "no sink here: the hand-over proceeds");
+        assert_eq!(trial_handover(true, true), (false, false), "the sink runs on the device: no hand-over");
+        assert_eq!(trial_handover(false, false), (false, false), "no second GPU asked for: no hand-over");
         offload_trial::reset_for_test();
     }
 

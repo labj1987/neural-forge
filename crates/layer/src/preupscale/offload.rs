@@ -912,8 +912,11 @@ pub(crate) unsafe fn make_for(instance: &ash::Instance, game: Setup, device: vk:
     if choice == Choice::Off || given_up() || matches!(state(), State::Stalled(_)) {
         return;
     }
+    // The finished-frame sink asks for the export extensions and the timeline feature when its consumer is named
+    // (`NEURAL_FORGE_SECOND_GPU_SINK`); `sink_additions` logs why the sink stays off when the GPU lacks any of it.
+    let sink = crate::gpu2_sink::sink_path().is_some();
     // SAFETY: as the contract.
-    let made = unsafe { Offload::create(instance, game, info, &choice, false) };
+    let made = unsafe { Offload::create(instance, game, info, &choice, sink) };
     if let Err(why) = &made {
         crate::log!("[offload] the model stays on the game's GPU: {why}");
         crate::logging::flush();
