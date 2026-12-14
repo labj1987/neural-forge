@@ -1,8 +1,8 @@
-//! Standalone, process-isolated sharing experiment; no layer or viewer code is used.
-//! Uses ash (MIT/Apache-2.0), rustix (MIT/Apache-2.0) and serde_json (MIT/Apache-2.0).
-//! The manager's viewer capability report is input evidence, not source reuse. Its
-//! PolyForm Noncommercial source was not opened. This is not the slice-4 wire ABI.
 use ash::{vk, Entry};
+use neural_forge_protocol::finished_frame::{
+    accept_consumer, connect_producer, header, listen_consumer, recv as wire_recv, send as wire_send, Config, End, Frame, Handshake, Hello, Image, Packet,
+    Ready, Retire, Retired, Side, Sync as WireSync,
+};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage};
 use serde_json::{json, Value};
@@ -44,7 +44,9 @@ fn uuid(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn usage() {
-    println!("cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability.");
+    println!(
+        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
+    );
 }
 pub fn main(args: &[String]) -> ExitCode {
     // The dispatcher has not started threads or loaded Vulkan. Disable our implicit
@@ -69,6 +71,10 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 fn run(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("--sink") {
+        let (path, opts) = parse_sink_args(args)?;
+        return run_sink(&path, &opts);
+    }
     if args.first().map(String::as_str) == Some("--consumer") {
         require(args.len() == 2, "invalid consumer invocation")?;
         // Only this descriptor has CLOEXEC cleared by the spawning process.
@@ -199,8 +205,13 @@ fn semaphore_handle(timeline: bool) -> vk::ExternalSemaphoreHandleTypeFlags {
     }
 }
 fn percentiles(samples: &mut [f64]) -> (f64, f64) {
+    quantiles(samples, 95)
+}
+
+/// The median and the `percent`th percentile of the samples, in the order they are given.
+fn quantiles(samples: &mut [f64], percent: usize) -> (f64, f64) {
     samples.sort_by(f64::total_cmp);
-    (samples[(samples.len() - 1) / 2], samples[(samples.len() * 95).div_ceil(100) - 1])
+    (samples[(samples.len() - 1) / 2], samples[(samples.len() * percent).div_ceil(100) - 1])
 }
 
 fn sockets() -> Result<(OwnedFd, OwnedFd)> {
@@ -665,10 +676,10 @@ impl Gpu {
             vk::AccessFlags::empty(),
         );
     }
-    fn copy(&self, image: vk::Image, buffer: &Buffer, upload: bool) {
+    fn copy(&self, image: vk::Image, buffer: &Buffer, upload: bool, extent: vk::Extent2D) {
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_extent(vk::Extent3D { width: WIDTH, height: HEIGHT, depth: 1 });
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
         unsafe {
             if upload {
                 self.device.cmd_copy_buffer_to_image(self.command, buffer.buffer, image, vk::ImageLayout::GENERAL, &[region]);
@@ -726,6 +737,77 @@ impl Gpu {
         self.poisoned = false;
         Ok(())
     }
+    /// Imports one of the producer's images exactly as CONFIG and IMAGE describe it. The descriptor
+    /// passes to Vulkan only when the allocation succeeds; before that it is ours and closes on any
+    /// failure.
+    fn import_image(&self, image_packet: &Image, config: &Config, fd: OwnedFd) -> Result<(vk::Image, vk::DeviceMemory)> {
+        unsafe {
+            let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::from_raw(config.format))
+                .extent(vk::Extent3D { width: config.width, height: config.height, depth: config.depth })
+                .mip_levels(config.mip_levels)
+                .array_layers(config.array_layers)
+                .samples(vk::SampleCountFlags::from_raw(config.samples))
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::from_raw(config.usage))
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .flags(vk::ImageCreateFlags::from_raw(config.flags))
+                .push_next(&mut external);
+            let image = self.device.create_image(&info, None)?;
+            let memory = match self.import_memory(image, image_packet, config, fd) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
+            Ok((image, memory))
+        }
+    }
+
+    fn import_memory(&self, image: vk::Image, image_packet: &Image, config: &Config, fd: OwnedFd) -> Result<vk::DeviceMemory> {
+        unsafe {
+            let requirements = self.device.get_image_memory_requirements(image);
+            require(config.dedicated && config.bind_offset == 0, "CONFIG's images are not dedicated allocations bound at zero")?;
+            let index = image_packet.memory_type_index;
+            require(
+                index < self.memory.memory_type_count && requirements.memory_type_bits & (1 << index) != 0,
+                &format!("IMAGE's memory type {index} does not fit this device"),
+            )?;
+            require(
+                image_packet.allocation_size >= requirements.size,
+                &format!("IMAGE's allocation {} is below the {} the image needs", image_packet.allocation_size, requirements.size),
+            )?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD).fd(fd.as_raw_fd());
+            let allocation = vk::MemoryAllocateInfo::default()
+                .allocation_size(image_packet.allocation_size)
+                .memory_type_index(index)
+                .push_next(&mut dedicated)
+                .push_next(&mut import);
+            let memory = self.device.allocate_memory(&allocation, None)?;
+            let _ = fd.into_raw_fd(); // Vulkan owns the descriptor only from here on.
+            if let Err(e) = self.device.bind_image_memory(image, memory, config.bind_offset) {
+                self.device.free_memory(memory, None);
+                return Err(e.into());
+            }
+            Ok(memory)
+        }
+    }
+
+    /// Reads a host-visible buffer back, byte for byte.
+    fn read(&self, buffer: &Buffer) -> Result<Vec<u8>> {
+        unsafe {
+            let address = self.device.map_memory(buffer.memory, 0, buffer.length as u64, vk::MemoryMapFlags::empty())?;
+            let bytes = std::slice::from_raw_parts(address.cast::<u8>(), buffer.length).to_vec();
+            self.device.unmap_memory(buffer.memory);
+            Ok(bytes)
+        }
+    }
+
     fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
         unsafe {
             self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[semaphore]).values(&[value]), TIMEOUT.as_nanos() as u64)?;
@@ -763,6 +845,9 @@ struct Buffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     length: usize,
+}
+fn probe_extent() -> vk::Extent2D {
+    vk::Extent2D { width: WIDTH, height: HEIGHT }
 }
 fn range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
@@ -875,7 +960,7 @@ fn producer(selector: &str, format: vk::Format, dma: bool, timeline: bool) -> Re
                 vk::AccessFlags::TRANSFER_WRITE,
             );
         }
-        gpu.copy(images[slot], &buffer, true);
+        gpu.copy(images[slot], &buffer, true, probe_extent());
         gpu.release(images[slot], true);
         gpu.submit(None, Some((ready_sem, frame + 1)), timeline)?;
         let fds: Vec<_> = if timeline { vec![] } else { gpu.export_semaphore(ready_sem, false)?.into_iter().collect() };
@@ -903,7 +988,7 @@ fn producer(selector: &str, format: vk::Format, dma: bool, timeline: bool) -> Re
                     vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                     vk::AccessFlags::TRANSFER_WRITE,
                 );
-                gpu.copy(images[other], &buffer, true);
+                gpu.copy(images[other], &buffer, true, probe_extent());
                 gpu.barrier(
                     images[other],
                     vk::ImageLayout::GENERAL,
@@ -912,7 +997,7 @@ fn producer(selector: &str, format: vk::Format, dma: bool, timeline: bool) -> Re
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
                 );
-                gpu.copy(images[other], &buffer, false);
+                gpu.copy(images[other], &buffer, false, probe_extent());
                 gpu.submit(None, None, false)?;
                 gpu.finish()?;
                 gpu.verify(&buffer, &expected)?;
@@ -997,7 +1082,7 @@ fn consumer(socket: &OwnedFd) -> Result<()> {
         }
         gpu.begin()?;
         gpu.acquire(images[slot], false, false);
-        gpu.copy(images[slot], &buffer, false);
+        gpu.copy(images[slot], &buffer, false, probe_extent());
         if !hold {
             gpu.release(images[slot], false);
         }
@@ -1015,6 +1100,702 @@ fn consumer(socket: &OwnedFd) -> Result<()> {
     }
     Err("consumer unexpectedly finished".into())
 }
+// ------------------------------ --sink: the headless consumer ------------------------------
+
+/// v1's two image formats, as HELLO lists them (B8G8R8A8_UNORM and R8G8B8A8_UNORM); SRGB_NONLINEAR
+/// is the only colour space v1 carries.
+const SINK_FORMATS: [i32; 2] = [44, 37];
+const FORMAT_BGRA: i32 = 44;
+/// How long the consumer waits for one packet before it looks at the clock and prints its line.
+const SINK_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct SinkOptions {
+    /// `--gpu`: only this device may take the producer's frames.
+    selector: Option<String>,
+    /// `--frames`: END after this many frames (0 waits for the producer's END).
+    frames: u64,
+    delay: Duration,
+    /// `--die-holding`: exit without cleanup while holding this frame's sequence.
+    die_holding: u64,
+    save: Option<std::path::PathBuf>,
+    /// The self-test's consumer: no Vulkan at all, the descriptors are kept instead of imported.
+    cpu: bool,
+}
+
+fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
+    let mut opts = SinkOptions::default();
+    let mut path = None;
+    let mut i = 0;
+    let value = |name: &str, i: &mut usize| -> Result<String> {
+        let v = args.get(*i + 1).cloned().ok_or_else(|| Box::<dyn Error>::from(format!("{name} needs a value")))?;
+        *i += 2;
+        Ok(v)
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sink" => path = Some(value("--sink", &mut i)?),
+            "--gpu" => opts.selector = Some(value("--gpu", &mut i)?),
+            "--frames" => opts.frames = value("--frames", &mut i)?.parse()?,
+            "--delay-ms" => opts.delay = Duration::from_millis(value("--delay-ms", &mut i)?.parse()?),
+            "--die-holding" => opts.die_holding = value("--die-holding", &mut i)?.parse()?,
+            "--save" => opts.save = Some(std::path::PathBuf::from(value("--save", &mut i)?)),
+            other => return Err(format!("unknown option {other} for --sink").into()),
+        }
+    }
+    Ok((path.ok_or("usage: --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]")?, opts))
+}
+
+/// One second of frames, for the line and for the summary.
+#[derive(Default)]
+struct Sample {
+    received: u64,
+    skipped: u64,
+    latencies: Vec<f64>,
+}
+
+struct Stats {
+    total: Sample,
+    second: Sample,
+    window: Instant,
+    last_source: Option<u64>,
+    saved: u64,
+    last_save: Option<Instant>,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self { total: Sample::default(), second: Sample::default(), window: Instant::now(), last_source: None, saved: 0, last_save: None }
+    }
+}
+
+impl Stats {
+    /// One copied frame: `source` is FRAME's `source_present` (a gap is a game present the producer
+    /// skipped), `latency` is FRAME received to copy done, in milliseconds.
+    fn note(&mut self, source: u64, latency: f64) {
+        let gap = self.last_source.map_or(0, |previous| source.saturating_sub(previous + 1));
+        self.last_source = Some(source);
+        self.total.received += 1;
+        self.total.skipped += gap;
+        self.total.latencies.push(latency);
+        self.second.received += 1;
+        self.second.skipped += gap;
+        self.second.latencies.push(latency);
+    }
+
+    /// The line for the second that just ended, or `None` before one has passed.
+    fn line(&mut self) -> Option<String> {
+        let elapsed = self.window.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return None;
+        }
+        let text = format!(
+            "sink: {} frame(s) in {elapsed:.1} s ({:.1} fps), {} source number(s) skipped, copy done {}",
+            self.second.received,
+            self.second.received as f64 / elapsed,
+            self.second.skipped,
+            spread(&mut self.second.latencies.clone())
+        );
+        self.second = Sample::default();
+        self.window = Instant::now();
+        Some(text)
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "sink summary: {} frame(s), {} source number(s) skipped, {} frame(s) saved, copy done {}",
+            self.total.received,
+            self.total.skipped,
+            self.saved,
+            spread(&mut self.total.latencies.clone())
+        )
+    }
+}
+
+fn spread(latencies: &mut [f64]) -> String {
+    if latencies.is_empty() {
+        return "no frame copied".to_string();
+    }
+    let (median, worst) = quantiles(latencies, 99);
+    format!("p50 {median:.2} ms, p99 {worst:.2} ms")
+}
+
+/// The GPU the producer's HELLO names: this machine's devices are listed, and `--gpu` narrows the choice.
+enum GpuSlot {
+    Cpu,
+    Real(Box<Gpu>),
+}
+
+impl GpuSlot {
+    fn gpu(&mut self) -> Option<&mut Gpu> {
+        match self {
+            GpuSlot::Cpu => None,
+            GpuSlot::Real(gpu) => Some(gpu),
+        }
+    }
+}
+
+fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
+    let listener = listen_consumer(path)?;
+    let mut stats = Stats::default();
+    let mut slot = GpuSlot::Cpu;
+    loop {
+        let socket = match accept_consumer(&listener) {
+            Ok(socket) => socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(line) = stats.line() {
+                    println!("{line}");
+                }
+                std::thread::sleep(SINK_TICK);
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        println!("sink: a producer connected at {path}");
+        let end = serve(&socket, &mut slot, opts, &mut stats)?;
+        drop(socket);
+        if end {
+            break;
+        }
+    }
+    println!("{}", stats.summary());
+    Ok(())
+}
+
+/// One producer connection: HELLO, then the generation's setup, its frames and its RETIRE. `true`
+/// ends the run (the producer's END or our frame budget); `false` waits for the next producer.
+fn serve(socket: &OwnedFd, slot: &mut GpuSlot, opts: &SinkOptions, stats: &mut Stats) -> Result<bool> {
+    let mut hand = Handshake::new(Side::Consumer);
+    // Our HELLO, first: the GPU we will take the frames on and the formats v1 carries. The producer
+    // checks the pair against its own and refuses the session with an ERROR when they differ.
+    let (device_uuid, driver_uuid) = choose(slot, opts)?;
+    let ours = Packet::Hello(Hello { h: header("HELLO", 0, 0), device_uuid, driver_uuid, formats: SINK_FORMATS.to_vec(), color_spaces: vec![0] });
+    hand.sent(&ours)?;
+    wire_send(socket, &ours, &[])?;
+    let mut config = None;
+    let mut load: Option<Load> = None;
+    let result = session(socket, slot, opts, stats, &mut hand, &mut config, &mut load);
+    // However the session ended, what it imported goes with it.
+    if let Some(mut l) = load.take() {
+        finish(slot.gpu(), &mut l);
+    }
+    result
+}
+
+/// The packets of one session, in the v1 order the handshake enforces.
+fn session(
+    socket: &OwnedFd,
+    slot: &mut GpuSlot,
+    opts: &SinkOptions,
+    stats: &mut Stats,
+    hand: &mut Handshake,
+    config: &mut Option<Config>,
+    load: &mut Option<Load>,
+) -> Result<bool> {
+    loop {
+        let Some((packet, mut fds)) = packet_in(socket, stats)? else {
+            println!("sink: the producer closed the connection; waiting for the next one");
+            if let Some(mut l) = load.take() {
+                finish(slot.gpu(), &mut l);
+            }
+            return Ok(false);
+        };
+        hand.received(&packet)?;
+        match packet {
+            Packet::Config(c) => {
+                // A CONFIG without the previous RETIRE leaves that generation to be destroyed here.
+                if let Some(mut l) = load.take() {
+                    finish(slot.gpu(), &mut l);
+                }
+                *config = Some(c);
+            }
+            Packet::Image(i) => {
+                let c = config.as_ref().ok_or("IMAGE before CONFIG")?;
+                let fd = fds.pop().ok_or("IMAGE carried no descriptor")?;
+                let l = load.get_or_insert_with(|| Load::new(c, hand.ids()));
+                match slot.gpu() {
+                    Some(gpu) => {
+                        let (image, memory) = gpu.import_image(&i, c, fd)?;
+                        l.images.push(image);
+                        l.memory.push(memory);
+                    }
+                    // The self-test's consumer keeps the descriptors instead of importing them.
+                    None => l.held.push(fd),
+                }
+            }
+            Packet::Sync(_) => {
+                let c = config.as_ref().ok_or("SYNC before CONFIG")?;
+                let l = load.get_or_insert_with(|| Load::new(c, hand.ids()));
+                match slot.gpu() {
+                    Some(gpu) => {
+                        let (ready, released, buffer) = import_sync(gpu, &fds, c)?;
+                        l.ready = Some(ready);
+                        l.released = Some(released);
+                        l.buffer = Some(buffer);
+                    }
+                    None => {
+                        for fd in &fds {
+                            l.held.push(fd.try_clone()?);
+                        }
+                    }
+                }
+                let ids = hand.ids();
+                let ready = Packet::Ready(Ready { h: header("READY", ids.0, ids.1) });
+                hand.sent(&ready)?;
+                wire_send(socket, &ready, &[])?;
+            }
+            Packet::Frame(f) => {
+                let l = load.as_mut().ok_or("FRAME before SYNC")?;
+                if opts.die_holding != 0 && opts.die_holding == f.sequence {
+                    println!("sink: holding frame sequence {} (source {}); exiting without cleanup", f.sequence, f.source_present);
+                    std::process::exit(0);
+                }
+                let start = Instant::now();
+                if opts.delay > Duration::ZERO {
+                    std::thread::sleep(opts.delay);
+                }
+                let latency = match slot.gpu() {
+                    Some(gpu) => {
+                        copy_frame(gpu, l, &f)?;
+                        gpu.finish()?;
+                        let latency = start.elapsed().as_secs_f64() * 1e3;
+                        save_frame(opts, stats, l, gpu)?;
+                        latency
+                    }
+                    None => 0.0,
+                };
+                stats.note(f.source_present, latency);
+                if opts.frames != 0 && stats.total.received >= opts.frames {
+                    let ids = hand.ids();
+                    let end = Packet::End(End { h: header("END", ids.0, ids.1), reason: format!("{} frame(s) received", stats.total.received) });
+                    hand.sent(&end)?;
+                    wire_send(socket, &end, &[])?;
+                    return Ok(true);
+                }
+            }
+            Packet::Retire(r) => {
+                let mut l = load.take().ok_or("RETIRE before SYNC")?;
+                println!("sink: generation {} retires after sequence {}", l.generation, r.last_sequence);
+                // Our own work on that generation first: its submits, then its imports.
+                if let Some(gpu) = slot.gpu() {
+                    gpu.finish()?;
+                }
+                finish(slot.gpu(), &mut l);
+                let retired = Packet::Retired(Retired { h: header("RETIRED", r.h.ids().0, r.h.ids().1), last_sequence: r.last_sequence });
+                hand.sent(&retired)?;
+                wire_send(socket, &retired, &[])?;
+            }
+            Packet::End(e) => {
+                println!("sink: the producer ended the session ({}); waiting for the next one", e.reason);
+                if let Some(mut l) = load.take() {
+                    finish(slot.gpu(), &mut l);
+                }
+                return Ok(false);
+            }
+            Packet::Error(e) => {
+                if let Some(mut l) = load.take() {
+                    finish(slot.gpu(), &mut l);
+                }
+                return Err(format!("the producer refused the session (code {}, {})", e.code, e.reason).into());
+            }
+            other => return Err(format!("the producer sent {other:?} outside the setup").into()),
+        }
+    }
+}
+
+/// Destroys one generation's imports; the descriptors still ours close with `held`.
+fn finish(gpu: Option<&mut Gpu>, load: &mut Load) {
+    let Some(gpu) = gpu else {
+        load.held.clear();
+        return;
+    };
+    load.destroy(gpu);
+}
+
+/// The release rule: every offered frame's release is signalled once, and never a lower value.
+fn next_release(signalled: u64, release_value: u64) -> Result<()> {
+    require(release_value > signalled, &format!("release value {release_value} is not above the signalled {signalled}"))
+}
+
+/// Copies the frame's image to the host buffer and signals its release from the same submit, so the
+/// producer gets the release only after this copy is done.
+fn copy_frame(gpu: &mut Gpu, load: &mut Load, frame: &Frame) -> Result<()> {
+    next_release(load.signalled, frame.release_value)?;
+    let image = *load.images.get(frame.index as usize).ok_or("FRAME names an image that was not imported")?;
+    let extent = vk::Extent2D { width: load.width, height: load.height };
+    let buffer = load.buffer.as_ref().ok_or("no host buffer")?;
+    gpu.begin()?;
+    gpu.acquire(image, false, false);
+    gpu.copy(image, buffer, false, extent);
+    gpu.release(image, false);
+    let ready = load.ready.ok_or("no ready timeline")?;
+    let released = load.released.ok_or("no released timeline")?;
+    gpu.submit(Some((ready, frame.ready_value)), Some((released, frame.release_value)), true)?;
+    load.signalled = frame.release_value;
+    Ok(())
+}
+
+/// Imports SYNC's two timelines (permanently, never TEMPORARY) and makes the host buffer every frame
+/// is copied into. On any failure it destroys what it already imported; the descriptors are the
+/// caller's and close when it drops them.
+fn import_sync(gpu: &mut Gpu, fds: &[OwnedFd], config: &Config) -> Result<(vk::Semaphore, vk::Semaphore, Buffer)> {
+    let ready = gpu.semaphore(true, false)?;
+    let released = gpu.semaphore(true, false)?;
+    let result = (|| -> Result<()> {
+        gpu.import_semaphore(ready, true, Some(fds[0].try_clone()?))?;
+        gpu.import_semaphore(released, true, Some(fds[1].try_clone()?))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        unsafe {
+            gpu.device.destroy_semaphore(ready, None);
+            gpu.device.destroy_semaphore(released, None);
+        }
+        gpu.semaphores.retain(|s| *s != ready && *s != released);
+        return Err(e);
+    }
+    let buffer = gpu.buffer((config.width as usize) * (config.height as usize) * 4)?;
+    Ok((ready, released, buffer))
+}
+
+/// One generation on the consumer's side: its three images, its two timelines and the host buffer.
+struct Load {
+    generation: u64,
+    width: u32,
+    height: u32,
+    bgra: bool,
+    images: Vec<vk::Image>,
+    memory: Vec<vk::DeviceMemory>,
+    /// Descriptors still ours: not imported, so closing them is ours to do.
+    held: Vec<OwnedFd>,
+    ready: Option<vk::Semaphore>,
+    released: Option<vk::Semaphore>,
+    buffer: Option<Buffer>,
+    /// The highest release value signalled for this generation.
+    signalled: u64,
+}
+
+impl Load {
+    fn new(config: &Config, ids: (u64, u64)) -> Self {
+        Self {
+            generation: ids.1,
+            width: config.width,
+            height: config.height,
+            bgra: config.format == FORMAT_BGRA,
+            images: Vec::new(),
+            memory: Vec::new(),
+            held: Vec::new(),
+            ready: None,
+            released: None,
+            buffer: None,
+            signalled: 0,
+        }
+    }
+
+    /// Destroys the generation's Vulkan objects (its submits are the caller's to finish first).
+    fn destroy(&mut self, gpu: &mut Gpu) {
+        if let Some(buffer) = self.buffer.take() {
+            unsafe {
+                gpu.device.destroy_buffer(buffer.buffer, None);
+                gpu.device.free_memory(buffer.memory, None);
+            }
+            gpu.buffers.retain(|b| *b != buffer.buffer);
+            gpu.allocations.retain(|m| *m != buffer.memory);
+        }
+        for semaphore in self.ready.take().into_iter().chain(self.released.take()) {
+            unsafe { gpu.device.destroy_semaphore(semaphore, None) };
+            gpu.semaphores.retain(|s| *s != semaphore);
+        }
+        for image in self.images.drain(..) {
+            unsafe { gpu.device.destroy_image(image, None) };
+            gpu.images.retain(|i| *i != image);
+        }
+        for memory in self.memory.drain(..) {
+            unsafe { gpu.device.free_memory(memory, None) };
+            gpu.allocations.retain(|m| *m != memory);
+        }
+        self.held.clear();
+    }
+}
+
+/// Writes one copied frame as PNG, normalized to RGBA: a BGRA image's bytes have R and B swapped
+/// (PNG has no BGR order), and the alpha channel is forced opaque, which a finished frame's own alpha
+/// is not (the same reason `crates/layer/src/dump.rs` does it).
+fn save_png(file: std::fs::File, bytes: &[u8], width: u32, height: u32, bgra: bool) -> Result<()> {
+    require(bytes.len() == width as usize * height as usize * 4, "the copied frame does not match CONFIG's size")?;
+    let mut rgba = bytes.to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        if bgra {
+            pixel.swap(0, 2);
+        }
+        pixel[3] = 255;
+    }
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgba)?;
+    writer.finish()?;
+    Ok(())
+}
+
+/// The first frame and then one a second, when `--save` is given.
+fn save_frame(opts: &SinkOptions, stats: &mut Stats, load: &Load, gpu: &Gpu) -> Result<()> {
+    let Some(dir) = &opts.save else { return Ok(()) };
+    std::fs::create_dir_all(dir)?;
+    let now = Instant::now();
+    if stats.saved != 0 && stats.last_save.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+        return Ok(());
+    }
+    stats.saved += 1;
+    stats.last_save = Some(now);
+    let bytes = gpu.read(load.buffer.as_ref().ok_or("no host buffer")?)?;
+    let name = format!("frame-{:04}.png", stats.saved);
+    save_png(std::fs::File::create(dir.join(&name))?, &bytes, load.width, load.height, load.bgra)?;
+    println!("sink: saved {name} ({}x{}, {})", load.width, load.height, if load.bgra { "BGRA" } else { "RGBA" });
+    Ok(())
+}
+
+/// One packet, or `None` when the producer closed; every SINK_TICK it prints a line when one is due.
+fn packet_in(socket: &OwnedFd, stats: &mut Stats) -> Result<Option<(Packet, Vec<OwnedFd>)>> {
+    loop {
+        let mut fds = [PollFd::new(socket, PollFlags::IN)];
+        if poll(&mut fds, Some(&Timespec::try_from(SINK_TICK)?))? > 0 && fds[0].revents().contains(PollFlags::IN) {
+            return match wire_recv(socket) {
+                Ok(pair) => Ok(Some(pair)),
+                // A game that is killed resets the connection instead of closing it.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if let Some(line) = stats.line() {
+            println!("{line}");
+        }
+    }
+}
+
+/// Every device of this machine, by deviceUUID and driverUUID.
+fn device_uuids() -> Result<Vec<(String, String)>> {
+    unsafe {
+        let entry = Entry::load()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+        let mut found = Vec::new();
+        for physical in instance.enumerate_physical_devices()? {
+            let mut id = vk::PhysicalDeviceIDProperties::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            instance.get_physical_device_properties2(physical, &mut props);
+            found.push((uuid(&id.device_uuid), uuid(&id.driver_uuid)));
+        }
+        Ok(found)
+    }
+}
+
+fn list_uuids(known: &[(String, String)]) -> String {
+    known.iter().map(|(d, r)| format!("{d}/{r}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Chooses the GPU the frames will be taken on: `--gpu` narrows it, otherwise the first one. The
+/// producer checks this pair against its own and refuses the session when they differ.
+fn choose(slot: &mut GpuSlot, opts: &SinkOptions) -> Result<(String, String)> {
+    if let GpuSlot::Real(gpu) = slot {
+        return Ok((gpu.device_uuid.clone(), gpu.driver_uuid.clone()));
+    }
+    if opts.cpu {
+        // The self-test's consumer: no Vulkan, so the pair is only checked by the producer's own rule.
+        return Ok(("0".repeat(32), "0".repeat(32)));
+    }
+    let known = device_uuids()?;
+    require(!known.is_empty(), "this machine has no Vulkan device")?;
+    let picked = match &opts.selector {
+        Some(selector) => known
+            .iter()
+            .position(|(device, _)| *device == *selector || device.to_lowercase().contains(&selector.to_lowercase()))
+            .or_else(|| selector.parse::<usize>().ok())
+            .ok_or_else(|| format!("--gpu {selector} is not one of this machine's GPUs ({})", list_uuids(&known)))?,
+        None => 0,
+    };
+    let (device_uuid, driver_uuid) = known[picked].clone();
+    println!("sink: the frames come from GPU {picked}, deviceUUID {device_uuid} driverUUID {driver_uuid}");
+    *slot = GpuSlot::Real(Box::new(Gpu::new(&device_uuid)?));
+    Ok((device_uuid, driver_uuid))
+}
+
+/// The design's tuple usage, as CONFIG's `usage` field.
+fn sink_usage() -> u32 {
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::ImageUsageFlags::SAMPLED.as_raw()
+}
+
+/// A directory the consumer may listen in: private to this user, as the protocol requires.
+fn private_dir(name: &str) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("nf-sink-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// A blocking receive on the producer's nonblocking socket: `WouldBlock` means "not yet".
+fn recv_blocking(socket: &OwnedFd) -> std::io::Result<(Packet, Vec<OwnedFd>)> {
+    loop {
+        match wire_recv(socket) {
+            Ok(pair) => return Ok(pair),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The consumer against the production handshake and packets, in one process and without Vulkan: a
+/// full session with a resize whose RETIRE is answered only after the newer generation is up, and a
+/// source number the producer skipped.
+fn sink_round_trip() -> Result<()> {
+    let dir = private_dir("round-trip")?;
+    let path = dir.join("viewer.sock");
+    let consumer_path = path.to_str().unwrap().to_string();
+    let producer_path = consumer_path.clone();
+    let producer = std::thread::spawn(move || -> (Vec<&'static str>, String) {
+        let socket = loop {
+            match connect_producer(&producer_path) {
+                Ok(socket) => break socket,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        macro_rules! step {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => return (Vec::new(), format!("line {}: {e}", line!())),
+                }
+            };
+        }
+        let fail = |e: String| (Vec::new(), e);
+        let mut kinds: Vec<&'static str> = Vec::new();
+        // The consumer greets first, naming the GPU it is on and the formats it takes.
+        let hello = match step!(recv_blocking(&socket)) {
+            (Packet::Hello(h), fds) if fds.is_empty() => h,
+            other => return fail(format!("the consumer started with {other:?}")),
+        };
+        kinds.push("HELLO");
+        if hello.formats != SINK_FORMATS || hello.color_spaces != vec![0] || hello.device_uuid.len() != 32 || hello.driver_uuid.len() != 32 {
+            return fail(format!("the consumer greeted with {hello:?}"));
+        }
+        let ids = |t: &'static str, generation: u64| header(t, 7, generation);
+        let config = |generation: u64, width: u32| {
+            Packet::Config(Config::new(ids("CONFIG", generation), hello.device_uuid.clone(), hello.driver_uuid.clone(), width, 48, 44, sink_usage()))
+        };
+        let image =
+            |generation: u64, index: u32, size: u64| Packet::Image(Image { h: ids("IMAGE", generation), index, allocation_size: size, memory_type_index: 0 });
+        let sync = |generation: u64| Packet::Sync(WireSync { h: ids("SYNC", generation) });
+        let frame = |generation: u64, sequence: u64, index: u32, source: u64| {
+            Packet::Frame(Frame { h: ids("FRAME", generation), index, source_present: source, sequence, ready_value: sequence, release_value: sequence })
+        };
+        let null = || -> OwnedFd { std::fs::File::open("/dev/null").unwrap().into() };
+        macro_rules! generation {
+            ($generation:expr, $width:expr, $size:expr) => {{
+                step!(wire_send(&socket, &config($generation, $width), &[]));
+                kinds.push("CONFIG");
+                for index in 0..3 {
+                    step!(wire_send(&socket, &image($generation, index, $size), &[null()]));
+                    kinds.push("IMAGE");
+                }
+                step!(wire_send(&socket, &sync($generation), &[null(), null()]));
+                kinds.push("SYNC");
+                // An answer to an older generation's RETIRE may arrive here, at any moment.
+                loop {
+                    match step!(recv_blocking(&socket)) {
+                        (Packet::Ready(r), fds) if fds.is_empty() && r.h.ids() == (7, $generation) => {
+                            kinds.push("READY");
+                            break;
+                        }
+                        (Packet::Retired(_), fds) if fds.is_empty() => kinds.push("RETIRED"),
+                        other => return fail(format!("the consumer answered {other:?}")),
+                    }
+                }
+            }};
+        }
+        generation!(1, 64, 1 << 20);
+        step!(wire_send(&socket, &frame(1, 1, 0, 1), &[]));
+        kinds.push("FRAME");
+        // The producer skipped game presents 2, 3 and 4.
+        step!(wire_send(&socket, &frame(1, 2, 1, 5), &[]));
+        kinds.push("FRAME");
+        // The resize: generation 2's CONFIG goes out at once, before generation 1's RETIRED is read.
+        step!(wire_send(&socket, &Packet::Retire(Retire { h: ids("RETIRE", 1), last_sequence: 2 }), &[]));
+        kinds.push("RETIRE");
+        generation!(2, 96, 1 << 20);
+        step!(wire_send(&socket, &frame(2, 1, 2, 6), &[]));
+        kinds.push("FRAME");
+        step!(wire_send(&socket, &Packet::Retire(Retire { h: ids("RETIRE", 2), last_sequence: 1 }), &[]));
+        kinds.push("RETIRE");
+        match step!(recv_blocking(&socket)) {
+            (Packet::Retired(r), fds) if fds.is_empty() && r.h.ids() == (7, 2) && r.last_sequence == 1 => kinds.push("RETIRED"),
+            other => return fail(format!("the consumer answered the RETIRE of generation 2 with {other:?}")),
+        }
+        step!(wire_send(&socket, &Packet::End(End { h: ids("END", 2), reason: "the game ended".into() }), &[]));
+        kinds.push("END");
+        (kinds, String::new())
+    });
+    let listener = listen_consumer(path.to_str().unwrap())?;
+    let socket = loop {
+        match accept_consumer(&listener) {
+            Ok(socket) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut stats = Stats::default();
+    let mut slot = GpuSlot::Cpu;
+    let opts = SinkOptions { cpu: true, ..Default::default() };
+    let end = match serve(&socket, &mut slot, &opts, &mut stats) {
+        Ok(end) => end,
+        Err(e) => {
+            let (kinds, said) = producer.join().expect("the producer thread panicked");
+            return Err(format!("{e}; the producer stopped after {kinds:?}: {said}").into());
+        }
+    };
+    require(!end, "the producer's END ends the session")?;
+    drop(socket);
+    let (kinds, failure) = producer.join().expect("the producer thread panicked");
+    require(failure.is_empty(), &format!("the producer stopped: {failure}"))?;
+    let expected = [
+        "HELLO", "CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC", "READY", "FRAME", "FRAME", "RETIRE", "CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC", "RETIRED",
+        "READY", "FRAME", "RETIRE", "RETIRED", "END",
+    ];
+    require(
+        kinds.len() == expected.len() && kinds.iter().zip(expected.iter()).all(|(a, b)| a == b),
+        &format!("the session went {kinds:?}, expected {expected:?}"),
+    )?;
+    require((stats.total.received, stats.total.skipped) == (3, 3), &format!("received {}, skipped {}", stats.total.received, stats.total.skipped))?;
+    std::fs::remove_dir_all(&dir).ok();
+    Ok(())
+}
+
+/// A BGRA frame is written as RGBA with R and B swapped and an opaque alpha, and an RGBA frame's bytes
+/// are left alone.
+fn sink_png() -> Result<()> {
+    let dir = private_dir("png")?;
+    let bytes = [10u8, 20, 30, 0, 200, 100, 50, 0];
+    save_png(std::fs::File::create(dir.join("bgra.png"))?, &bytes, 2, 1, true)?;
+    save_png(std::fs::File::create(dir.join("rgba.png"))?, &bytes, 2, 1, false)?;
+    let read = |name: &str| -> Result<Vec<u8>> {
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(dir.join(name))?));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info()?;
+        let mut out = vec![0u8; reader.output_buffer_size().expect("a size")];
+        let info = reader.next_frame(&mut out)?;
+        out.truncate(info.buffer_size());
+        Ok(out)
+    };
+    require(read("bgra.png")? == vec![30, 20, 10, 255, 50, 100, 200, 255], "BGRA was not written as RGBA")?;
+    require(read("rgba.png")? == vec![10, 20, 30, 255, 200, 100, 50, 255], "RGBA was not written as it is")?;
+    std::fs::remove_dir_all(&dir).ok();
+    Ok(())
+}
+
 fn self_test() -> Result<()> {
     let (a, b) = sockets()?;
     let file: OwnedFd = std::fs::File::open("/dev/null")?.into();
@@ -1047,9 +1828,160 @@ fn self_test() -> Result<()> {
     }
     let (p50, p95) = percentiles(&mut [5.0, 1.0, 3.0, 4.0, 2.0]);
     require(p50 == 3.0 && p95 == 5.0, "percentile calculation")?;
-    println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles");
+    let mut stats = Stats::default();
+    stats.note(1, 1.0);
+    stats.note(5, 2.0);
+    stats.note(6, 3.0);
+    require((stats.total.received, stats.total.skipped) == (3, 3), "the skipped source numbers were not counted")?;
+    require(spread(&mut [1.0, 2.0, 3.0, 4.0]).contains("p50 2.00 ms, p99 4.00 ms"), "the copy-done spread is wrong")?;
+    next_release(0, 1)?;
+    next_release(1, 2)?;
+    require(next_release(2, 2).is_err() && next_release(2, 1).is_err(), "a release value must rise")?;
+    sink_png()?;
+    sink_round_trip()?;
+    println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles, skipped source numbers, PNG channel order, a full v1 session with a resize against the production handshake");
     Ok(())
 }
+#[cfg(test)]
+/// How many of this process's descriptors still point at `marker`: the leak checks compare it
+/// before the session and after the cleanup, and nothing else in the process opens that file.
+fn open_fd_count(marker: &std::path::Path) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd")
+        .filter_map(|e| e.ok())
+        .filter(|e| std::fs::read_link(e.path()).map(|t| t == marker).unwrap_or(false))
+        .count()
+}
+
+#[cfg(test)]
+/// A file whose descriptors are the ones the test sends, so the count above is exact.
+fn marker(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("frame.fg");
+    std::fs::write(&path, b"frame").unwrap();
+    path
+}
+
+/// A producer that sets up half a generation and then closes: the descriptors it already sent are
+/// ours to close, and the session ends cleanly for the next producer.
+#[test]
+fn a_producer_that_closes_mid_setup_leaves_no_descriptor() {
+    let dir = private_dir("closed").unwrap();
+    let marker = marker(&dir);
+    let counted = std::fs::canonicalize(&marker).unwrap();
+    let path = dir.join("viewer.sock");
+    let producer_path = path.to_str().unwrap().to_string();
+    let producer = std::thread::spawn(move || {
+        let socket = loop {
+            match connect_producer(&producer_path) {
+                Ok(socket) => break socket,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let hello = loop {
+            match wire_recv(&socket) {
+                Ok((Packet::Hello(h), _)) => break h,
+                Ok(other) => panic!("the consumer started with {other:?}"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        // Two of the three images, then the connection goes away.
+        let config = Packet::Config(Config::new(header("CONFIG", 7, 1), hello.device_uuid, hello.driver_uuid, 64, 48, 44, sink_usage()));
+        wire_send(&socket, &config, &[]).unwrap();
+        for index in 0..2 {
+            let fd: OwnedFd = std::fs::File::open(&marker).unwrap().into();
+            wire_send(&socket, &Packet::Image(Image { h: header("IMAGE", 7, 1), index, allocation_size: 1 << 20, memory_type_index: 0 }), &[fd]).unwrap();
+        }
+        drop(socket);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let listener = listen_consumer(path.to_str().unwrap()).unwrap();
+    let socket = loop {
+        match accept_consumer(&listener) {
+            Ok(socket) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let before = open_fd_count(&counted);
+    let mut stats = Stats::default();
+    let mut slot = GpuSlot::Cpu;
+    let end = serve(&socket, &mut slot, &SinkOptions { cpu: true, ..Default::default() }, &mut stats).unwrap();
+    drop(socket);
+    producer.join().unwrap();
+    assert!(!end, "a closed connection waits for the next producer instead of ending the run");
+    let after = open_fd_count(&counted);
+    assert_eq!(before, after, "the half-sent generation left {} descriptor(s) open", after as isize - before as isize);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The same session on a real device, where the first IMAGE's import fails half way: the image that
+/// was created is destroyed, the descriptors are closed, and the count is back where it started.
+#[test]
+fn an_import_that_fails_half_way_leaves_no_descriptor() {
+    let uuids = match device_uuids() {
+        Ok(uuids) if !uuids.is_empty() => uuids,
+        Ok(_) => {
+            eprintln!("SKIP the half-way import test: this machine has no Vulkan device");
+            return;
+        }
+        Err(e) => {
+            eprintln!("SKIP the half-way import test: no Vulkan loader ({e})");
+            return;
+        }
+    };
+    let dir = private_dir("import").unwrap();
+    let marker = marker(&dir);
+    let counted = std::fs::canonicalize(&marker).unwrap();
+    let path = dir.join("viewer.sock");
+    let producer_path = path.to_str().unwrap().to_string();
+    let producer = std::thread::spawn(move || {
+        let socket = loop {
+            match connect_producer(&producer_path) {
+                Ok(socket) => break socket,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let hello = loop {
+            match wire_recv(&socket) {
+                Ok((Packet::Hello(h), _)) => break h,
+                Ok(other) => panic!("the consumer started with {other:?}"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        // A CONFIG on the GPU the consumer named, then one image whose descriptor is no opaque
+        // allocation at all: the import fails where Vulkan takes the descriptor.
+        let config = Packet::Config(Config::new(header("CONFIG", 7, 1), hello.device_uuid, hello.driver_uuid, 64, 48, 44, sink_usage()));
+        wire_send(&socket, &config, &[]).unwrap();
+        let fd: OwnedFd = std::fs::File::open(&marker).unwrap().into();
+        wire_send(&socket, &Packet::Image(Image { h: header("IMAGE", 7, 1), index: 0, allocation_size: 1 << 20, memory_type_index: 0 }), &[fd]).unwrap();
+        while wire_recv(&socket).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let listener = listen_consumer(path.to_str().unwrap()).unwrap();
+    let socket = loop {
+        match accept_consumer(&listener) {
+            Ok(socket) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let before = open_fd_count(&counted);
+    let mut stats = Stats::default();
+    let mut slot = GpuSlot::Cpu;
+    let outcome = serve(&socket, &mut slot, &SinkOptions::default(), &mut stats);
+    drop(socket);
+    let _ = producer.join();
+    let after = open_fd_count(&counted);
+    assert_eq!(before, after, "the failed import left {} descriptor(s) open", after as isize - before as isize);
+    // The refusal names the generation it gave up on.
+    assert!(outcome.is_err(), "an image that cannot be imported ends the session");
+    let _ = uuids;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

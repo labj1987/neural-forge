@@ -3172,26 +3172,49 @@ mod tests {
         /// `present_id`, `Second.present_id`: the layer chains the present number, and the shower records it and
         /// takes the structure out of the chain where the driver's device has the feature off.
         fn with(import: bool, present_id: bool) -> Option<Self> {
+            Self::build(import, present_id, false)
+        }
+
+        /// `windowless`: a null surface will do where the driver has no headless one (NVIDIA), for the sink, which
+        /// presents to no window. A rig that cannot be made says SKIP: a test that did not run is not a pass.
+        fn build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
+            let rig = Self::try_build(import, present_id, windowless);
+            if rig.is_none() {
+                println!("SKIP: no rig on this driver (a headless surface, swapchains, or the extension asked for is missing)");
+            }
+            rig
+        }
+
+        fn try_build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
             unsafe {
                 let entry = ash::Entry::load().ok()?;
                 let offered = entry.enumerate_instance_extension_properties(None).ok()?;
                 let has = |n: &std::ffi::CStr| offered.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
-                if !has(ash::khr::surface::NAME) || !has(ash::ext::headless_surface::NAME) {
+                let headless = has(ash::ext::headless_surface::NAME);
+                if !has(ash::khr::surface::NAME) || !(headless || windowless) {
                     return None;
                 }
-                let names = [ash::khr::surface::NAME.as_ptr(), ash::ext::headless_surface::NAME.as_ptr()];
+                let mut names = vec![ash::khr::surface::NAME.as_ptr()];
+                if headless {
+                    names.push(ash::ext::headless_surface::NAME.as_ptr());
+                }
                 let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
                 let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names), None).ok()?;
                 INSTANCE.store(instance.handle().as_raw(), Ordering::Release);
                 let physical = *instance.enumerate_physical_devices().ok()?.first()?;
-                let surface = ash::ext::headless_surface::Instance::new(&entry, &instance)
-                    .create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
-                    .ok()?;
+                let surface = match headless {
+                    true => ash::ext::headless_surface::Instance::new(&entry, &instance)
+                        .create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
+                        .ok()?,
+                    false => vk::SurfaceKHR::null(),
+                };
                 let fns = SurfaceFns::load(counting_gipa(&entry), instance.handle())?;
-                let mut supported = vk::FALSE;
-                let _ = (fns.support)(physical, 0, surface, &mut supported);
-                if supported == vk::FALSE {
-                    return None;
+                if headless {
+                    let mut supported = vk::FALSE;
+                    let _ = (fns.support)(physical, 0, surface, &mut supported);
+                    if supported == vk::FALSE {
+                        return None;
+                    }
                 }
                 if import
                     && !instance
@@ -3318,7 +3341,7 @@ mod tests {
         /// a real consumer.
         fn with_sink_at(path: &'static str) -> Option<Self> {
             unsafe {
-                let mut rig = Self::with(false, false)?;
+                let mut rig = Self::build(false, false, true)?;
                 let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
                 let exts = [ash::khr::swapchain::NAME.as_ptr()];
                 let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
@@ -3801,6 +3824,69 @@ mod tests {
         assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the pool is given back");
     }
 
+    /// The whole chain with a real viewer process (`cargo xtask finished-frame-probe --sink`): 4K frames, a resize, a
+    /// viewer killed and started again. It needs a GPU that exports timelines and the built xtask, so it is run by hand:
+    /// `NEURAL_FORGE_TEST_VIEWER=<xtask> cargo test -p neural-forge-layer --lib -- --ignored --nocapture a_viewer_process`.
+    #[test]
+    #[ignore = "needs NEURAL_FORGE_TEST_VIEWER and a GPU that exports timeline semaphores"]
+    fn a_viewer_process_gets_the_frames_across_a_resize_and_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let viewer = std::env::var("NEURAL_FORGE_TEST_VIEWER").expect("NEURAL_FORGE_TEST_VIEWER names the xtask binary");
+        let dir = std::env::temp_dir().join(format!("nf-viewer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path: &'static str = Box::leak(dir.join("viewer.sock").to_str().unwrap().to_string().into_boxed_str());
+        let start = |extra: &[&str]| {
+            let png = dir.join("png");
+            std::process::Command::new(&viewer)
+                .args(["finished-frame-probe", "--sink", path, "--save", png.to_str().unwrap()])
+                .args(extra)
+                .spawn()
+                .expect("the viewer starts")
+        };
+        let rig = Rig::with_sink_at(path).expect("a GPU");
+        let mut info = rig.info(vk::SwapchainKHR::null());
+        info.image_extent = vk::Extent2D { width: 3840, height: 2160 };
+        let first = rig.create(&info, None).expect("a 4K swapchain");
+        let delivered = || rig.second.sink_session().unwrap().lock().unwrap().counts().0;
+        let mut n = 0u64;
+        // Frames at about 60 fps until the viewer has `more` more of them.
+        let mut play = |v: &Arc<Virtual>, more: u64| {
+            let (goal, t) = (delivered() + more, Instant::now());
+            while delivered() < goal {
+                assert!(t.elapsed() < Duration::from_secs(30), "the viewer got {} of {goal} frames: {:?}", delivered(), rig.second.failed());
+                assert_eq!(rig.frame(v, (n % 200) as u8 + 20), vk::Result::SUCCESS);
+                n += 1;
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            println!("{more} frames in {:.1} s", t.elapsed().as_secs_f64());
+        };
+        let mut one = start(&[]);
+        play(&first, 180);
+        info.image_extent = vk::Extent2D { width: 2560, height: 1440 };
+        info.old_swapchain = Rig::handle(&first);
+        let second = rig.create(&info, Some(&first)).expect("the resized swapchain");
+        assert!(unsafe { destroy(Rig::handle(&first)) });
+        play(&second, 120);
+        one.kill().unwrap();
+        one.wait().unwrap();
+        println!("the first viewer was killed");
+        let mut two = start(&["--frames", "60"]);
+        play(&second, 60);
+        let t = Instant::now();
+        let code = loop {
+            if let Some(code) = two.try_wait().unwrap() {
+                break code;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "the second viewer did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(code.success(), "the second viewer: {code}");
+        assert_eq!(rig.second.failed(), None, "no viewer's end is a GPU error");
+        assert!(unsafe { destroy(Rig::handle(&second)) });
+        rig.second.shutdown();
+    }
+
     /// The three images are held by the consumer: the frames that find the pool full are dropped without an upload and
     /// without holding the game, and the ones after the consumer's release go through.
     #[test]
@@ -3945,6 +4031,22 @@ mod tests {
                 }
             }
         };
+        // READY, where the session waits for it (a GPU that exports timelines).
+        let ready = |socket: &std::os::fd::OwnedFd| {
+            let session = rig.second.sink_session().expect("the rig's session");
+            let (exported, ids) = {
+                let s = session.lock().unwrap();
+                (s.exported, (s.session(), s.generation()))
+            };
+            if exported {
+                send(socket, &Packet::Ready(neural_forge_protocol::finished_frame::Ready { h: header("READY", ids.0, ids.1) }), &[]).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !session.lock().unwrap().ready() {
+                assert!(Instant::now() < deadline, "the session never got READY");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
         // The first consumer: it greets itself, reads the setup, and takes two frames.
         let socket = accept_within(&listener);
         send(&socket, &hello(), &[]).unwrap();
@@ -3954,6 +4056,7 @@ mod tests {
             held.extend(fds);
         }
         assert_eq!(held.len(), 5, "the three images and the two timelines are the first consumer's");
+        ready(&socket);
         let first = rig.sink();
         let generation = rig.second.sink_session().expect("the rig's session").lock().unwrap().generation();
         for n in 0..2u64 {
@@ -3990,6 +4093,7 @@ mod tests {
             held.extend(fds);
         }
         assert_eq!(held.len(), 5, "the new generation's descriptors are the second consumer's");
+        ready(&socket);
         let second = rig.second.sink_session().expect("the rig's session").lock().unwrap().pool().expect("the session has a live pool");
         assert!(!Arc::ptr_eq(&first, &second), "the new consumer is served by a fresh generation");
         assert!(rig.second.sink_session().expect("the rig's session").lock().unwrap().generation() > generation, "the generation rose");

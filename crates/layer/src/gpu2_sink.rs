@@ -1888,6 +1888,7 @@ impl Session {
             Err(e) => self.disconnect(format!("the connection failed ({e})")),
             Ok((packet, _fds)) => {
                 if let Err(why) = self.deliver(packet) {
+                    self.refuse(&why);
                     self.disconnect(why);
                 }
             }
@@ -2171,6 +2172,16 @@ impl Session {
         let pool = (self.maker)(generation, extent, format)?;
         self.generation = generation;
         Ok(pool)
+    }
+
+    /// Tells the consumer why it is refused, if the socket takes it: a viewer on the wrong GPU can then say so itself.
+    fn refuse(&self, why: &str) {
+        let Some(socket) = &self.socket else { return };
+        // Before CONFIG the terminal packet carries 0/0.
+        let (session, generation) = if self.sent_setup { (self.session, self.generation) } else { (0, 0) };
+        let reason: String = why.chars().filter(char::is_ascii).take(neural_forge_protocol::finished_frame::REASON_MAX_BYTES).collect();
+        let h = neural_forge_protocol::finished_frame::header("ERROR", session, generation);
+        let _ = send(socket, &Packet::Error(neural_forge_protocol::finished_frame::Error { h, code: 1, reason }), &[]);
     }
 
     /// The consumer is gone (or another GPU's): the reaching backs off (doubled, up to [`BACKOFF_MAX`]), and only a

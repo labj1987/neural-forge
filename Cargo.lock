@@ -8177,6 +8177,7 @@ version = "4.7.1"
 dependencies = [
  "ash",
  "libc",
+ "neural-forge-protocol",
  "png 0.18.1",
  "regex",
  "roxmltree 0.21.2",

@@ -537,6 +537,11 @@ impl Handshake {
         self.side
     }
 
+    /// The session and generation on the wire now: CONFIG's, or `(0, 0)` before one has been sent.
+    pub fn ids(&self) -> (u64, u64) {
+        self.config_ids.unwrap_or((0, 0))
+    }
+
     /// A packet this side puts on the wire: its sending side must be `self.side`.
     pub fn sent(&mut self, packet: &Packet) -> io::Result<()> {
         if let Some(s) = sender(packet).filter(|s| *s != self.side) {
