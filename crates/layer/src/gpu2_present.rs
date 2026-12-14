@@ -8,7 +8,7 @@
 //! a handle of the layer's own, which the hooks of every command that names a swapchain answer themselves
 //! (`crate::device`). The game's present becomes a hand-off: one copy of the image into host memory on the game's
 //! queue, into one of [`SLOTS`] staging slots ([`Ring`]), and the call returns. A presenter thread takes the newest
-//! slot, uploads it into the real swapchain's next image and presents it through a [`Shower`]: on the second device
+//! finished slot, uploads it into the real swapchain's next image and presents it through a [`Shower`]: on the second device
 //! that is the layer's own finished-frame path (its device has a record of its own, `crate::device`), so the capture,
 //! the network, the composition and everything else of that path run there as they do on a game's device.
 //!
@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use ash::vk::Handle;
 
-/// The staging slots between the game's present and the presenter: one the second GPU works on, one holding the
-/// newest finished frame, one free to write, so a present never waits for either.
-pub(crate) const SLOTS: usize = 3;
+/// One showing slot plus four queued render/copies (the CPU three frames ahead). The virtual-clock pacing test
+/// measures the smaller rings too. Two extra 4K slots cost 63.3 MiB of shared host memory at 4 bytes/texel (twice
+/// that for per-device staging, or scRGB); a present still never waits for a slot.
+pub(crate) const SLOTS: usize = 5;
 
 /// The device commands hooked for it, when a second GPU is asked for (`on`): everything else that names a swapchain.
 /// Without `NEURAL_FORGE_OFFLOAD_GPU` none of them is hooked.
@@ -74,7 +75,7 @@ enum SlotState {
     Free,
     /// Claimed by a present that has not submitted its copy yet.
     Writing,
-    /// Holds the frame with this sequence number (its copy submitted; the presenter waits for it).
+    /// Holds the frame with this sequence number (its copy submitted, possibly still running).
     Ready(u64),
     /// The presenter works on it.
     Showing,
@@ -82,6 +83,8 @@ enum SlotState {
 
 struct RingInner {
     slots: [SlotState; SLOTS],
+    /// Ready slots reserved for the presenter's wait-any on their copy fences.
+    waiting: [bool; SLOTS],
     next: u64,
     shown: u64,
     skipped: u64,
@@ -99,7 +102,7 @@ pub(crate) enum Take {
 }
 
 /// The staging slots' states: which the game's present may write, which the presenter shows next. The newest frame
-/// wins: a frame still waiting when a newer one is there is never shown, and counts as skipped.
+/// whose copy finished wins; only finished older frames count as skipped.
 pub(crate) struct Ring {
     inner: Mutex<RingInner>,
     wake: Condvar,
@@ -107,7 +110,10 @@ pub(crate) struct Ring {
 
 impl Ring {
     pub(crate) fn new() -> Self {
-        Self { inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], next: 1, shown: 0, skipped: 0, closed: false }), wake: Condvar::new() }
+        Self {
+            inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], waiting: [false; SLOTS], next: 1, shown: 0, skipped: 0, closed: false }),
+            wake: Condvar::new(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RingInner> {
@@ -125,7 +131,10 @@ impl Ring {
         }
         let free = (0..SLOTS).find(|&k| r.slots[k] == SlotState::Free && idle(k));
         let pick = free.or_else(|| {
-            let oldest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).filter(|&(_, k)| idle(k)).min();
+            let oldest = (0..SLOTS)
+                .filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None })
+                .filter(|&(_, k)| !r.waiting[k] && idle(k))
+                .min();
             oldest.map(|(_, k)| k)
         });
         match pick {
@@ -148,7 +157,12 @@ impl Ring {
         let mut r = self.lock();
         let seq = r.next;
         r.next += 1;
-        r.slots[k] = SlotState::Ready(seq);
+        if r.closed {
+            r.slots[k] = SlotState::Free;
+            r.skipped += 1;
+        } else {
+            r.slots[k] = SlotState::Ready(seq);
+        }
         self.wake.notify_all();
         seq
     }
@@ -160,31 +174,57 @@ impl Ring {
         r.skipped += 1;
     }
 
-    /// The newest waiting frame, waited for up to `wait`; older waiting frames are dropped (skipped).
-    pub(crate) fn take(&self, wait: Duration) -> Take {
+    /// The newest finished frame; only older finished frames are dropped. With copies in flight returns Idle so
+    /// the presenter can wait for any of them through `wait_copies`; with no frames waits up to `wait` for a submit.
+    pub(crate) fn take(&self, wait: Duration, mut finished: impl FnMut(usize) -> ash::prelude::VkResult<bool>) -> ash::prelude::VkResult<Take> {
         let mut r = self.lock();
         let deadline = Instant::now() + wait;
         loop {
             if r.closed {
-                return Take::Closed;
+                return Ok(Take::Closed);
             }
-            let newest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).max();
+            let mut complete = [false; SLOTS];
+            // claim marks a slot Writing under this same lock BEFORE resetting its fence. Only Ready fences are
+            // queried here, under the lock, so the game's thread cannot be resetting any fence we query.
+            for (k, state) in r.slots.iter().enumerate() {
+                if matches!(state, SlotState::Ready(_)) {
+                    complete[k] = finished(k)?;
+                }
+            }
+            let newest = (0..SLOTS).filter(|&k| complete[k]).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).max();
             if let Some((seq, k)) = newest {
-                for j in 0..SLOTS {
-                    if j != k && matches!(r.slots[j], SlotState::Ready(_)) {
+                for (j, &done) in complete.iter().enumerate() {
+                    if j != k && done {
                         r.slots[j] = SlotState::Free;
                         r.skipped += 1;
                     }
                 }
                 r.slots[k] = SlotState::Showing;
-                return Take::Frame(k, seq);
+                return Ok(Take::Frame(k, seq));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Take::Idle;
+            if left.is_zero() || r.slots.iter().any(|s| matches!(s, SlotState::Ready(_))) {
+                return Ok(Take::Idle);
             }
             r = self.wake.wait_timeout(r, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
+    }
+
+    /// Wait for any submitted copy without holding the ring lock. Reservations keep claim from reusing a Ready
+    /// slot and resetting its fence until the wait has returned. New presents can still use every other slot.
+    fn wait_copies(&self, wait: impl FnOnce(&[usize]) -> ash::prelude::VkResult<()>) -> ash::prelude::VkResult<()> {
+        let mut r = self.lock();
+        if r.closed {
+            return Ok(());
+        }
+        let slots: Vec<_> = (0..SLOTS).filter(|&k| matches!(r.slots[k], SlotState::Ready(_))).collect();
+        for &k in &slots {
+            r.waiting[k] = true;
+        }
+        drop(r);
+        let result = if slots.is_empty() { Ok(()) } else { wait(&slots) };
+        self.lock().waiting.fill(false);
+        result
     }
 
     /// The presenter is done with slot `k`: its frame was shown, or not (`shown`).
@@ -200,7 +240,14 @@ impl Ring {
 
     /// No more frames: the presenter ends, presents skip.
     pub(crate) fn close(&self) {
-        self.lock().closed = true;
+        let mut r = self.lock();
+        r.closed = true;
+        for k in 0..SLOTS {
+            if matches!(r.slots[k], SlotState::Ready(_)) {
+                r.slots[k] = SlotState::Free;
+                r.skipped += 1;
+            }
+        }
         self.wake.notify_all();
     }
 
@@ -1567,28 +1614,53 @@ unsafe fn present_loop(
     let mut logged = 0u64;
     let mut presents = 0u64;
     loop {
-        let (k, _seq) = match ring.take(Duration::from_millis(100)) {
-            Take::Closed => break,
-            Take::Idle => continue,
-            Take::Frame(k, seq) => (k, seq),
+        // SAFETY: take queries only Ready slots under the ring lock; claim cannot reset those fences meanwhile.
+        let taken = ring.take(Duration::from_millis(100), |k| unsafe { game.get_fence_status(sources[k].1) });
+        let (k, _seq) = match taken {
+            Ok(Take::Closed) => break,
+            Ok(Take::Idle) => {
+                let waited = ring.wait_copies(|slots| {
+                    let fences: Vec<_> = slots.iter().map(|&k| sources[k].1).collect();
+                    let deadline = Instant::now() + crate::FENCE_WAIT_TIMEOUT;
+                    loop {
+                        if ring.lock().closed {
+                            return Ok(());
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(vk::Result::TIMEOUT);
+                        }
+                        // Vulkan has no cancellable fence wait. Sleep in bounded waits, waking on the FIRST copy,
+                        // with at most 10 ms to notice close. wait_copies reserves these slots against fence reset;
+                        // no ring lock is held across the GPU wait and the game can submit into the other slots.
+                        // SAFETY: the reserved slots' live fences cannot be reset until this closure returns.
+                        match unsafe { game.wait_for_fences(&fences, false, left.min(Duration::from_millis(10)).as_nanos() as u64) } {
+                            Err(vk::Result::TIMEOUT) => {}
+                            result => return result,
+                        }
+                    }
+                });
+                if let Err(e) = crate::note_fence_wait(game.handle(), waited, "present2 copy") {
+                    shared.fail(second, format!("the game's GPU did not finish copying a frame out ({e:?})"));
+                    ring.close();
+                    break;
+                }
+                continue;
+            }
+            Ok(Take::Frame(k, seq)) => (k, seq),
+            Err(e) => {
+                let _ = crate::note_fence_wait(game.handle(), Err(e), "present2 copy");
+                shared.fail(second, format!("the game's GPU did not finish copying a frame out ({e:?})"));
+                ring.close();
+                break;
+            }
         };
         // A swapchain the surface has left takes no more frames: the game recreates it.
         if !matches!(verdict(shared.status()), Verdict::Shown | Verdict::Suboptimal) {
             ring.done(k, false);
             continue;
         }
-        let (src, copied) = sources[k];
-        // The copy on the game's GPU.
-        // SAFETY: slot `k` is the presenter's until `done`; its fence is the slot's own.
-        if let Err(e) = crate::note_fence_wait(
-            game.handle(),
-            unsafe { game.wait_for_fences(&[copied], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) },
-            "present2 copy",
-        ) {
-            ring.done(k, false);
-            shared.fail(second, format!("the game's GPU did not finish copying a frame out ({e:?})"));
-            continue;
-        }
+        let (src, _) = sources[k];
         if let Some(Metadata(m)) = shared.hdr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             // SAFETY: the real swapchain, this thread's.
             unsafe { second.shower.set_hdr_metadata(side.swapchain, &m) };
@@ -1848,40 +1920,184 @@ mod tests {
     use super::*;
 
     #[test]
+    fn take_keeps_unfinished_copies_even_when_older_than_the_newest_finished_frame() {
+        let ring = Ring::new();
+        let slots: Vec<_> = (0..SLOTS).map(|_| ring.claim(|_| true).unwrap()).collect();
+        for &k in &slots {
+            ring.filled(k);
+        }
+        let take = |finished: &[usize]| ring.take(Duration::ZERO, |k| Ok(finished.contains(&k))).unwrap();
+        assert_eq!(take(&[]), Take::Idle);
+        assert_eq!(ring.counts(), (0, 0));
+        assert_eq!(take(&slots[1..3]), Take::Frame(slots[2], 3));
+        assert_eq!(ring.counts(), (0, 1), "only the finished older frame is skipped");
+        assert_eq!(ring.lock().slots[slots[0]], SlotState::Ready(1), "an unfinished older copy stays Ready");
+        ring.done(slots[2], true);
+        assert_eq!(take(&[slots[0]]), Take::Frame(slots[0], 1));
+        ring.done(slots[0], true);
+        ring.close();
+        assert_eq!(ring.counts().0 + ring.counts().1, SLOTS as u64);
+    }
+
+    #[test]
+    fn waiting_reserves_fences_but_leaves_the_ring_unlocked_and_releases_on_error_or_close() {
+        for error in [vk::Result::TIMEOUT, vk::Result::ERROR_DEVICE_LOST] {
+            let ring = Ring::new();
+            for _ in 0..SLOTS {
+                let k = ring.claim(|_| true).unwrap();
+                ring.filled(k);
+            }
+            assert_eq!(
+                ring.wait_copies(|slots| {
+                    assert_eq!(slots.len(), SLOTS);
+                    assert!(ring.inner.try_lock().is_ok(), "no ring lock across a GPU wait");
+                    assert_eq!(ring.claim(|_| true), None, "even a newly finished fence cannot be reset during wait-any");
+                    Err(error)
+                }),
+                Err(error)
+            );
+            let k = ring.claim(|_| true).expect("wait reservations released after error");
+            ring.filled(k);
+            ring.wait_copies(|_| {
+                ring.close();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ring.take(Duration::ZERO, |_| panic!("closed fences must not be queried")), Ok(Take::Closed));
+            assert_eq!(ring.counts().0 + ring.counts().1, SLOTS as u64 + 2);
+        }
+        let ring = Ring::new();
+        let k = ring.claim(|_| true).unwrap();
+        ring.close();
+        ring.filled(k);
+        ring.close();
+        assert_eq!(ring.counts(), (0, 1), "a submit racing close is counted exactly once");
+    }
+
+    /// Discrete events, in microseconds: CPU submits every game period, the GPU finishes its queued render/copy
+    /// (ahead + 1) periods later. The presenter waits for the selected copy, then spends `cost` on upload/model/
+    /// present. advance runs intervening game submits too; neither the real clock nor threads/sleeps are used.
+    fn pacing(ahead: u64, cost: u64, capacity: usize, legacy: bool) -> (f64, u64) {
+        const PERIOD: u64 = 10_000_000 / 556;
+        const FRAMES: u64 = 6000;
+        struct Clock {
+            now: u64,
+            next: u64,
+            copied: [u64; SLOTS],
+            ahead: u64,
+        }
+        impl Clock {
+            fn advance(&mut self, ring: &Ring, until: u64) {
+                while self.next < FRAMES && self.next * PERIOD <= until {
+                    let submit = self.next * PERIOD;
+                    if let Some(k) = ring.claim(|k| self.copied[k] <= submit) {
+                        self.copied[k] = submit + (self.ahead + 1) * PERIOD;
+                        ring.filled(k);
+                    }
+                    self.next += 1;
+                }
+                self.now = until;
+            }
+        }
+        let ring = Ring::new();
+        // Restrict the production ring to measure whether three slots suffice, without a second ring algorithm.
+        for _ in capacity..SLOTS {
+            ring.claim(|_| true).unwrap();
+        }
+        let mut clock = Clock { now: 0, next: 0, copied: [0; SLOTS], ahead };
+        clock.advance(&ring, 0);
+        loop {
+            // Passing true reproduces the old take exactly: newest submitted wins, including unfinished copies.
+            match ring.take(Duration::ZERO, |k| Ok(legacy || clock.copied[k] <= clock.now)).unwrap() {
+                Take::Frame(k, _) => {
+                    clock.advance(&ring, clock.now.max(clock.copied[k]) + cost);
+                    ring.done(k, true);
+                }
+                Take::Idle => {
+                    let mut waited = false;
+                    ring.wait_copies(|slots| {
+                        let first = slots.iter().map(|&k| clock.copied[k]).min().unwrap();
+                        assert!(first > clock.now, "wait-any must sleep until a copy completes");
+                        clock.advance(&ring, first);
+                        waited = true;
+                        Ok(())
+                    })
+                    .unwrap();
+                    if !waited {
+                        if clock.next == FRAMES {
+                            break;
+                        }
+                        clock.advance(&ring, clock.next * PERIOD);
+                    }
+                }
+                Take::Closed => unreachable!(),
+            }
+        }
+        let (shown, skipped) = ring.counts();
+        assert_eq!(shown + skipped, FRAMES, "every present is accounted for");
+        (shown as f64 * 1e6 / clock.now as f64, skipped)
+    }
+
+    #[test]
+    fn pacing_keeps_the_games_rate_with_up_to_three_cpu_frames_ahead() {
+        for cost in [1000, 10_000] {
+            for ahead in 0..=3 {
+                let (rate, skipped) = pacing(ahead, cost, SLOTS, false);
+                let (old, _) = pacing(ahead, cost, 3, true);
+                let (three, _) = pacing(ahead, cost, 3, false);
+                let (four, _) = pacing(ahead, cost, 4, false);
+                println!("presenter {} ms, CPU ahead {ahead}: fixed {rate:.2} fps ({skipped} skipped), old {old:.2}, fixed/3 slots {three:.2}, fixed/4 slots {four:.2}", cost / 1000);
+                assert!((rate - 55.6).abs() < 0.1, "ahead {ahead}, cost {cost}: {rate} fps");
+                assert_eq!(skipped, 0);
+                if ahead > 0 {
+                    assert!(old < 50.0, "the emulator must expose the old pacing bug");
+                }
+                if ahead == 3 {
+                    assert!(three < 50.0 && four < 50.0, "five slots are needed to keep up with this queue depth");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_newest_frame_wins_and_the_rest_count_as_skipped() {
         let ring = Ring::new();
-        assert_eq!(ring.take(Duration::ZERO), Take::Idle);
-        // Three presents while the presenter is away: each has a slot.
-        let slots: Vec<usize> = (0..3).map(|_| ring.claim(|_| true).expect("a free slot")).collect();
+        assert_eq!(ring.take(Duration::ZERO, |_| Ok(true)).unwrap(), Take::Idle);
+        // A ring of presents while the presenter is away: each has a slot.
+        let slots: Vec<usize> = (0..SLOTS).map(|_| ring.claim(|_| true).expect("a free slot")).collect();
         let seqs: Vec<u64> = slots.iter().map(|&k| ring.filled(k)).collect();
-        assert_eq!(seqs, vec![1, 2, 3]);
-        // A fourth replaces the oldest waiting frame.
+        assert_eq!(seqs, (1..=SLOTS as u64).collect::<Vec<_>>());
+        // The next replaces the oldest waiting frame.
         let k = ring.claim(|_| true).expect("the oldest waiting frame's slot");
         assert_eq!(k, slots[0]);
-        assert_eq!(ring.filled(k), 4);
+        assert_eq!(ring.filled(k), SLOTS as u64 + 1);
         assert_eq!(ring.counts(), (0, 1));
-        // The presenter takes the newest; the two older ones are dropped.
-        assert_eq!(ring.take(Duration::ZERO), Take::Frame(slots[0], 4));
-        assert_eq!(ring.counts(), (0, 3));
-        // While it shows that one, two more presents have slots, a third replaces the older of them.
-        let a = ring.claim(|_| true).unwrap();
-        ring.filled(a);
-        let b = ring.claim(|_| true).unwrap();
-        ring.filled(b);
-        assert!(a != slots[0] && b != slots[0] && a != b, "never the slot being shown");
+        // The presenter takes the newest; all older finished ones are dropped.
+        assert_eq!(ring.take(Duration::ZERO, |_| Ok(true)).unwrap(), Take::Frame(slots[0], SLOTS as u64 + 1));
+        assert_eq!(ring.counts(), (0, SLOTS as u64));
+        // While it shows that one, every other slot may be filled, then the oldest replaced.
+        let waiting: Vec<_> = (1..SLOTS)
+            .map(|_| {
+                let k = ring.claim(|_| true).unwrap();
+                assert_ne!(k, slots[0], "never the slot being shown");
+                ring.filled(k);
+                k
+            })
+            .collect();
+        let a = waiting[0];
         assert_eq!(ring.claim(|_| true), Some(a));
         ring.filled(a);
         ring.done(slots[0], true);
-        assert_eq!(ring.counts(), (1, 4));
-        assert_eq!(ring.take(Duration::ZERO), Take::Frame(a, 7));
+        assert_eq!(ring.counts(), (1, SLOTS as u64 + 1));
+        assert_eq!(ring.take(Duration::ZERO, |_| Ok(true)).unwrap(), Take::Frame(a, 2 * SLOTS as u64 + 1));
         ring.done(a, false);
-        assert_eq!(ring.counts(), (1, 6), "the older one dropped, and the one that could not be shown");
+        assert_eq!(ring.counts(), (1, 2 * SLOTS as u64), "the older frames dropped, and the one that could not be shown");
     }
 
     #[test]
     fn a_slot_the_gpu_still_writes_is_never_given_and_the_frame_is_skipped() {
         let ring = Ring::new();
-        for _ in 0..3 {
+        for _ in 0..SLOTS {
             let k = ring.claim(|_| true).unwrap();
             ring.filled(k);
         }
@@ -1896,14 +2112,14 @@ mod tests {
         // Closed: nothing more is taken or given.
         ring.close();
         assert_eq!(ring.claim(|_| true), None);
-        assert_eq!(ring.take(Duration::from_secs(5)), Take::Closed);
+        assert_eq!(ring.take(Duration::from_secs(5), |_| Ok(true)).unwrap(), Take::Closed);
     }
 
     #[test]
     fn a_waiting_presenter_wakes_for_a_frame_and_for_the_close() {
         let ring = Arc::new(Ring::new());
         let r = ring.clone();
-        let t = std::thread::spawn(move || (r.take(Duration::from_secs(30)), r.take(Duration::from_secs(30))));
+        let t = std::thread::spawn(move || (r.take(Duration::from_secs(30), |_| Ok(true)).unwrap(), r.take(Duration::from_secs(30), |_| Ok(true)).unwrap()));
         let k = ring.claim(|_| true).unwrap();
         let seq = ring.filled(k);
         while ring.claim(|_| true).is_some_and(|j| {
