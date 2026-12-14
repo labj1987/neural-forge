@@ -94,6 +94,15 @@ impl Where {
         }
     }
 
+    /// The frame's stage its hold runs at ([`super::placement::Stage`]), for the trial's verdicts
+    /// (`super::offload_trial`).
+    pub(crate) fn stage(self) -> super::placement::Stage {
+        match self {
+            Self::Before => super::placement::Stage::Before,
+            Self::After => super::placement::Stage::Upscaled,
+        }
+    }
+
     /// Its bit in [`SERVING_HOLD`], and its place in [`SERVER_TIME`].
     fn bit(self) -> u8 {
         match self {
@@ -1821,7 +1830,7 @@ impl HoldSide {
         for (sum, v) in self.summed.iter_mut().zip(part) {
             *sum += v;
         }
-        let key = (self.extent, super::placement::active_count());
+        let key = (self.extent, super::placement::active_count(), self.at.stage());
         let short = std::mem::replace(&mut self.short_from, self.intervals.len());
         let mut started = None;
         if self.serving() {

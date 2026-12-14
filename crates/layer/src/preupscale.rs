@@ -6903,7 +6903,9 @@ impl Session {
         #[cfg(target_arch = "x86_64")]
         if offload_trial::running() && !offload_pre::serving_hold() && !result.offloaded {
             let ran = result.native && result.evaluated && result.wrote_back;
-            offload_trial::local_hold((extent, placement::active_count()), now, ran, result.miss);
+            offload_trial::local_hold((extent, placement::active_count(), placement::active_stage()), now, ran, result.miss);
+        } else if result.native && !result.offloaded {
+            offload_trial::kept_hold((extent, placement::active_count(), placement::active_stage()));
         }
         self.share_post_off();
         let holding = self.holding();
@@ -9215,7 +9217,7 @@ mod tests {
     fn the_trial_runs_through_the_holds_notes_and_status() {
         let _state = offload::TEST_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         offload_trial::reset_for_test();
-        let key = ((1485, 836), placement::active_count());
+        let key = ((1485, 836), placement::active_count(), placement::active_stage());
         assert!(offload_trial::offloaded(key, Duration::from_millis(23), Duration::from_millis(5)).is_none());
         assert!(offload_trial::offloaded(key, Duration::from_millis(23), Duration::from_millis(5)).is_some());
         assert!(offload_trial::running() && offload_trial::keeps_local());
@@ -9238,7 +9240,7 @@ mod tests {
         assert!(!offload_trial::running(), "decided");
         assert!(offload_trial::keeps_local(), "kept on the game's GPU");
         let kept = native::running_line(None, offload_trial::status_line().as_deref());
-        assert!(kept.starts_with("second GPU: not used: the game's GPU is faster ("), "{kept}");
+        assert!(kept.starts_with("second GPU: not used: the game's GPU is faster for "), "{kept}");
         shm.set_layer_reason("native network running");
         assert!(native_line_due(&kept, "native network running", &shm.layer_reason(), false));
         offload_trial::reset_for_test();
@@ -9267,7 +9269,7 @@ mod tests {
     fn the_offloaded_hold_that_starts_the_trial_is_no_run_on_the_game_gpu() {
         let _state = offload::TEST_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         offload_trial::reset_for_test();
-        let key = ((2048, 1536), placement::active_count());
+        let key = ((2048, 1536), placement::active_count(), placement::active_stage());
         assert!(offload_trial::offloaded(key, Duration::from_millis(25), Duration::from_millis(24)).is_none());
         assert!(offload_trial::offloaded(key, Duration::from_millis(25), Duration::from_millis(24)).is_some());
         let header = neural_forge_protocol::ShmHeader::default();

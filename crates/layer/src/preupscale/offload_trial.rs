@@ -5,9 +5,20 @@
 //! with the network on it is measured, not guessed: once two windows of offloaded holds in a row show the game waiting
 //! for the other GPU ([`Trial::offloaded`]), or one short window shows it waiting for most of each frame
 //! ([`Trial::short_window`]), the held placements go to the game's GPU for one trial ([`Trial::local`]);
-//! the frame rate there decides, once per process ([`decide`]). A game's GPU that is no faster, or cannot run the
-//! model, gives the frames back to the other GPU, and nothing is tried again. The trial steers the held placements
-//! ([`keeps_local`], read by `offload_pre::wanted`).
+//! the frame rate there decides ([`decide`]). A game's GPU that is no faster, or cannot run the
+//! model, gives the frames back to the other GPU.
+//!
+//! A verdict belongs to the stage it was measured for (the reporter's #63 follow-up: the decision survived a change
+//! of placement, from after DLSS with Ray Reconstruction to before DLSS without it). The stages are the hold before
+//! DLSS, the hold after DLSS (with or without Ray Reconstruction) and the finished frame; within a stage, a window
+//! whose extent is within [`SIZE_MIN`]..=`[`SIZE_MAX`] of the pixels measured for it is the same measurement (a
+//! dynamic resolution moving within the band), and one clearly off it (a DLSS quality change, a resolution change)
+//! is new. Every stage keeps its verdict for the process ([`Trial::verdicts`]): going back to a stage measured
+//! before uses its verdict at once and is never tried again; a stage no verdict is for starts on the other GPU, as
+//! at the game's start, and gets its own trial under the same rules. Measuring is limited: at most [`MAX_TRIALS`]
+//! trials over all stages and sizes per process, then the last verdict of a stage (or the other GPU, where it has
+//! none) stays. The trial steers the held placements ([`keeps_local`], read by `offload_pre::wanted`), for the
+//! stage its verdict is for.
 //!
 //! The finished frame is tried too ([`finished_present`], #63): there the present shows each answer one frame late
 //! and never waits for it, so the game's wait says nothing; a second GPU that drags the whole frame down (the reporter's
@@ -69,9 +80,18 @@ pub(crate) const MAX_HOLDS: u32 = 2 * (LOCAL_WARM + 2 * LOCAL_MAX as u32);
 /// The most the pauses between holds may move the build budget's start ([`BUILD_BUDGET`]): past it wall time counts,
 /// so holds that all come a quarter second apart or more cannot keep the budget open for ever.
 pub(crate) const PAUSES_MAX: Duration = Duration::from_secs(60);
-/// Trials cut short by a change of what is held (another size, another pass count) before the offload keeps the
-/// model for good.
+/// Trials cut short by a change of what is held (another stage, another size clearly off the one measured, another
+/// pass count) before the offload keeps the model for good.
 pub(crate) const ABORTS: u32 = 3;
+/// Trials started over every stage and size of the process: past it no stage is tried again, and the last verdict
+/// of a stage (or the other GPU, where it has none) stays. Never a trial loop.
+pub(crate) const MAX_TRIALS: u32 = 4;
+/// The pixel count of an extent, as a share of the pixels measured for a stage's verdict, where the extent is still
+/// the same measurement: more or fewer than this many quarters off (a DLSS quality change, a resolution change) is
+/// a new measurement, and a dynamic resolution moving within the band is not. Compared with the size MEASURED, not
+/// with the last frame, so a resolution moving around the band's border does not flap.
+pub(crate) const SIZE_MIN: f64 = 0.75;
+pub(crate) const SIZE_MAX: f64 = 1.25;
 /// A window of offloaded finished-frame presents ([`finished_present`]): this many frame times, or as many as came in
 /// [`FINISHED_SPAN`] once there are at least [`FINISHED_MIN`] (a slow second GPU fills a window in seconds too).
 pub(crate) const FINISHED_WINDOW: usize = 120;
@@ -148,8 +168,41 @@ fn blocked_by(miss: &str) -> Option<&'static str> {
     }
 }
 
-/// What is held, which a window's frame times belong to: the hold's extent and the frame's pass count.
-pub(crate) type Key = ((u32, u32), usize);
+/// What is held, which a window's frame times belong to: the hold's extent, the frame's pass count, and the stage
+/// the hold runs at (before DLSS, after DLSS with or without Ray Reconstruction, or the finished frame).
+pub(crate) type Key = ((u32, u32), usize, super::placement::Stage);
+
+/// The pixel count of a key's extent.
+fn pixels(key: &Key) -> u64 {
+    u64::from(key.0 .0) * u64::from(key.0 .1)
+}
+
+/// Whether `key` and `measured` are the same measurement: the same stage and pass count, and an extent within
+/// [`SIZE_MIN`]..=`[`SIZE_MAX`] of the pixels `measured` was at.
+fn same_measurement(key: &Key, measured: &Key) -> bool {
+    key.1 == measured.1 && key.2 == measured.2 && {
+        let (a, b) = (pixels(key) as f64, pixels(measured) as f64);
+        a >= b * SIZE_MIN && a <= b * SIZE_MAX
+    }
+}
+
+/// The stage as the log and the Status tab say it.
+fn stage_words(stage: super::placement::Stage) -> &'static str {
+    match stage {
+        super::placement::Stage::Before => "the hold before DLSS",
+        super::placement::Stage::Upscaled => "the hold after DLSS",
+        super::placement::Stage::Present => "the finished frame",
+    }
+}
+
+/// A verdict kept for the stage it was measured for ([`Trial::verdicts`]).
+#[derive(Clone, Debug)]
+enum Saved {
+    /// The game's GPU is faster for the stage: its Status line.
+    KeptLocal(String),
+    /// The other GPU is as fast or faster for the stage (or the game's GPU could not run the model there).
+    Offload,
+}
 
 const UNMEASURED: &str = "the game's GPU could not be measured (too few frames in a row with the model on it): it goes back to the other GPU";
 
@@ -218,8 +271,8 @@ enum Phase {
     Watching,
     /// On the game's GPU for the trial.
     Local(Local),
-    /// The held placements stay on the game's GPU for the process (the Status line).
-    KeptLocal(String),
+    /// The held placements stay on the game's GPU for the stage the key is of, for the process (the Status line).
+    KeptLocal(String, Key),
     /// Decided for the other GPU.
     Decided,
 }
@@ -315,6 +368,13 @@ pub(crate) struct Trial {
     finished_miss: Option<&'static str>,
     /// A trial was given up for want of a hand-over ([`HANDOVER_MAX`]): the other GPU's server may still end for it.
     orphan: bool,
+    /// The verdicts measured so far, by the key they were measured for (stage, pass count, extent): a window of a
+    /// stage measured before uses its verdict at once and is never tried again ([`Self::stage_window`]). An aborted
+    /// trial is no verdict; the third abort decides that stage for the other GPU, as [`ABORTS`] always did.
+    verdicts: Vec<(Key, Saved)>,
+    /// Trials started over all stages and sizes ([`MAX_TRIALS`]): the process's own count over both trials
+    /// ([`trials_used`]), set by the process wrappers before each window.
+    trials: u32,
 }
 
 /// Offloaded finished-frame presents as [`Trial::finished_window`] takes them: the key they were of, the last one
@@ -370,10 +430,81 @@ impl Presents {
 }
 
 impl Trial {
+    /// The stage check every window goes through ([`Self::offloaded`], [`Self::short_window`],
+    /// [`Self::finished_step`]): a window of a stage a verdict was measured for uses that verdict at once and is
+    /// never tried again; a window of a stage no verdict is for leaves the other stages' verdicts and starts afresh,
+    /// as at the game's start. `Some(line)` where the serving stops at once (the verdict kept the model on the game's
+    /// GPU: the caller ends the other GPU's side, and the holds follow [`Self::keeps_local`]).
+    fn stage_window(&mut self, key: Key) -> Option<String> {
+        // The last verdict for the measurement: a drift re-trial adds one for the same stage.
+        let found = self.verdicts.iter().rposition(|(k, _)| same_measurement(&key, k));
+        let Some(found) = found else {
+            // Only once a verdict exists: a decided phase without one is the drift's own state (a re-trial's tie
+            // rule), which a window of another size leaves to [`Trial::drifted`]'s windows.
+            if !self.verdicts.is_empty() && matches!(self.phase, Phase::KeptLocal(..) | Phase::Decided) {
+                // A stage no verdict is for: the other stages' verdicts are left, and this stage starts as the game's
+                // start does (a trial if [`MAX_TRIALS`] leaves one). For the finished frame the game's GPU's server
+                // ends by the give-back path (`take_back`), as after a lost trial.
+                self.back = self.finished;
+                self.phase = Phase::Watching;
+                self.waiting = None;
+                self.waiting_heavy = false;
+                self.answered = None;
+                self.pending = false;
+                self.decided = None;
+                self.drift = 0;
+                self.retried = false;
+                self.prefer_local = false;
+                self.presents = Presents::default();
+            }
+            return None;
+        };
+        let (measured, saved) = &self.verdicts[found];
+        match saved {
+            Saved::KeptLocal(status) => {
+                if self.retried {
+                    // The drift's own re-trial for this verdict is armed or has run: the windows go to the normal
+                    // flow (`finished_window` starts the re-trial), and the phase keeps the drift's state.
+                    return None;
+                }
+                let kept = matches!(&self.phase, Phase::KeptLocal(_, k) if same_measurement(&key, k));
+                self.finished = true;
+                self.phase = Phase::KeptLocal(status.clone(), *measured);
+                self.waiting = None;
+                self.waiting_heavy = false;
+                self.answered = None;
+                self.pending = false;
+                if kept {
+                    None
+                } else {
+                    Some(format!("the model stays on the game's GPU for {}: it was measured faster there before", stage_words(key.2)))
+                }
+            }
+            Saved::Offload => {
+                if !matches!(self.phase, Phase::Decided) {
+                    self.phase = Phase::Decided;
+                    self.waiting = None;
+                    self.waiting_heavy = false;
+                    self.answered = None;
+                    self.pending = false;
+                }
+                None
+            }
+        }
+    }
+
     /// A window of offloaded holds of `key`: their frame time `frame` ([`trimmed_mean`]) and the mean wait per hold at
     /// the submit for the other GPU, `wait`. `Some(why)` starts the trial: the caller stops its offloaded side.
     pub(crate) fn offloaded(&mut self, key: Key, frame: Duration, wait: Duration, enabled: bool, now: Instant) -> Option<String> {
-        if !enabled || !matches!(self.phase, Phase::Watching) || frame.is_zero() {
+        if !enabled || frame.is_zero() {
+            return None;
+        }
+        if !matches!(self.phase, Phase::Local(_)) {
+            if let Some(line) = self.stage_window(key) {
+                return Some(line);
+            }
+        }
+        if !matches!(self.phase, Phase::Watching) {
             return None;
         }
         self.pending = waits(frame, wait);
@@ -396,6 +527,10 @@ impl Trial {
             return None;
         }
         let frame = if agree(last, frame) { frame } else { frame.min(last) };
+        if self.trials >= MAX_TRIALS {
+            return None;
+        }
+        self.trials += 1;
         Some(self.start(key, frame, wait, now))
     }
 
@@ -406,7 +541,15 @@ impl Trial {
     /// two 600-hold windows after the first started the trial only 75 s in. A lighter wait leaves it to the two-window
     /// rule ([`Self::offloaded`]). `Some(why)` starts the trial, as there.
     pub(crate) fn short_window(&mut self, key: Key, frame: Duration, wait: Duration, answered: bool, enabled: bool, now: Instant) -> Option<String> {
-        if !enabled || !matches!(self.phase, Phase::Watching) || frame.is_zero() {
+        if !enabled || frame.is_zero() {
+            return None;
+        }
+        if !matches!(self.phase, Phase::Local(_)) {
+            if let Some(line) = self.stage_window(key) {
+                return Some(line);
+            }
+        }
+        if !matches!(self.phase, Phase::Watching) {
             return None;
         }
         if !answered {
@@ -421,6 +564,10 @@ impl Trial {
         if before != Some(key) || !clear {
             return None;
         }
+        if self.trials >= MAX_TRIALS {
+            return None;
+        }
+        self.trials += 1;
         Some(self.start(key, frame, wait, now))
     }
 
@@ -433,7 +580,8 @@ impl Trial {
         self.finished = false;
         self.phase = Phase::Local(Local::new(false, key, frame, wait, now));
         format!(
-            "trying the model on the game's GPU: the game waited {:.1} ms a frame for the other GPU's answer (a frame every {:.1} ms, {:.0} fps); the frame rate there decides where the model runs",
+            "trying the model on the game's GPU for {}: the game waited {:.1} ms a frame for the other GPU's answer (a frame every {:.1} ms, {:.0} fps); the frame rate there decides where the model runs",
+            stage_words(key.2),
             ms(wait),
             ms(frame),
             fps(frame)
@@ -464,11 +612,17 @@ impl Trial {
         if !before.is_some_and(|(k, f)| k == key && agree(f, frame)) {
             return None;
         }
+        if self.trials >= MAX_TRIALS {
+            self.waiting = None;
+            return None;
+        }
+        self.trials += 1;
         self.waiting = None;
         self.finished = true;
         self.phase = Phase::Local(Local::new(true, key, frame, Duration::ZERO, now));
         Some(format!(
-            "trying the model on the game's GPU: the finished frame came every {:.1} ms ({:.0} fps) with the model on the other GPU; the frame rate there decides where the model runs",
+            "trying the model on the game's GPU for {}: the finished frame came every {:.1} ms ({:.0} fps) with the model on the other GPU; the frame rate there decides where the model runs",
+            stage_words(key.2),
             ms(frame),
             fps(frame)
         ))
@@ -554,7 +708,15 @@ impl Trial {
                     if now.saturating_duration_since(l.began) > HANDOVER_MAX {
                         // The game's GPU never served it: nothing to end there, the other GPU's server starts again.
                         self.aborts += 1;
-                        self.phase = if self.aborts >= ABORTS { Phase::Decided } else { Phase::Watching };
+                        if self.aborts >= ABORTS {
+                            // The third abort decides the stage for the other GPU, as a lost trial always did.
+                            if let Phase::Local(l) = &self.phase {
+                                self.verdicts.push((l.key, Saved::Offload));
+                            }
+                            self.phase = Phase::Decided;
+                        } else {
+                            self.phase = Phase::Watching;
+                        }
                         self.waiting = None;
                         self.back = false;
                         self.prefer_local = false;
@@ -581,7 +743,7 @@ impl Trial {
                 self.presents = Presents::default();
                 self.drift = 0;
                 self.decided = match (&self.phase, self.measured) {
-                    (Phase::KeptLocal(_), Some((local, off))) => Some((true, local, off)),
+                    (Phase::KeptLocal(..), Some((local, off))) => Some((true, local, off)),
                     (Phase::Decided, Some((local, off))) if matches!(verdict, Some(Verdict::Offload(_))) => Some((false, local, off)),
                     _ => None,
                 };
@@ -597,6 +759,10 @@ impl Trial {
             }
             return (None, None);
         }
+        if let Some(line) = self.stage_window(key) {
+            self.presents = Presents::default();
+            return (Some(line), None);
+        }
         match self.phase {
             Phase::Watching if offloaded => {
                 let started = self.presents.note(key, now, composited).and_then(|frame| self.finished_window(key, frame, enabled, now));
@@ -605,7 +771,7 @@ impl Trial {
                 }
                 (started, None)
             }
-            Phase::KeptLocal(_) | Phase::Decided => (self.drifted(key, now, offloaded, composited, enabled), None),
+            Phase::KeptLocal(..) | Phase::Decided => (self.drifted(key, now, offloaded, composited, enabled), None),
             _ => {
                 self.presents = Presents::default();
                 (None, None)
@@ -663,17 +829,33 @@ impl Trial {
     /// not. `Some` once the trial is over.
     pub(crate) fn local(&mut self, key: Key, now: Instant, ran: bool, miss: Option<&str>, forced_offload: bool) -> Option<Verdict> {
         let Phase::Local(l) = &mut self.phase else { return None };
-        if key != l.key {
+        if !same_measurement(&key, &l.key) {
+            // A change of stage, or of size beyond the band around the measured frames: the trial ends cleanly, the
+            // frames go where the new stage says, and the new stage gets its own trial (its own verdict).
             let why = format!(
-                "the trial on the game's GPU stopped: the held frames changed ({}x{}, {} pass(es), from {}x{}, {}); the model goes back to the other GPU",
-                key.0 .0, key.0 .1, key.1, l.key.0 .0, l.key.0 .1, l.key.1
+                "the trial on the game's GPU stopped: {} at {}x{}, {} pass(es), from {} at {}x{}, {}; the model goes back to the other GPU",
+                stage_words(key.2),
+                key.0 .0,
+                key.0 .1,
+                key.1,
+                stage_words(l.key.2),
+                l.key.0 .0,
+                l.key.0 .1,
+                l.key.1
             );
+            let lkey = l.key;
             self.aborts += 1;
             self.back = l.finished;
             self.handed = false;
-            self.phase = if self.aborts >= ABORTS { Phase::Decided } else { Phase::Watching };
+            if self.aborts >= ABORTS {
+                self.verdicts.push((lkey, Saved::Offload));
+                self.phase = Phase::Decided;
+            } else {
+                self.phase = Phase::Watching;
+            }
             return Some(Verdict::Aborted(why));
         }
+        let lkey = l.key;
         // A pause between holds (a menu, a loading screen) moves the budget's start: it counts holds that keep coming.
         let gap = l.last.map(|t| now.saturating_duration_since(t)).filter(|&d| d >= FRAME_GAP);
         if let Some(gap) = gap {
@@ -689,6 +871,7 @@ impl Trial {
         if l.holds > MAX_HOLDS {
             self.back = l.finished;
             self.phase = Phase::Decided;
+            self.verdicts.push((lkey, Saved::Offload));
             return Some(Verdict::Offload(UNMEASURED.into()));
         }
         if !ran {
@@ -703,6 +886,7 @@ impl Trial {
                 // Off for the session on the game's GPU: nothing to wait for.
                 self.back = l.finished;
                 self.phase = Phase::Decided;
+                self.verdicts.push((lkey, Saved::Offload));
                 return Some(Verdict::Offload(format!("the game's GPU could not run the model ({}): it goes back to the other GPU", super::native::DEAD)));
             }
             let failed = if miss.is_some_and(is_loading) {
@@ -734,12 +918,18 @@ impl Trial {
                 self.aborts += 1;
                 self.back = l.finished;
                 self.handed = false;
-                self.phase = if self.aborts >= ABORTS { Phase::Decided } else { Phase::Watching };
+                if self.aborts >= ABORTS {
+                    self.verdicts.push((lkey, Saved::Offload));
+                    self.phase = Phase::Decided;
+                } else {
+                    self.phase = Phase::Watching;
+                }
                 return Some(Verdict::Aborted(format!("the trial on the game's GPU stopped: {why}; the model goes back to the other GPU")));
             }
             if failed {
                 self.back = l.finished;
                 self.phase = Phase::Decided;
+                self.verdicts.push((lkey, Saved::Offload));
                 return Some(Verdict::Offload(format!(
                     "the game's GPU could not run the model ({}): it goes back to the other GPU",
                     miss.unwrap_or("not built in time")
@@ -768,6 +958,7 @@ impl Trial {
         if l.slow >= SLOW || l.ran > LOCAL_WARM + 2 * LOCAL_MAX as u32 {
             self.back = l.finished;
             self.phase = Phase::Decided;
+            self.verdicts.push((lkey, Saved::Offload));
             return Some(Verdict::Offload(UNMEASURED.into()));
         }
         let n = l.intervals.len();
@@ -794,12 +985,18 @@ impl Trial {
         // A re-trial for the game's GPU's earlier verdict keeps it there unless the other GPU is now clearly faster.
         let local_wins = if std::mem::take(&mut self.prefer_local) { off.as_secs_f64() * MARGIN >= local.as_secs_f64() } else { decide(off, local) };
         if local_wins && !forced_offload {
-            let status = format!("second GPU: not used: the game's GPU is faster ({:.1} ms vs {:.1} ms a frame)", ms(local), ms(off));
-            self.phase = Phase::KeptLocal(status.clone());
-            Some(Verdict::Local { log: format!("the game's GPU is faster here ({numbers}): the model stays on it until the game restarts"), status })
+            let status =
+                format!("second GPU: not used: the game's GPU is faster for {} ({:.1} ms vs {:.1} ms a frame)", stage_words(lkey.2), ms(local), ms(off));
+            self.phase = Phase::KeptLocal(status.clone(), lkey);
+            self.verdicts.push((lkey, Saved::KeptLocal(status.clone())));
+            Some(Verdict::Local {
+                log: format!("the game's GPU is faster here ({numbers}): the model stays on it for {} until the game restarts", stage_words(lkey.2)),
+                status,
+            })
         } else {
             self.back = finished;
             self.phase = Phase::Decided;
+            self.verdicts.push((lkey, Saved::Offload));
             Some(Verdict::Offload(format!("the other GPU is as fast or faster here ({numbers}): the model goes back to it")))
         }
     }
@@ -809,16 +1006,50 @@ impl Trial {
         matches!(self.phase, Phase::Local(_))
     }
 
-    /// The held placements stay on the game's GPU: during the trial, and for good once it found the game's GPU faster.
+    /// The held placements stay on the game's GPU: during the trial, and once the trial found the game's GPU faster
+    /// for the stage now active (a kept verdict is per stage: another stage's does not hold the model here).
     pub(crate) fn keeps_local(&self) -> bool {
-        matches!(self.phase, Phase::Local(_) | Phase::KeptLocal(_))
+        match &self.phase {
+            Phase::Local(_) => true,
+            Phase::KeptLocal(_, key) => {
+                // The finished frame's verdict is not tied to a held stage: it holds whenever the trial is over.
+                key.2 == super::placement::Stage::Present || (key.1 == super::placement::active_count() && key.2 == super::placement::active_stage())
+            }
+            _ => false,
+        }
+    }
+
+    /// A hold on the game's GPU that a kept verdict put there: at a size that verdict was not measured for (DLSS's
+    /// quality or the resolution changed) the stage starts on the other GPU again, unless that size has a verdict of its
+    /// own for the game's GPU. No window of the other GPU would ever say so: it runs nothing here.
+    pub(crate) fn kept_hold(&mut self, key: Key) {
+        let Phase::KeptLocal(_, measured) = &self.phase else { return };
+        if same_measurement(&key, measured) || key.2 != measured.2 {
+            return;
+        }
+        match self.verdicts.iter().rev().find(|(k, _)| same_measurement(&key, k)) {
+            Some((k, Saved::KeptLocal(status))) => self.phase = Phase::KeptLocal(status.clone(), *k),
+            Some((_, Saved::Offload)) => self.phase = Phase::Decided,
+            // Nothing left to measure it with: the stage's last verdict stays.
+            None if self.trials >= MAX_TRIALS => {}
+            None => {
+                self.phase = Phase::Watching;
+                self.waiting = None;
+                self.waiting_heavy = false;
+                self.answered = None;
+            }
+        }
     }
 
     /// The Status tab's line while the model runs on the game's GPU for the trial or after it.
     pub(crate) fn status_line(&self) -> Option<String> {
+        if !self.keeps_local() {
+            // A verdict for another stage says nothing of this one.
+            return None;
+        }
         match &self.phase {
             Phase::Local(_) => Some("second GPU: trying the game's GPU for a few seconds: the faster one keeps the model".into()),
-            Phase::KeptLocal(s) => Some(s.clone()),
+            Phase::KeptLocal(s, _) => Some(s.clone()),
             _ => None,
         }
     }
@@ -843,6 +1074,8 @@ impl Trial {
         prefer_local: false,
         finished_miss: None,
         orphan: false,
+        verdicts: Vec::new(),
+        trials: 0,
     };
 }
 
@@ -890,6 +1123,31 @@ fn with_finished<R>(f: impl FnOnce(&mut Trial) -> R) -> R {
     FINISHED.with(|t| f(&mut t.borrow_mut()))
 }
 
+/// Trials started over every stage and size ([`MAX_TRIALS`]): for the process, or for the test thread
+/// ([`reset_for_test`] starts each test's trials afresh).
+#[cfg(not(test))]
+static TRIALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(not(test))]
+fn trials_used() -> u32 {
+    TRIALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(test))]
+fn note_trial() {
+    TRIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(test)]
+thread_local! {
+    static TRIALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn trials_used() -> u32 {
+    TRIALS.with(|n| n.get())
+}
+#[cfg(test)]
+fn note_trial() {
+    TRIALS.with(|n| n.set(n.get() + 1));
+}
+
 /// A side of the held placements was built on the other GPU: windows from before it say nothing of its frames.
 pub(crate) fn side_built() {
     with(Trial::side_built);
@@ -897,7 +1155,14 @@ pub(crate) fn side_built() {
 
 /// [`Trial::short_window`] for the process.
 pub(crate) fn short_window(key: Key, frame: Duration, wait: Duration, answered: bool) -> Option<String> {
-    with(|t| t.short_window(key, frame, wait, answered, enabled(), Instant::now()))
+    let line = with(|t| {
+        t.trials = trials_used();
+        t.short_window(key, frame, wait, answered, enabled(), Instant::now())
+    });
+    if line.is_some() && with(|t| t.running()) {
+        note_trial();
+    }
+    line
 }
 
 /// The Status tab's words while the held placements' trial is pending ([`Trial::pending`]): appended to the offload's
@@ -911,7 +1176,14 @@ pub(crate) fn pending_note() -> Option<&'static str> {
 
 /// [`Trial::offloaded`] for the process.
 pub(crate) fn offloaded(key: Key, frame: Duration, wait: Duration) -> Option<String> {
-    with(|t| t.offloaded(key, frame, wait, enabled(), Instant::now()))
+    let line = with(|t| {
+        t.trials = trials_used();
+        t.offloaded(key, frame, wait, enabled(), Instant::now())
+    });
+    if line.is_some() && with(|t| t.running()) {
+        note_trial();
+    }
+    line
 }
 
 /// Whether the process's trial runs ([`Trial::running`]).
@@ -927,6 +1199,14 @@ pub(crate) fn keeps_local() -> bool {
 /// The trial's Status line ([`Trial::status_line`]).
 pub(crate) fn status_line() -> Option<String> {
     with(|t| t.status_line())
+}
+
+/// [`Trial::kept_hold`] for the process.
+pub(crate) fn kept_hold(key: Key) {
+    with(|t| {
+        t.trials = trials_used();
+        t.kept_hold(key);
+    });
 }
 
 /// A hold on the game's GPU while the trial runs ([`Trial::local`]); its verdict is logged. The held placements
@@ -987,10 +1267,11 @@ pub(crate) fn finished_present(frame: Option<(u32, u32)>, now: Instant, offloade
         return;
     }
     // The finished frame runs the After DLSS group's passes (`Placements::after`).
-    let key = (frame.unwrap_or_default(), super::placement::placements().after);
+    let key = (frame.unwrap_or_default(), super::placement::placements().after, super::placement::Stage::Present);
     let (enabled, forced) = (enabled(), forced_offload());
     let state = if frame.is_some() { in_gameplay(now) } else { Gameplay::No };
     let (started, verdict, waits) = with_finished(|t| {
+        t.trials = trials_used();
         let gameplay = t.counts_as_gameplay(state);
         let waits = offloaded && !gameplay && matches!(t.phase, Phase::Watching) && t.decided.is_none();
         t.finished_miss = miss;
@@ -1003,6 +1284,9 @@ pub(crate) fn finished_present(frame: Option<(u32, u32)>, now: Instant, offloade
             crate::log!("[offload] the finished frame's trial waits for gameplay (DLSS running) before it measures the second GPU");
             crate::logging::flush();
         }
+    }
+    if started.is_some() && with_finished(|t| t.running()) {
+        note_trial();
     }
     if let Some(line) = started {
         crate::log!("[offload] {line}");
@@ -1084,6 +1368,7 @@ fn say(verdict: Option<Verdict>) {
 /// Tests: this thread's trial starts afresh.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
+    TRIALS.with(|n| n.set(0));
     with(|t| *t = Trial::default());
     with_finished(|t| *t = Trial::default());
 }
@@ -1094,7 +1379,7 @@ pub(crate) fn reset_for_test() {
 pub(crate) fn kept_local_for_test() {
     with_finished(|t| {
         t.finished = true;
-        t.phase = Phase::Local(Local::new(true, ((1485, 836), 1), Duration::from_millis(20), Duration::ZERO, Instant::now()));
+        t.phase = Phase::Local(Local::new(true, ((1485, 836), 1, super::placement::Stage::Present), Duration::from_millis(20), Duration::ZERO, Instant::now()));
     });
 }
 
@@ -1103,7 +1388,7 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
-    const KEY: Key = ((1485, 836), 1);
+    const KEY: Key = ((1485, 836), 1, crate::preupscale::placement::Stage::Before);
 
     /// A trial started from two agreeing windows of offloaded holds every `frame`, waiting `wait`.
     fn started(frame: Duration, wait: Duration) -> (Trial, Instant) {
@@ -1147,7 +1432,7 @@ mod tests {
         let now = Instant::now();
         assert!(t.offloaded(KEY, MS(20), MS(8), true, now).is_none());
         assert!(t.offloaded(KEY, MS(30), MS(8), true, now).is_none(), "30 ms after 20 ms: not the same scene");
-        assert!(t.offloaded(((2048, 1536), 1), MS(30), MS(8), true, now).is_none(), "another size");
+        assert!(t.offloaded(((2048, 1536), 1, crate::preupscale::placement::Stage::Before), MS(30), MS(8), true, now).is_none(), "another size");
         assert!(t.offloaded(KEY, MS(30), MS(8), true, now).is_none(), "the size changed between");
         assert!(t.offloaded(KEY, MS(31), MS(8), true, now).is_some());
     }
@@ -1163,7 +1448,7 @@ mod tests {
         match v {
             Verdict::Local { log, status } => {
                 assert!(log.contains("the game's GPU is faster") && log.contains("until the game restarts"), "{log}");
-                assert_eq!(status, "second GPU: not used: the game's GPU is faster (16.6 ms vs 20.6 ms a frame)");
+                assert_eq!(status, "second GPU: not used: the game's GPU is faster for the hold before DLSS (16.6 ms vs 20.6 ms a frame)");
                 assert!(status.len() < neural_forge_protocol::REASON_BYTES);
             }
             v => panic!("{v:?}"),
@@ -1229,7 +1514,7 @@ mod tests {
         // Another size between them starts nothing, however heavy.
         let mut t = Trial::default();
         assert!(t.offloaded(KEY, MS(21), MS(20), true, now).is_none());
-        assert!(t.offloaded(((2048, 1536), 1), MS(27), MS(26), true, now).is_none());
+        assert!(t.offloaded(((2048, 1536), 1, crate::preupscale::placement::Stage::Before), MS(27), MS(26), true, now).is_none());
     }
 
     /// #63, test build 145: the trial's local phase found the process's network still open elsewhere (the
@@ -1546,14 +1831,14 @@ mod tests {
     #[test]
     fn a_change_of_what_is_held_aborts_and_may_try_again() {
         let (mut t, now) = started(MS(36), MS(16));
-        let v = t.local(((2560, 1440), 1), now, true, None, false);
+        let v = t.local(((2560, 1440), 1, crate::preupscale::placement::Stage::Before), now, true, None, false);
         assert!(matches!(v, Some(Verdict::Aborted(_))), "{v:?}");
         assert!(!t.keeps_local());
         // Another two windows try again; after three aborts, never.
         for _ in 1..ABORTS {
             assert!(t.offloaded(KEY, MS(36), MS(16), true, now).is_none());
             assert!(t.offloaded(KEY, MS(36), MS(16), true, now).is_some());
-            assert!(matches!(t.local(((1, 1), 2), now, true, None, false), Some(Verdict::Aborted(_))));
+            assert!(matches!(t.local(((1, 1), 2, crate::preupscale::placement::Stage::Before), now, true, None, false), Some(Verdict::Aborted(_))));
         }
         assert!(t.offloaded(KEY, MS(36), MS(16), true, now).is_none());
         assert!(t.offloaded(KEY, MS(36), MS(16), true, now).is_none());
@@ -1806,7 +2091,7 @@ mod tests {
         // Another size between.
         let mut t = Trial::default();
         assert!(clear(&mut t, true).is_none());
-        assert!(t.short_window(((2048, 1536), 1), us(27_500), us(24_100), true, true, now).is_none());
+        assert!(t.short_window(((2048, 1536), 1, crate::preupscale::placement::Stage::Before), us(27_500), us(24_100), true, true, now).is_none());
         assert!(clear(&mut t, true).is_none(), "the size changed between");
         assert!(clear(&mut t, true).is_some());
         // A window without the wait clears the pending line; the next clear one starts the trial (its key answered).
@@ -1819,7 +2104,7 @@ mod tests {
         let mut t = Trial::default();
         assert!(clear(&mut t, true).is_none());
         assert!(clear(&mut t, true).is_some());
-        assert!(matches!(t.local(((2048, 1536), 1), now, true, None, false), Some(Verdict::Aborted(_))));
+        assert!(matches!(t.local(((2048, 1536), 1, crate::preupscale::placement::Stage::Before), now, true, None, false), Some(Verdict::Aborted(_))));
         assert!(!t.pending());
         assert!(clear(&mut t, true).is_none(), "warm-up again after the abort");
         assert!(clear(&mut t, true).is_some());
@@ -1872,6 +2157,47 @@ mod tests {
         let mut v: Vec<Duration> = (0..10).map(|_| MS(10)).chain([MS(100)]).collect();
         assert_eq!(trimmed_mean(&mut v), MS(10));
         assert_eq!(trimmed_mean(&mut []), Duration::ZERO);
+    }
+
+    /// The game's GPU won at one size: a hold there at another size (DLSS's quality changed) sends the stage back to the
+    /// other GPU, to be measured again; a size measured before takes its own verdict, and a small change keeps it.
+    #[test]
+    fn a_kept_verdict_ends_at_a_size_it_was_not_measured_for() {
+        let stage = super::super::placement::Stage::Before;
+        let (small, big) = (((1000, 1000), 1, stage), ((2000, 1000), 1, stage));
+        let mut t = Trial::default();
+        t.phase = Phase::KeptLocal("small".into(), small);
+        t.verdicts.push((small, Saved::KeptLocal("small".into())));
+        t.kept_hold(((1100, 1000), 1, stage));
+        assert!(matches!(&t.phase, Phase::KeptLocal(s, _) if s == "small"), "10 % more is the same measurement");
+        t.trials = MAX_TRIALS;
+        t.kept_hold(big);
+        assert!(matches!(t.phase, Phase::KeptLocal(..)), "no trial left: the last verdict stays");
+        t.trials = 1;
+        t.kept_hold(big);
+        assert!(matches!(t.phase, Phase::Watching), "twice the pixels were never measured");
+        t.verdicts.push((big, Saved::Offload));
+        t.phase = Phase::KeptLocal("small".into(), small);
+        t.kept_hold(big);
+        assert!(matches!(t.phase, Phase::Decided), "measured: the other GPU");
+        t.verdicts.push((big, Saved::KeptLocal("big".into())));
+        t.phase = Phase::KeptLocal("small".into(), small);
+        t.kept_hold(big);
+        assert!(matches!(&t.phase, Phase::KeptLocal(s, _) if s == "big"), "the newest verdict of that size");
+    }
+
+    /// The limit on trials ends measuring, not the verdicts: a measured stage still takes its own.
+    #[test]
+    fn past_the_limit_a_measured_stage_still_takes_its_verdict() {
+        reset_for_test();
+        with(|t| t.verdicts.push((KEY, Saved::KeptLocal("kept".into()))));
+        TRIALS.with(|n| n.set(MAX_TRIALS));
+        let (slow, wait) = (Duration::from_millis(30), Duration::from_millis(20));
+        assert!(offloaded(KEY, slow, wait).is_some_and(|l| l.contains("measured faster there before")));
+        let other = ((3840, 2160), KEY.1, KEY.2);
+        assert!(offloaded(other, slow, wait).is_none() && offloaded(other, slow, wait).is_none(), "no fifth trial");
+        assert!(!running() && TRIALS.with(std::cell::Cell::get) == MAX_TRIALS);
+        reset_for_test();
     }
 
     /// Presents of the finished frame from `now`, `every` apart (`jitter` alternately added and taken off), `offloaded`
@@ -2124,7 +2450,7 @@ mod tests {
         let mut now = Instant::now();
         assert!(present_j(&mut t, &mut now, Duration::from_micros(10_300), MS(1), true, 5000).1.is_none());
         // The game's GPU kept it at 9.0 ms against the other GPU's 10.0 ms: noise up to 10.5 ms.
-        let mut t = Trial { phase: Phase::KeptLocal("kept".into()), decided: Some((true, MS(9), MS(10))), ..Default::default() };
+        let mut t = Trial { phase: Phase::KeptLocal("kept".into(), KEY), decided: Some((true, MS(9), MS(10))), ..Default::default() };
         let mut now = Instant::now();
         assert!(present_j(&mut t, &mut now, Duration::from_micros(10_500), MS(1), false, 5000).1.is_none());
         assert!(!t.retried);
@@ -2196,9 +2522,190 @@ mod tests {
         assert!(t.take_back() && t.prefer_local);
         assert!(present(&mut t, &mut now, MS(200), true, 1000).1.is_some());
         // Another size during the re-trial: aborted, and the tie rule stays for the next try.
-        let other = ((1920, 1080), 1);
+        let other = ((1920, 1080), 1, crate::preupscale::placement::Stage::Before);
         assert!(matches!(t.finished_step(other, now, false, true, true, true, true, false).1, Some(Verdict::Aborted(_))));
         assert!(t.prefer_local);
+    }
+
+    #[test]
+    fn a_stage_measured_before_uses_its_verdict_at_once_and_is_never_tried_again() {
+        // The hold before DLSS: the game's GPU is faster, and keeps the model.
+        let (mut t, mut now) = started(MS(36), MS(16));
+        let (_, v) = run_local(&mut t, now, MS(13), false);
+        assert!(matches!(v, Verdict::Local { .. }), "{v:?}");
+        let key_after = ((1485, 836), 1, crate::preupscale::placement::Stage::Upscaled);
+        // The hold after DLSS: no verdict is measured for it, so it starts on the other GPU and gets its own trial.
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_none());
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_some(), "a new stage gets its own trial");
+        assert_eq!(t.trials, 2);
+        // Slower on the game's GPU than the other GPU's 36 ms: the model goes back.
+        let mut v = None;
+        for _ in 0..(LOCAL_WARM as usize + LOCAL_MAX + 10) {
+            now += MS(45);
+            if let Some(vv) = t.local(key_after, now, true, None, false) {
+                v = Some(vv);
+                break;
+            }
+        }
+        assert!(matches!(v, Some(Verdict::Offload(_))), "{v:?}");
+        // Back to the hold before DLSS: its verdict at once (the model stays on the game's GPU), no new trial.
+        let line = t.offloaded(KEY, MS(36), MS(16), true, now);
+        assert!(line.as_ref().is_some_and(|l| l.contains("the hold before DLSS") && l.contains("measured faster there before")), "{line:?}");
+        assert!(t.keeps_local());
+        assert_eq!(t.trials, 2, "no new trial for the measured stage");
+        // The next window of the same stage says nothing (the line is for the switch, once).
+        assert!(t.offloaded(KEY, MS(36), MS(16), true, now).is_none());
+        assert_eq!(t.trials, 2);
+    }
+
+    #[test]
+    fn dynamic_resolution_inside_the_band_is_the_same_measurement_and_outside_it_a_new_one() {
+        // Measured at 1485x836 (1 241 460 px): the band is 0.75x..1.25x of the MEASURED frames (931 095..1 551 825 px),
+        // not of the last frame.
+        let (mut t, mut now) = started(MS(36), MS(16));
+        // Dynamic resolution alternating 1660x930 (1 543 800 px) and 1000x935 (935 000 px): each inside the band, the
+        // two 0.61x apart. Compared against the last frame they would abort every switch; against the measurement the
+        // trial goes on.
+        for i in 0..200u32 {
+            let k = if i % 2 == 0 {
+                ((1660, 930), 1, crate::preupscale::placement::Stage::Before)
+            } else {
+                ((1000, 935), 1, crate::preupscale::placement::Stage::Before)
+            };
+            now += MS(13);
+            assert!(t.local(k, now, true, None, false).is_none(), "hold {i}: the trial goes on");
+        }
+        assert!(t.running(), "the alternating sizes never ended the trial");
+        let (_, v) = run_local(&mut t, now, MS(13), false);
+        assert!(matches!(v, Verdict::Local { .. }), "{v:?}");
+        // A size outside the band is a new measurement: the trial ends, the model goes back.
+        let (mut t, now) = started(MS(36), MS(16));
+        assert!(matches!(t.local(((900, 900), 1, crate::preupscale::placement::Stage::Before), now, true, None, false), Some(Verdict::Aborted(_))));
+    }
+
+    #[test]
+    fn four_trials_over_all_stages_and_sizes_then_the_verdicts_stay() {
+        let mut t = Trial::default();
+        let now = Instant::now();
+        let key_after = ((1485, 836), 1, crate::preupscale::placement::Stage::Upscaled);
+        let key_small = ((900, 900), 1, crate::preupscale::placement::Stage::Before);
+        let key_big = ((1660, 930), 1, crate::preupscale::placement::Stage::Upscaled);
+        // Four trials: before DLSS (kept), after DLSS (kept), before DLSS at a smaller size (kept), after DLSS at a
+        // bigger size (offloaded).
+        for (key, every) in [(KEY, MS(13)), (key_after, MS(13)), (key_small, MS(13)), (key_big, MS(30))] {
+            assert!(t.offloaded(key, MS(36), MS(16), true, now).is_none());
+            assert!(t.offloaded(key, MS(36), MS(16), true, now).is_some(), "{key:?} starts");
+            let mut now = now;
+            let v = run_until_verdict(&mut t, &mut now, every);
+            assert!(v.is_some(), "{key:?} decided");
+        }
+        assert_eq!(t.trials, 4);
+        // A fifth window of any stage starts no trial: the measured stages keep their verdicts, the others the other
+        // GPU.
+        for key in [KEY, key_after, key_small, key_big, ((640, 480), 1, crate::preupscale::placement::Stage::Before)] {
+            let before = t.trials;
+            // Two matching windows, the way a trial starts: the measured stages answer with their verdict, the others
+            // stay on the other GPU because the cap is reached, not because the second window is missing.
+            let _ = t.offloaded(key, MS(36), MS(16), true, now);
+            let line = t.offloaded(key, MS(36), MS(16), true, now);
+            assert_eq!(t.trials, before, "{key:?} starts no fifth trial");
+            match key {
+                k if k == KEY || k == key_after || k == key_small => {
+                    assert!(line.is_none() || line.as_ref().is_some_and(|l| l.contains("the hold")), "{key:?}: {line:?}");
+                }
+                _ => assert!(line.is_none(), "{key:?}: {line:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_change_mid_trial_ends_it_cleanly_and_the_new_stage_is_tried() {
+        // Before DLSS to after DLSS mid-trial.
+        let (mut t, mut now) = started(MS(36), MS(16));
+        let key_after = ((1485, 836), 1, crate::preupscale::placement::Stage::Upscaled);
+        let v = t.local(key_after, now, true, None, false);
+        assert!(matches!(v, Some(Verdict::Aborted(_))), "{v:?}");
+        assert!(t.verdicts.is_empty(), "an aborted trial is no verdict");
+        assert_eq!(t.aborts, 1);
+        assert!(!t.back);
+        // The new stage's windows start their own trial (its frames go where the new stage says).
+        now += MS(40);
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_none());
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_some());
+        assert_eq!(t.trials, 2);
+        // The other direction: a trial measured after DLSS (the before-DLSS stage keeps its earlier verdict), changed
+        // to before DLSS mid-trial.
+        let (mut t, now) = started(MS(36), MS(16));
+        let (_, v) = run_local(&mut t, now, MS(13), false);
+        assert!(matches!(v, Verdict::Local { .. }), "{v:?}");
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_none());
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_some());
+        let v = t.local(KEY, now, true, None, false);
+        assert!(matches!(v, Some(Verdict::Aborted(_))), "{v:?}");
+        assert_eq!(t.aborts, 1);
+        // Back on the before-DLSS windows: the stage's earlier verdict is used at once (the abort added no verdict).
+        let line = t.offloaded(KEY, MS(36), MS(16), true, now);
+        assert!(line.as_ref().is_some_and(|l| l.contains("the hold before DLSS")), "{line:?}");
+        assert_eq!(t.trials, 2, "the measured stage is not tried again");
+    }
+
+    #[test]
+    fn a_size_change_mid_trial_ends_the_finished_frames_trial_cleanly() {
+        let mut t = Trial::default();
+        let mut now = Instant::now();
+        assert!(present(&mut t, &mut now, MS(200), true, 1000).1.is_some());
+        assert!(t.running());
+        // A bigger swapchain mid-trial: the trial ends, and the game's GPU's server ends by the give-back path
+        // (`take_back`), the same path a lost trial's ends it.
+        let bigger = ((2560, 1440), 1, crate::preupscale::placement::Stage::Present);
+        let v = t.finished_step(bigger, now, false, true, true, true, true, false);
+        assert!(matches!(v.1, Some(Verdict::Aborted(_))), "{v:?}");
+        assert!(t.verdicts.is_empty(), "an aborted trial is no verdict");
+        assert_eq!(t.aborts, 1);
+        assert!(t.take_back(), "the game's GPU's server ends by the give-back path");
+        assert!(!t.running());
+        // The new size's presents start their own trial.
+        let mut started = None;
+        for _ in 0..1000 {
+            let (s, _) = t.finished_step(bigger, now, true, true, true, true, true, false);
+            now += MS(200);
+            if let Some(s) = s {
+                started = Some(s);
+                t.handed_over(now);
+                break;
+            }
+        }
+        assert!(started.as_ref().is_some_and(|s| s.contains("the finished frame came")), "{started:?}");
+        assert_eq!(t.trials, 2);
+        // And back to the first size mid-trial: ended cleanly again.
+        let v = t.finished_step(KEY, now, false, true, true, true, true, false);
+        assert!(matches!(v.1, Some(Verdict::Aborted(_))), "{v:?}");
+        assert!(t.take_back());
+    }
+
+    #[test]
+    fn a_given_up_or_stalled_second_gpu_stays_so_across_stage_changes() {
+        let _state = super::super::offload::TEST_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key_after = ((1485, 836), 1, crate::preupscale::placement::Stage::Upscaled);
+        // Stalled: a full stage cycle (trial, verdict, stage change, new trial) leaves it stalled.
+        super::super::offload::note_state(super::super::offload::State::Stalled("GPU".into()));
+        let (mut t, mut now) = started(MS(36), MS(16));
+        let (_, v) = run_local(&mut t, now, MS(13), false);
+        assert!(matches!(v, Verdict::Local { .. }));
+        now += MS(40);
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_none());
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_some());
+        assert!(matches!(super::super::offload::state(), super::super::offload::State::Stalled(_)), "{:?}", super::super::offload::state());
+        // Given up for the session: the same cycle leaves it given up.
+        super::super::offload::note_state(super::super::offload::State::FellBack("a frame did not finish".into()));
+        assert!(super::super::offload::given_up());
+        let (mut t, mut now) = started(MS(36), MS(16));
+        let (_, v) = run_local(&mut t, now, MS(13), false);
+        assert!(matches!(v, Verdict::Local { .. }));
+        now += MS(40);
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_none());
+        assert!(t.offloaded(key_after, MS(36), MS(16), true, now).is_some());
+        assert!(super::super::offload::given_up(), "the stage's trial left the second GPU given up");
     }
 
     #[test]

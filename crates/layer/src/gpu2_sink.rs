@@ -2195,7 +2195,13 @@ impl Session {
         let (session, generation) = if self.sent_setup { (self.session, self.generation) } else { (0, 0) };
         let reason: String = why.chars().filter(char::is_ascii).take(neural_forge_protocol::finished_frame::REASON_MAX_BYTES).collect();
         let h = neural_forge_protocol::finished_frame::header("ERROR", session, generation);
-        let _ = send(socket, &Packet::Error(neural_forge_protocol::finished_frame::Error { h, code: 1, reason }), &[]);
+        // The design's codes: 2 another GPU, 3 a format this pool is not, 1 anything else.
+        let code = match why {
+            w if w.starts_with("the consumer is on another GPU") => 2,
+            w if w.starts_with("the consumer takes no v1 pair") => 3,
+            _ => 1,
+        };
+        let _ = send(socket, &Packet::Error(neural_forge_protocol::finished_frame::Error { h, code, reason }), &[]);
     }
 
     /// The consumer is gone (or another GPU's): the reaching backs off (doubled, up to [`BACKOFF_MAX`]), and only a

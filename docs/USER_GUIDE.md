@@ -682,11 +682,18 @@ wait (2 ms a frame or more, and a tenth of its frame time) needs two windows of 
 frame rate (so 1800 frames after the start at the earliest, the first window being skipped: about 50 seconds at 36 fps). Then the model is tried once on the game's GPU: a few seconds of frames there (the network is built there first, about a
 second without the model) decide. A game's GPU whose frames come at least 10% faster keeps the model until the game
 restarts; otherwise, or when the game's GPU cannot run the model (it is not built within 15 seconds of frames, or 30
-frames in a row miss it), it goes back to the second GPU, and nothing is tried again. A change of what is held during
-the trial (another size, another number of passes) sends the model back and lets a later window try again. The Status
+frames in a row miss it), it goes back to the second GPU, and nothing is tried again. Each stage is measured on its
+own — the hold before DLSS and the hold after DLSS keep their own verdict for the game — so a stage that was measured
+before is not tried again, and a stage the game moves to (Placement changed, DLSS turned on) gets its own trial. The
+same stage at a size within a quarter, up or down, of the size it was measured at is still that measurement (dynamic
+resolution does not start a new trial); a bigger change, or another stage, is a new one. A change during a trial ends
+it cleanly: the frames go where the new stage says, the game's GPU's side ends as after a lost trial, and the new stage
+is tried in its own turn. At most four trials for the game across all stages and sizes; then each stage keeps its
+verdict. The Status
 tab says "the game waits for it: measuring whether the game's GPU is faster" after the second GPU's line while the game
 waits for it and the trial has not started yet, "second GPU: trying the game's GPU for a few seconds" during the trial
-and "second GPU: not used: the game's GPU is faster (18.6 ms vs 22.8 ms a frame)" once it kept the model there; the log's `[offload]` lines give both frame times,
+and "second GPU: not used: the game's GPU is faster for the hold after DLSS (18.6 ms vs 22.8 ms a frame)" once it kept
+the model there; the log's `[offload]` lines give both frame times,
 and the summaries every 600 frames say how long the game waited a frame. Where the frames cross system
 memory slowly (a second GPU in a slot with fewer PCIe lanes, or behind the chipset), the copies alone can take longer
 than the network: Cyberpunk 2077 with Ray Reconstruction at 2048x1536 moved 72 MB a frame and took 28.6 ms a frame on
