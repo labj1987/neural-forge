@@ -1,0 +1,154 @@
+#version 450
+// The model before DLSS Ray Reconstruction (NEURAL_FORGE_PRE_RR=1, opt-in, experimental; docs/PRE_UPSCALER_DESIGN.md,
+// "Before Ray Reconstruction"): the write-back of a hold before RR. In place of preupscale_decode.comp's write of the
+// network's answer, a luminance gain is multiplied onto RR's colour input, so RR keeps its own noise and only the
+// slowly changing light moves. The GPU side of `preupscale::pre_rr::frame_gains` (its CPU reference), step for step.
+//
+// Gain history adapted with the author's written permission from SpatialHub Neural v0.5.29, commit 784c28d:
+// shaders/nr_blend.comp (gainNow, gainBefore, kGain* and main), shaders/nr_post.comp (guidedGain).
+// Permission: https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344
+// Two dispatches: stage 0 sums linear-light answer and actual encoded proxy in a 5x5, bounds the previous GAIN
+// to now +/- max(2.5 standard errors of the 25 bounded ratios, 2% of now), and keeps p.keep of it (90% with
+// vectors, 60% in place). Stage 1 multiplies RR's noisy colour by the gain, leaving alpha untouched.
+// Reprojection, jitter, cuts and unusable-exposure handling are shared with the hold. Histories hold gains.
+// With an unusable exposure stage 0 writes gain 1 and NaN history, and stage 1 leaves the colour untouched.
+//
+// Set 0 is preupscale_decode.comp's (the same layout and bindings); the push constants start with its Params.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D u_colour;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D u_encoded;
+layout(set = 0, binding = 2, std430) readonly buffer Exposure {
+  uint bits;
+} u_exposure;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D u_answer;
+
+// The slot's two history buffers (f32 gain per pixel, rows of the colour input's width): `p.flip` reads one and
+// writes the other.
+layout(set = 1, binding = 0, std430) buffer HistoryA { float v[]; } u_history_a;
+layout(set = 1, binding = 1, std430) buffer HistoryB { float v[]; } u_history_b;
+layout(set = 1, binding = 2, std430) buffer Gain { float g[]; } u_gain;
+// The native pass's motion field at the colour input's extent (native_composite.comp's binding 2): f32 x and y per
+// texel, or packed half2 (`p.motion` 2), in the units `p.mv_scale` turns into pixels.
+layout(set = 1, binding = 3, std430) readonly buffer Motion { uint mv[]; } u_motion;
+// The native pass's state (native_composite.comp's): `cut` is the scene-cut detector's verdict for this frame.
+layout(set = 1, binding = 4, std430) readonly buffer State { uint ok[2]; uint cut; } u_state;
+
+layout(push_constant) uniform Params {
+  uvec2 size;        // the colour input's extent
+  uvec2 padded;      // the proxy's extent (even)
+  float paper_white;
+  uint flags;        // preupscale_decode.comp's
+  uint stage;        // 0: gains and history; 1: apply
+  uint flip;         // 0: read A, write B; 1: read B, write A
+  float keep;        // how much of the history is kept (0: none)
+  uint unused;
+  vec2 mv_scale;     // the motion field's units in pixels
+  vec2 jitter_change; // the jitter's change, pixels (previous - current)
+  uint motion;       // 0: no vectors (in place); 1: f32 pairs; 2: packed half2
+  uint cut_check;    // 1: u_state.cut drops the history
+} p;
+
+const uint LINEAR = 2u;
+const float GAIN_MIN = 0.5;
+const float GAIN_MAX = 2.0;
+const float DARK = 1.0e-4;
+const float GAIN_CLIP = 2.5;
+const float GAIN_FLOOR = 0.02;
+
+bool exposure_ok(float e) {
+  return e > 1e-6 && e < 65504.0;
+}
+
+float srgb_eotf(float s) {
+  s = isnan(s) ? 0.0 : clamp(s, 0.0, 1.0);
+  return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+}
+
+// Compare the answer with exactly the proxy the network saw, in the same linear light.
+// Full scene colour would change the ratio through the encode's shoulder / ACES curve.
+vec3 linear_light(vec3 code) {
+  return (p.flags & LINEAR) != 0u ? clamp(code, vec3(0.0), vec3(1.0))
+    : vec3(srgb_eotf(code.r), srgb_eotf(code.g), srgb_eotf(code.b));
+}
+
+float luminance(vec3 rgb) {
+  return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+}
+
+bool finite(float v) {
+  return !isnan(v) && !isinf(v);
+}
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(xy, p.size))) {
+    return;
+  }
+  float e = unpackHalf2x16(u_exposure.bits).x;
+  uint at = xy.y * p.size.x + xy.x;
+  if (!exposure_ok(e)) {
+    if (p.stage == 0u) {
+      u_gain.g[at] = 1.0;
+      float none = uintBitsToFloat(0x7fc00000u);
+      if (p.flip == 0u) {
+        u_history_b.v[at] = none;
+      } else {
+        u_history_a.v[at] = none;
+      }
+    }
+    return;
+  }
+  if (p.stage == 1u) {
+    vec4 original = imageLoad(u_colour, ivec2(xy));
+    float g = u_gain.g[at];
+    imageStore(u_colour, ivec2(xy), vec4(original.rgb * g, original.a));
+    return;
+  }
+  float answers = 0.0, proxies = 0.0, sum = 0.0, squares = 0.0;
+  ivec2 last = ivec2(p.size) - 1;
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      ivec2 q = clamp(ivec2(xy) + ivec2(dx, dy), ivec2(0), last);
+      float a = luminance(linear_light(imageLoad(u_answer, q).rgb));
+      float proxy = luminance(linear_light(imageLoad(u_encoded, q).rgb));
+      answers += a;
+      proxies += proxy;
+      float ratio = clamp(a / max(proxy, DARK), 0.25, 4.0);
+      sum += ratio;
+      squares += ratio * ratio;
+    }
+  }
+  float mean = sum / 25.0;
+  float error = sqrt(max(squares / 25.0 - mean * mean, 0.0) / 25.0);
+  bool valid = finite(answers) && finite(proxies) && proxies / 25.0 > DARK;
+  float now = valid ? clamp(answers / proxies, GAIN_MIN, GAIN_MAX) : 1.0;
+  float g = now;
+  bool cut = p.cut_check != 0u && u_state.cut != 0u;
+  if (valid && p.keep > 0.0 && !cut) {
+    // pre_rr::reproject: the texel's centre plus its vector times the scale plus the jitter's change.
+    uint from = at;
+    bool inside = true;
+    if (p.motion != 0u) {
+      vec2 mv = p.motion == 2u ? unpackHalf2x16(u_motion.mv[at]) : vec2(uintBitsToFloat(u_motion.mv[2u * at]), uintBitsToFloat(u_motion.mv[2u * at + 1u]));
+      vec2 prev = vec2(xy) + 0.5 + (mv * p.mv_scale + p.jitter_change);
+      inside = finite(prev.x) && finite(prev.y);
+      if (inside) {
+        vec2 cell = floor(prev);
+        inside = all(greaterThanEqual(cell, vec2(0.0))) && all(lessThan(cell, vec2(p.size)));
+        if (inside) from = uint(cell.y) * p.size.x + uint(cell.x);
+      }
+    }
+    float h = p.flip == 0u ? u_history_a.v[from] : u_history_b.v[from];
+    if (inside && finite(h) && h > 0.0) {
+      float reach = max(GAIN_CLIP * error, GAIN_FLOOR * now);
+      g = clamp(h, now - reach, now + reach) * p.keep + now * (1.0 - p.keep);
+    }
+  }
+  u_gain.g[at] = g;
+  if (p.flip == 0u) {
+    u_history_b.v[at] = g;
+  } else {
+    u_history_a.v[at] = g;
+  }
+}

@@ -345,7 +345,8 @@ its launches names the evaluate's colour input (the registered views' handles in
 two; Super Resolution's is the hold point (the split in front of it, or inside it at that launch), and the images,
 exposure, jitter, `MV.Scale` and reset of a hold are its record's. The identification (the images watched for their
 layouts) is the newest Super Resolution record on the device. DLSS Ray Reconstruction (NGX's feature 13) is never held
-before the upscaler: its input is the noisy ray-traced frame, so the model runs after DLSS's output there (the hold
+before the upscaler (except with the experimental, opt-in `NEURAL_FORGE_PRE_RR=1`, `preupscale/pre_rr.rs`, which holds it and applies a
+brightness gain instead of the answer): its input is the noisy ray-traced frame, so the model runs after DLSS's output there (the hold
 after DLSS goes after the evaluate's last write of its output, as many writes as the last ended evaluate made) or on
 the finished frame. DLSS Frame Generation's buffers carry no Super Resolution evaluate and go through untouched. No
 rule reads DLSS's kernels (names or parameter words) to decide anything: without records (no Neural Forge Proton,

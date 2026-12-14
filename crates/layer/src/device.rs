@@ -1104,6 +1104,7 @@ fn record_inline_hold(
         exposure_input: point.exposure_input.filter(|_| session.game_exposure_trusted(point.identification)),
         paper_white: crate::preupscale::hdr::paper_white() / brightness,
         lift_exposure: measure,
+        pre_rr: point.pre_rr,
         pre_exposed: session.pre_exposed_measured(point.identification),
         identification: point.identification,
     };
@@ -2315,6 +2316,7 @@ impl NeuralForgeDeviceInfo {
             // Only the modes that encode read (and so log) the paper white; the brightness divides it.
             paper_white: if mode.hdr() { crate::preupscale::hdr::paper_white() / brightness } else { crate::preupscale::hdr::DEFAULT_PAPER_WHITE },
             lift_exposure: measure,
+            pre_rr: inputs.pre_rr,
             pre_exposed: session.pre_exposed_measured(scan.identification),
             identification: scan.identification,
         };

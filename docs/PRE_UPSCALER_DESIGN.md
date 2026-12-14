@@ -2148,6 +2148,124 @@ the same launches without names: held); `super_resolution_is_held_whatever_its_k
 (`hiluma_*`, `cuda_engine_*`, `rrlite_*` and an unknown name beside Frame Generation's kernels: held
 from the frame after the identification, no Ray Reconstruction line).
 
+## Before Ray Reconstruction (opt-in, #63; experimental)
+
+Nothing is held before Ray Reconstruction by default (the section above). Issue #63's reporter ran the model before
+RR in their own project and wrote up what made it stable: the first attempt flickered (each frame the network
+answers different path-tracing noise, and RR accumulates a different edit every frame), then ghosted. Their four
+fixes are the design of an opt-in mode, `NEURAL_FORGE_PRE_RR=1`. The gain history is adapted from
+SpatialHub Neural **v0.5.29, commit `784c28d`**, `shaders/nr_blend.comp` (`gainNow`, `gainBefore`, `kGain*`, `main`)
+and `shaders/nr_post.comp` (`guidedGain`), with the author's
+[written permission](https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344).
+`docs/CHANGES.md` 0.5.29 explains why keeping the old answer ghosted. Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; its GPU apply is
+`shaders/preupscale_rr_gain.comp`. It is wired (below), checked on lavapipe and an RTX 5070,
+and run in one game by the reporter; the result and what remains are at the end.
+
+1. **RR's motion vectors.** RR's evaluate reads several RGBA16F guides of the render size next to the colour
+   (normals and roughness, specular albedo), so "the RGBA16F image that is not the colour" is ambiguous. NGX's
+   record names the motion vectors and is used first (`pre_rr::motion_vectors`). Where it names none (seen in #63
+   with RR on and path tracing off: "DLSS names no motion vectors"), the pick is the first image in the RR launch's
+   parameter order that has the colour input's size, is `R16G16B16A16_SFLOAT`, is not the colour input and is not a
+   render target (no `COLOR_ATTACHMENT` usage). The reporter checked that rule against this layer's own
+   `motion vectors 0x...` lines in Cyberpunk 2077 on both RR evaluate variants (16 and 50 launches). The pick is
+   logged once. Units are Super Resolution's (render pixels, x and y in the first two channels), so the hold's
+   reprojection rule is reused (`prev = x + mv * MV.Scale + jitter[t-1] - jitter[t]`, `pre_rr::reproject`).
+2. **Its own gain history.** One slot, RR's alone (`pre_rr::Histories`; Super Resolution's holds keep theirs in
+   the native pass). The two history buffers hold gains, never previous frames' light. The slot starts again on a
+   size or identification change, the game's reset, a gap or a scene cut (the existing detector, `scene_cut.rs`).
+3. **This frame's gain and uncertainty.** Sum the answer's luminance and the proxy's luminance over the pixel's
+   **5x5** neighbourhood (edge repeated), then divide the sums and clamp to **0.5..2**. Compute the standard error
+   of the **25 individual ratios**, each clamped to **0.25..4**:
+   `error = sqrt(max(mean(ratio²) - mean(ratio)², 0) / 25)`.
+   Both images are put into the same linear light (sRGB EOTF, or unchanged with the linear transfer). The denominator
+   is **the stored encoded proxy the network really saw**, `u_encoded`, not the full HDR colour input: exposure,
+   the shoulder and ACES can make those different. Comparing that proxy to its answer cancels their shared noise
+   instead of treating the tone curve as a network edit. A dark proxy neighbourhood (mean <= `1e-4`) or unusable
+   light gives gain 1. An unusable exposure skips the colour write and invalidates the next history, as before.
+4. **Keep the gain within this frame's uncertainty.** Read the previous gain where the pixel was according to RR's
+   motion vectors and the jitter change. There is none on a first frame, off the picture, with a nonfinite vector,
+   at a cut or after reset. Clamp it to `now +/- max(2.5 * error, 0.02 * now)` and blend **90%** of that bounded
+   history with **10%** of `now`; without vectors keep **60%** in place. Multiply RR's own noisy colour input by
+   that kept gain (alpha untouched). No old answer is divided by this frame's light.
+
+With the switch off, the hold's rule is unchanged (`pre_rr::holds_before(false, rr)` is `!rr`); with it on and no
+RR running, nothing changes (`pre_rr::holds`). `pre_rr::frame_gains` is the CPU reference of one frame on
+the grid; the tests check the resets, the motion-vector pick, the clamp, the gain's bounds and that
+the gain stays stable under fresh noise in a synthetic moving scene, also with wrong or absent vectors.
+
+How it is wired:
+
+- **The hold.** `Tracker::refresh` identifies Ray Reconstruction's inputs when the switch is on
+  (`Tracker::evaluate_inputs`, `rr_inputs_of`: the record's motion vectors, else the pick above over the images the
+  evaluate's launches named, in the order they named them; no motion vectors, no hold). `Inputs::pre_rr` marks them.
+  The scan and the inline hold point take each evaluate's own images where its record names motion vectors, else the
+  identification's pick (`Tracker::evaluate_inputs`). `LaunchRefs::sr` and the inline hold point take RR's evaluate
+  under the same rule (`pre_rr::holds`), and while
+  RR's inputs are held the placements see no Ray Reconstruction (`Tracker::held_before_rr`; `note_ray_reconstruction`
+  is not called, so the post path stays off as with Super Resolution). The hold itself is Super Resolution's, unchanged
+  (capture, encode, network, and the native history): only the write-back differs.
+- **The apply.** `Target::pre_rr` reaches the native hold, which builds `pre_rr::Gpu` beside the HDR pass
+  (`HdrPass::ensure_pre_rr`: its own two history buffers and gain buffer, nothing Super Resolution's holds read) and
+  marks the cache's hold `armed`, so the edit cache refreshes every time (the edit it carries is the answer's, which
+  this hold does not write). `HdrPass::record_decode` then records the gain shader in place of the decode: stage 0
+  computes, per pixel, the 5x5 ratio of sums and the standard error in linear proxy light, bounds and blends the
+  previous gain and writes that gain to the next history; stage 1 multiplies the full colour input by the gain. The lavapipe test
+  `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames,
+  and `a_split_hold_before_ray_reconstruction_applies_the_gain_with_its_history` runs the split native hold with it.
+- **A second GPU.** With the network asked onto another GPU (`NEURAL_FORGE_OFFLOAD_GPU`) a hold before RR would write
+  nothing (that path's answer arrives a frame late through the edit cache), so the switch counts as off there
+  (`pre_rr::holds`, logged once) and RR takes the path after it; a hold already identified before RR is never
+  offloaded. If the apply cannot be built the hold is a miss (RR's input as it was) and the build is retried on the
+  native pass's schedule.
+- **The status.** A hold whose network ran says "before Ray Reconstruction (experimental ...)" after "native network
+  running"; the identification line says the inputs are Ray Reconstruction's, held before it.
+
+With the switch off, every decision and recording is the one before it existed: the tests
+`ray_reconstruction_is_never_identified_or_held` and
+`with_the_switch_on_and_no_ray_reconstruction_nothing_changes` (Super Resolution's identification, hold point and
+placements equal with the switch on and off), and `record_decode` with no `pre_rr` dispatches the decode as before.
+
+- **The history.** The apply reprojects the slot's history with the native pass's motion field (the buffer the frame
+  shaders read: the edit cache's accumulated f32 field, or DLSS's packed halves with the cache off), its `MV.Scale` and
+  the jitter's change, as `pre_rr::reproject` (`NativePass::gain_buffers` bound by `pre_rr::Gpu::bind_pass`, the
+  frame's decision from `NativePass::gain_frame` given by `pre_rr::Gpu::set_frame`), keeping
+  `KEEP` = 90%; without vectors it stays in place and keeps `KEEP_IN_PLACE` = 60%. The slot starts again where the network's
+  frame keeps no history (a game reset, a scene cut seen on the host, a gap: `pre_rr::frame_keep`) and, on the GPU,
+  where the scene-cut detector cut this frame (the native state's `cut` word, which `native_composite.comp` reads
+  too). Because the apply's push constants need that decision, a hold before RR decides the frame's history before
+  its write-back is recorded (the split hold decided it after); every other hold is unchanged. Tests:
+  `the_gain_before_ray_reconstruction_follows_the_motion_vectors_and_the_cut`,
+  `the_ray_reconstruction_slot_restarts_on_a_reset_or_a_cut`, and
+  `without_the_switch_the_write_back_is_the_decode_byte_for_byte` (an RR-shaped frame decoded with no hold before RR
+  is byte for byte what a pass without the apply writes).
+
+Synthetic regression (`pre_rr::tests::moving_noisy_disc_keeps_gain_without_dragging_old_light_with_correct_wrong_or_no_vectors`):
+a disc crosses still ground at 8 pixels/frame with a fresh 1-sample noise draw, paired with the same ground and noise
+without the disc. A known gain edits each material; a small noise-dependent perturbation makes the stability check
+nontrivial. Trail is mean absolute `log2(gain / control_gain)` in the band just uncovered, outside the current 5x5
+footprint; change is mean absolute frame-to-frame `log2` gain difference on still ground. After 16 warm-up frames,
+the test measures 39 frames away from the disc's wrap, and requires **both metrics below 0.05 stops for the new
+recipe and above 0.05 for the old** (3x3 mean-answer history, 85%/60%):
+
+| Vectors | Old trail | New trail | Old change | New change |
+|---|---:|---:|---:|---:|
+| Correct | 0.342291 | 0.027146 | 0.305406 | 0.003563 |
+| Wrong (+8 everywhere) | 0.112275 | 0.027637 | 0.306186 | 0.011938 |
+| None (in place) | 0.290176 | 0.018855 | 0.240700 | 0.010108 |
+
+All values are stops, from this CPU synthetic scene, not the reference project's network or a real game. GPU tests
+also compare the linear, sRGB and ACES transfers with the actual encoded proxy, including an identity answer on
+highlights and resuming after unusable exposure. The split-hold reference reads back the network's proxy and answer,
+linearizing both, instead of comparing a decoded answer against full scene colour.
+
+First run in a game ([the reporter, #63](https://github.com/labj1987/neural-forge/issues/63#issuecomment-7685890756):
+Cyberpunk 2077, 3840x2160, DLSS Quality, path tracing and RR, one RTX 4090, build `test-pre-rr-169`): RR's colour input is
+held at 2560x1440, with no error or fallback in about 10 minutes; edges are clean and show no trail in stills. Model on
+32.6-32.7 fps, off 54.8-54.9: about 12 ms more per frame, of which the network is 7.96 ms.
+
+Still to do: judge the flicker on a moving picture, find where the other 4 ms go (the gain's 5x5 reads, the copies and
+the encode are not timed apart), and the A/B against the after-RR path.
+
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 
 Resident Evil Requiem registers no 1x1 `R16_SFLOAT` image on its DLSS device (2560x1440 RGBA16F

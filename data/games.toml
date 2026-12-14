@@ -31,7 +31,7 @@ dlss = "Super Resolution, Frame Generation 4x"
 placement = "before"
 hdr = "none"
 notes = []
-verified = "4.7.0"
+verified = "4.7.1"
 verified_on = "2026-12-13"
 verified_by = "test machine"
 
