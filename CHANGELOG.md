@@ -4,6 +4,13 @@ One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.
 
+## 4.7.1 — 2026-12-13
+
+- When the second GPU shows the frame itself, it now shows every frame it can keep up with. Before, it could show only
+  a half to a quarter of the game's frames, most of all at 4K, because it waited for the newest frame while finished
+  ones were thrown away. Thanks to the-cave-dweller for the measurements and the cause (#63). It uses about 63 MB more
+  system memory at 4K.
+
 ## 4.7.0 — 2026-12-13
 
 **The second GPU with Ray Reconstruction**
