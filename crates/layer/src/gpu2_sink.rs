@@ -746,6 +746,14 @@ mod tests {
     /// A device with the timeline feature and the three export extensions the pool's objects need
     /// (`test_device` enables neither). `None` where the GPU lacks them, so the test skips.
     pub(super) fn sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
+        let made = try_sink_device();
+        if made.is_none() {
+            println!("SKIP: no device with timeline semaphores and the memory and semaphore file descriptors");
+        }
+        made
+    }
+
+    fn try_sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
         // SAFETY: the loaded entry; the instance and device handles are created here. The entry is returned so its
         // library handle outlives them.
         let made = unsafe {
@@ -2501,14 +2509,8 @@ mod session_tests {
         })
     }
 
-    fn gpu() -> (ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32) {
-        match sink_device() {
-            Some(parts) => parts,
-            None => {
-                eprintln!("SKIP the session's tests: the GPU has neither VK_EXT_external_memory_fd nor the timeline export");
-                std::process::exit(0);
-            }
-        }
+    fn gpu() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
+        sink_device()
     }
 
     /// The variable is read once per process: unset means no path, and the offload device asks for nothing.
@@ -2518,7 +2520,7 @@ mod session_tests {
         set_sink_path(None);
         assert_eq!(sink_path(), None, "no variable, no consumer");
         // The offload device's additions follow the variable alone (`offload::make_for` passes it).
-        let (_entry, instance, physical, _device, _family) = gpu();
+        let Some((_entry, instance, physical, _device, _family)) = gpu() else { return };
         let names = [ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME, ash::khr::timeline_semaphore::NAME];
         let offered = |n: &std::ffi::CStr| names.iter().any(|x| x.to_str() == Ok(n.to_str().unwrap()));
         // SAFETY: the instance is live and `physical` one of its devices.
@@ -2531,7 +2533,7 @@ mod session_tests {
     /// No consumer at the path: the session reaches every 250 ms, never blocks, never fails, and no frame goes out.
     #[test]
     fn no_consumer_keeps_the_session_waiting_and_no_frame_goes_out() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let path = "/nowhere/nf-sink.sock";
         let mut session = make_session(path, &device, &instance, physical, family, 1);
         for _ in 0..40 {
@@ -2550,7 +2552,7 @@ mod session_tests {
     /// FRAME carries the pool's own numbers.
     #[test]
     fn a_consumer_that_connects_late_gets_the_generation_and_then_the_frames() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2614,7 +2616,7 @@ mod session_tests {
     /// A consumer on another GPU is refused, and the session goes on with a fresh pool of a new generation.
     #[test]
     fn a_consumer_on_another_gpu_is_refused_and_the_live_pool_stays() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2637,7 +2639,7 @@ mod session_tests {
     /// consumer's lists (`pick_v1_pair` alone would have accepted the pair).
     #[test]
     fn a_consumer_taking_another_format_is_refused() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2665,7 +2667,7 @@ mod session_tests {
     /// is said once.
     #[test]
     fn a_refused_consumer_is_backed_off_and_its_reason_said_once() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2684,7 +2686,7 @@ mod session_tests {
     /// A RETIRED for a generation the sink does not have is a broken consumer: the session ends it.
     #[test]
     fn a_retired_for_another_generation_ends_the_session() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2715,7 +2717,7 @@ mod session_tests {
     /// destroyed, and nothing waits for the consumer.
     #[test]
     fn the_game_s_exit_ends_the_session_without_waiting_for_the_consumer() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2763,7 +2765,7 @@ mod session_tests {
     /// pump makes a fresh generation and CONFIGs it.
     #[test]
     fn a_resize_retires_the_old_generation_and_a_pause_resumes_on_acknowledgement() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let first = fresh_pool(&device, &instance, physical, family, 1);
@@ -2825,7 +2827,7 @@ mod session_tests {
     /// frames would come before its own READY.
     #[test]
     fn a_ready_for_the_retired_generation_does_not_start_the_new_one() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2856,7 +2858,7 @@ mod session_tests {
     /// generation is live, and the next consumer gets that generation's CONFIG.
     #[test]
     fn a_peer_that_dies_holding_an_image_is_quarantined_and_the_next_peer_takes_its_place() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::new();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2895,7 +2897,7 @@ mod session_tests {
     /// A full socket: EAGAIN keeps every packet and its descriptors, and each goes out exactly once, in order.
     #[test]
     fn a_full_socket_holds_the_packets_and_their_descriptors_until_the_consumer_reads() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let mut peer = Peer::small();
         let path = peer.path();
         let mut session = make_session(&path, &device, &instance, physical, family, 1);
@@ -2954,7 +2956,7 @@ mod session_tests {
     /// retired generation that will never be released.
     #[test]
     fn a_lost_device_ends_the_sink_rather_than_waiting_for_it() {
-        let (_entry, instance, physical, device, family) = gpu();
+        let Some((_entry, instance, physical, device, family)) = gpu() else { return };
         let first = fresh_pool(&device, &instance, physical, family, 1);
         let mut session = Session::new("/nowhere/nf-sink.sock", "a".repeat(32), "b".repeat(32), first.clone(), {
             let (device, instance, physical) = (device.clone(), instance.clone(), physical);

@@ -3417,23 +3417,31 @@ mod tests {
                 // the chain where it is off, so the driver never sees it without the feature on.
                 let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
                 let feature = crate::preupscale::offload::present_id_feature(&instance, physical, &mut present_id_features);
-                // The finished-frame sink's pool: the timelines and the FD handles its images and semaphores need.
+                // The finished-frame sink's pool: the timelines and the FD handles its images and semaphores need. Only a
+                // sink's rig needs them: the others run on a driver without them too.
+                let sink = [ash::khr::timeline_semaphore::NAME, ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME];
+                let listed = instance.enumerate_device_extension_properties(physical).ok()?;
+                let sinks = sink.iter().all(|n| listed.iter().any(|e| e.extension_name_as_c_str() == Ok(n)));
+                if windowless && !sinks {
+                    return None;
+                }
                 let mut timelines = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
                 let mut make = |id: bool| {
                     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
-                    let mut exts = vec![
-                        ash::khr::swapchain::NAME.as_ptr(),
-                        ash::khr::timeline_semaphore::NAME.as_ptr(),
-                        ash::khr::external_memory_fd::NAME.as_ptr(),
-                        ash::khr::external_semaphore_fd::NAME.as_ptr(),
-                    ];
+                    let mut exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+                    if sinks {
+                        exts.extend(sink.iter().map(|n| n.as_ptr()));
+                    }
                     if import {
                         exts.push(crate::EXTERNAL_MEMORY_HOST_EXTENSION.as_ptr());
                     }
                     if id {
                         exts.push(ash::khr::present_id::NAME.as_ptr());
                     }
-                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts).push_next(&mut timelines);
+                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
+                    if sinks {
+                        info = info.push_next(&mut timelines);
+                    }
                     if id {
                         info = info.push_next(&mut present_id_features);
                     }

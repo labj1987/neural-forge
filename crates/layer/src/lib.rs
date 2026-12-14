@@ -16,6 +16,10 @@
 //! filter additionally excludes small overlays. See docs/HARDWARE_VALIDATION.md for
 //! presentation-validation failures still under review.
 
+// The layer lives inside the game: nothing in it ends the process. A test that did ended the whole test run with it, and
+// cargo counted that as a pass.
+#![deny(clippy::exit)]
+
 mod added_usage;
 mod breadcrumbs;
 mod capture;
