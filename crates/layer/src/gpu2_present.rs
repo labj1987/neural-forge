@@ -311,6 +311,13 @@ impl Ring {
         let r = self.lock();
         (r.shown, r.skipped)
     }
+
+    /// The game's presents, frames shown and skipped so far, in one lock: what the Status line's last second
+    /// takes its rates from.
+    pub(crate) fn tally(&self) -> (u64, u64, u64) {
+        let r = self.lock();
+        (r.presents, r.shown, r.skipped)
+    }
 }
 
 /// One of the game's images.
@@ -461,11 +468,86 @@ pub(crate) fn clear_trial_refusal(header: &neural_forge_protocol::ShmHeader) {
     }
 }
 
-/// The Status tab's line while the second GPU shows the frames (`ShmHeader::second_gpu_present_line`).
-pub(crate) fn showing_line(gpu: &str, shown: u64, skipped: u64, copy_ms: f64) -> String {
+/// The numbers behind the Status lines over the last second: what the game presented and the presenter showed
+/// between the last two lines (over `elapsed`), and the presenter's own time for them -- `work_us` from the upload
+/// to the present, with the model where it runs, `copy_us` over `copies` uploads, `wait_us` spent waiting without a finished frame to take, and
+/// `pool_full` frames the sink's pool could not take.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SecondStats {
+    pub elapsed: Duration,
+    pub presents: u64,
+    pub shown: u64,
+    pub work_us: u64,
+    pub copy_us: u64,
+    pub copies: u64,
+    pub wait_us: u64,
+    pub pool_full: u64,
+}
+
+impl SecondStats {
+    fn game_fps(&self) -> f64 {
+        self.presents as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
+    }
+
+    fn shown_fps(&self) -> f64 {
+        self.shown as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
+    }
+
+    /// Why the shown rate is clearly below the game's (under four fifths of it), in two or three words, from what
+    /// was measured in this second; `None` when no cause is clear.
+    fn reason(&self) -> Option<&'static str> {
+        let game = self.game_fps();
+        if game <= 0.0 || self.shown_fps() * 5.0 >= game * 4.0 {
+            return None;
+        }
+        if self.pool_full > 0 {
+            return Some("the viewer is slow");
+        }
+        if self.wait_us > self.work_us && u128::from(self.wait_us) * 10 >= self.elapsed.as_micros() {
+            return Some("waiting for the game's GPU");
+        }
+        if self.shown > 0 && self.work_us as f64 / self.shown as f64 >= 0.8 * 1_000_000.0 / game {
+            return Some("the second GPU is the limit");
+        }
+        None
+    }
+}
+
+/// The Status tab's line while the second GPU shows the frames (`ShmHeader::second_gpu_present_line`): the rates of
+/// the last second, not the totals since the start, and the reason when the shown rate is clearly below the game's.
+pub(crate) fn showing_line(gpu: &str, s: &SecondStats) -> String {
+    const HEAD: &str = "second GPU shows the frames: ";
+    let mut tail = format!("; game {:.0} fps, shown {:.0} fps", s.game_fps(), s.shown_fps());
+    if s.shown > 0 {
+        tail += &format!(", {:.1} ms a frame there", s.work_us as f64 / s.shown as f64 / 1000.0);
+        if s.copies > 0 {
+            tail += &format!(", copy {:.1} ms", s.copy_us as f64 / s.copies as f64 / 1000.0);
+        }
+        tail += &format!(", waiting {:.1} ms", s.wait_us as f64 / s.shown as f64 / 1000.0);
+        if let Some(why) = s.reason() {
+            tail += &format!(", {why}");
+        }
+    }
+    // The line must not be cut by the channel: the GPU name gives up the room the numbers and the reason take.
+    let room = (neural_forge_protocol::REASON_BYTES - 1).saturating_sub(HEAD.len() + tail.len());
+    let mut end = gpu.len().min(room);
+    while !gpu.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{HEAD}{}{tail}", &gpu[..end])
+}
+
+/// The Status line while a viewer receives the frames: the game's and the sent rates over the last second.
+pub(crate) fn viewer_line(s: &SecondStats) -> String {
+    let why = s.reason().map(|w| format!(", {w}")).unwrap_or_default();
+    format!("sent to the viewer: game {:.0} fps, sent {:.0} fps{why}", s.game_fps(), s.shown_fps())
+}
+
+/// The totals since the swapchain started, for the log line every 3600 shown frames (the Status line's rates cover
+/// the last second only, which says nothing after a loading screen for the log's reader).
+pub(crate) fn totals_line(gpu: &str, shown: u64, skipped: u64, copy_ms: f64) -> String {
     let total = shown + skipped;
     let pct = if total == 0 { 0.0 } else { skipped as f64 * 100.0 / total as f64 };
-    let gpu: String = gpu.chars().take(48).collect();
     format!("second GPU shows the frames: {gpu}; {shown} shown, {skipped} skipped ({pct:.0}%), copy {copy_ms:.1} ms")
 }
 
@@ -1030,6 +1112,12 @@ pub(crate) struct Shared {
     copies: AtomicU64,
     /// The last copy time published (µs).
     last_copy_us: AtomicU64,
+    /// The presenter's time (µs) from the upload to the present, since the last line.
+    work_us: AtomicU64,
+    /// The presenter's time (µs) without a finished frame to take, since the last line.
+    wait_us: AtomicU64,
+    /// Frames the sink's pool could not take, since the last line.
+    pool_full: AtomicU64,
     hdr: Mutex<Option<Metadata>>,
 }
 
@@ -1044,6 +1132,9 @@ impl Shared {
             copy_us: AtomicU64::new(0),
             copies: AtomicU64::new(0),
             last_copy_us: AtomicU64::new(0),
+            work_us: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            pool_full: AtomicU64::new(0),
             hdr: Mutex::new(None),
         }
     }
@@ -1371,7 +1462,7 @@ impl Virtual {
                     }
                 );
                 crate::logging::flush();
-                second.publish(&showing_line(&second.name, 0, 0, 0.0));
+                second.publish(&showing_line(&second.name, &SecondStats::default()));
                 Ok(handle)
             }
             Err(why) => {
@@ -1937,6 +2028,9 @@ unsafe fn present_loop(
     let mut said = Instant::now();
     let mut logged = 0u64;
     let mut presents = 0u64;
+    // The ring's (presents, shown, skipped) at the last line: the rates are the difference to it. A recreated swapchain
+    // carries the game's count on, so it does not start at 0.
+    let mut prev_ring = ring.tally();
     loop {
         // The sink's connection, driven here and never blocking: a consumer that is not there costs the game nothing.
         if second.sink_session().is_some() {
@@ -1971,12 +2065,25 @@ unsafe fn present_loop(
             }
         }
         if said.elapsed() >= Duration::from_secs(1) {
-            said = Instant::now();
+            let now = Instant::now();
+            let elapsed = now - said;
+            said = now;
             let (n, us) = (shared.copies.swap(0, Ordering::Relaxed), shared.copy_us.swap(0, Ordering::Relaxed));
             if let Some(mean) = us.checked_div(n) {
                 shared.last_copy_us.store(mean, Ordering::Relaxed);
             }
-            let (shown, skipped) = ring.counts();
+            let ring_now = ring.tally();
+            let stats = SecondStats {
+                elapsed,
+                presents: ring_now.0 - prev_ring.0,
+                shown: ring_now.1 - prev_ring.1,
+                work_us: shared.work_us.swap(0, Ordering::Relaxed),
+                copy_us: us,
+                copies: n,
+                wait_us: shared.wait_us.swap(0, Ordering::Relaxed),
+                pool_full: shared.pool_full.swap(0, Ordering::Relaxed),
+            };
+            prev_ring = ring_now;
             let copy_ms = shared.last_copy_us.load(Ordering::Relaxed) as f64 / 1000.0;
             if second.failed().is_none() {
                 // The sink's Status line: what the viewer got, or why nobody is getting anything -- never a claim
@@ -1985,22 +2092,22 @@ unsafe fn present_loop(
                     Some(session) => {
                         let g = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if g.ready() {
-                            let (delivered, dropped, _) = g.counts();
-                            format!("sent to the viewer: {delivered} sent, {dropped} dropped")
+                            viewer_line(&stats)
                         } else {
                             not_showing_line(g.reason().as_deref().unwrap_or("no viewer yet"))
                         }
                     }
-                    None => showing_line(&second.name, shown, skipped, copy_ms),
+                    None => showing_line(&second.name, &stats),
                 };
                 second.publish(&line);
-                if shown >= logged + 3600 {
-                    logged = shown;
-                    crate::log!("[present2] {line}");
+                if ring_now.1 >= logged + 3600 {
+                    logged = ring_now.1;
+                    crate::log!("[present2] {}", totals_line(&second.name, ring_now.1, ring_now.2, copy_ms));
                 }
             }
         }
         // SAFETY: take queries only Ready slots under the ring lock; claim cannot reset those fences meanwhile.
+        let tw = Instant::now();
         let frame = match ring.take(Duration::from_millis(100), |k| unsafe { game.get_fence_status(sources[k].1) }) {
             Ok(Take::Closed) => break,
             Ok(Take::Idle) => {
@@ -2030,9 +2137,14 @@ unsafe fn present_loop(
                     ring.close();
                     break;
                 }
+                // Time without a finished frame to take: the take's own wait and the fence wait above.
+                shared.wait_us.fetch_add(tw.elapsed().as_micros() as u64, Ordering::Relaxed);
                 continue;
             }
-            Ok(Take::Frame(f)) => f,
+            Ok(Take::Frame(f)) => {
+                shared.wait_us.fetch_add(tw.elapsed().as_micros() as u64, Ordering::Relaxed);
+                f
+            }
             Err(e) => {
                 let _ = crate::note_fence_wait(game.handle(), Err(e), "present2 copy");
                 shared.fail(second, format!("the game's GPU did not finish copying a frame out ({e:?})"));
@@ -2069,6 +2181,7 @@ unsafe fn present_loop(
             Some(pool) => match pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acquire() {
                 Ok(Some(i)) => i,
                 Ok(None) => {
+                    shared.pool_full.fetch_add(1, Ordering::Relaxed);
                     ring.done(k, false);
                     continue;
                 }
@@ -2179,6 +2292,8 @@ unsafe fn present_loop(
         };
         match shown {
             Ok(suboptimal) => {
+                // From the upload to the present, without the waits above: the second GPU's share of the frame.
+                shared.work_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 ring.done(k, true);
                 if suboptimal {
                     shared.note(vk::Result::SUBOPTIMAL_KHR);
@@ -2789,13 +2904,85 @@ mod tests {
     #[test]
     fn the_status_lines_fit_the_channel() {
         let long = "NVIDIA GeForce RTX 5080 (10de:2c02) at 0000:05:00.0, driver 620.70.06, a very long description indeed";
-        let line = showing_line(long, 123_456_789, 98_765_432, 123.4);
-        assert!(line.starts_with("second GPU shows the frames: NVIDIA GeForce RTX 5080"), "{line}");
-        assert!(line.contains("98765432 skipped (44%)") && line.ends_with("copy 123.4 ms"), "{line}");
+        let line = showing_line(
+            long,
+            &SecondStats {
+                elapsed: Duration::from_secs(1),
+                presents: 4_000_000_000,
+                shown: 1,
+                work_us: u64::MAX,
+                copy_us: u64::MAX,
+                copies: 1,
+                wait_us: u64::MAX,
+                pool_full: u64::MAX,
+            },
+        );
+        // The GPU name gives up the room the big numbers take, and the line still fits the channel uncut.
+        assert!(line.starts_with("second GPU shows the frames: N"), "{line}");
+        assert!(line.contains("game 4000000000 fps") && line.ends_with("the viewer is slow"), "{line}");
         assert!(line.len() < neural_forge_protocol::REASON_BYTES, "{}", line.len());
-        assert_eq!(showing_line("X", 0, 0, 0.0), "second GPU shows the frames: X; 0 shown, 0 skipped (0%), copy 0.0 ms");
+        assert_eq!(showing_line("X", &SecondStats::default()), "second GPU shows the frames: X; game 0 fps, shown 0 fps");
         let not = not_showing_line(&"why ".repeat(100));
         assert!(not.starts_with("second GPU does not show the frames: why") && not.len() < neural_forge_protocol::REASON_BYTES);
+    }
+
+    /// The rates the Status line reports over the last second, from given counters and duration (no sleeping): the
+    /// issue's own example, the reason for each measured cause, none when the shown rate keeps up, and no nonsense
+    /// in a second without frames.
+    #[test]
+    fn the_showing_line_gives_the_last_second_s_rates() {
+        let base = SecondStats {
+            elapsed: Duration::from_secs(1),
+            presents: 55,
+            shown: 26,
+            work_us: 26 * 33_000,
+            copy_us: 26 * 1_300,
+            copies: 26,
+            wait_us: 26 * 2_100,
+            pool_full: 0,
+        };
+        assert_eq!(
+            showing_line("RTX 5080", &base),
+            "second GPU shows the frames: RTX 5080; game 55 fps, shown 26 fps, 33.0 ms a frame there, copy 1.3 ms, waiting 2.1 ms, the second GPU is the limit"
+        );
+        // The shown rate within four fifths of the game's: no cause is clear, nothing is added.
+        let keeping_up = SecondStats { shown: 50, wait_us: 50 * 2_100, ..base };
+        assert_eq!(
+            showing_line("RTX 5080", &keeping_up),
+            "second GPU shows the frames: RTX 5080; game 55 fps, shown 50 fps, 17.2 ms a frame there, copy 1.3 ms, waiting 2.1 ms"
+        );
+        // The presenter spent more time without a finished frame than working, and at least a tenth of the second.
+        let starved = SecondStats { work_us: 500_000, wait_us: 600_000, ..base };
+        assert!(showing_line("RTX 5080", &starved).ends_with("waiting for the game's GPU"));
+        // Less than a tenth of the second is no cause, even where the work was shorter still.
+        let short = SecondStats { work_us: 10_000, wait_us: 90_000, ..base };
+        assert_eq!(short.reason(), None);
+        // The sink's pool was full: the viewer is the limit, whatever the times say.
+        let slow_viewer = SecondStats { pool_full: 3, ..starved };
+        assert!(showing_line("RTX 5080", &slow_viewer).ends_with("the viewer is slow"));
+        // Rates over less than a second: the counters are that second's, over its own duration.
+        let half = SecondStats { elapsed: Duration::from_millis(500), presents: 28, shown: 13, ..SecondStats::default() };
+        assert!(showing_line("X", &half).starts_with("second GPU shows the frames: X; game 56 fps, shown 26 fps"), "{}", showing_line("X", &half));
+        // A second without frames: zeros, no NaN, no division by zero, and no per-frame figures.
+        let empty = SecondStats { elapsed: Duration::from_secs(1), ..SecondStats::default() };
+        let line = showing_line("X", &empty);
+        assert_eq!(line, "second GPU shows the frames: X; game 0 fps, shown 0 fps");
+        assert!(!line.contains("nan") && !line.contains("inf"), "{line}");
+        // The totals for the log line, unchanged in style.
+        assert_eq!(
+            totals_line("RTX 5080", 98_765_432, 123_456_789 - 98_765_432, 123.4),
+            "second GPU shows the frames: RTX 5080; 98765432 shown, 24691357 skipped (20%), copy 123.4 ms"
+        );
+    }
+
+    #[test]
+    fn the_viewer_line_gives_the_last_second_s_rates() {
+        let base = SecondStats { elapsed: Duration::from_secs(1), presents: 55, shown: 50, ..SecondStats::default() };
+        assert_eq!(viewer_line(&base), "sent to the viewer: game 55 fps, sent 50 fps");
+        assert_eq!(viewer_line(&SecondStats { shown: 26, pool_full: 29, ..base }), "sent to the viewer: game 55 fps, sent 26 fps, the viewer is slow");
+        let none = viewer_line(&SecondStats::default());
+        assert_eq!(none, "sent to the viewer: game 0 fps, sent 0 fps");
+        assert!(!none.contains("nan") && !none.contains("inf"), "{none}");
     }
 
     /// The commands newer than the framework answer for the layer's swapchain themselves and forward any other.

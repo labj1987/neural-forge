@@ -18,6 +18,8 @@ first shipped them; their phase is kept as a subheading.
   test when you change where the model runs, the DLSS quality or the resolution, instead of keeping the first answer
   until the game restarts. It remembers each answer and tests at most four times per game. Thanks to the-cave-dweller
   for the report (#63).
+- When the second GPU shows the frames, the Status tab now says how many frames a second the game makes, how many you
+  see, and what holds it back if you see clearly fewer (#63).
 
 ## 4.7.1 — 2026-12-13
 

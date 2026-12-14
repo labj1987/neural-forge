@@ -622,9 +622,13 @@ others are skipped: the game keeps its frame rate, and what you see has the seco
 later than on one GPU, by the copy and the model's time. The game's V-Sync no longer limits the game (the second
 GPU's swapchain has the game's present mode, but the game is not held to it): use the game's frame limiter. Reflex's
 sleep and latency statistics do nothing in this mode, and Frame Generation's frames are handed over like any other.
-The Status tab's **Second GPU's present** row says "second GPU shows the frames: <GPU>; N shown, M skipped (P%), copy
-X ms" (the copy is one frame's way from the game's GPU into the second GPU), or "second GPU does not show the frames:
-<why>". When the second GPU cannot present to the game's window (the desktop draws the window on the other card: step
+The Status tab's **Second GPU's present** row says "second GPU shows the frames: <GPU>; game G fps, shown S fps, T ms
+a frame there, copy C ms, waiting W ms" over the last second: the game's frame rate and the rate you see, the second
+GPU's time per shown frame (the model's where it runs), the copy in it (one frame's way from the game's GPU into the second GPU), and the time the second GPU spent
+waiting for the game's frame. When what you see is clearly below the game's rate and the cause is known, two or
+three words say why ("the second GPU is the limit", "waiting for the game's GPU" or "the viewer is slow"). With a viewer
+program it says "sent to the viewer: game G fps, sent S fps", or "second GPU does not
+show the frames: <why>". When the second GPU cannot present to the game's window (the desktop draws the window on the other card: step
 1), does not offer the
 game's format, or anything fails while it runs, the game gets its usual swapchain and the frames come back to the
 game's GPU as described below; after a failure while it ran, the mode stays off until the game restarts.

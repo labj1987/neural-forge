@@ -88,7 +88,11 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
 
 - `second_gpu_present` (0/1, GUI: Model tab, "Second GPU shows the frame"), with `NEURAL_FORGE_OFFLOAD_GPU` and
   every pass at Placement "Finished frame".
-- Status: "second GPU shows the frames: <GPU>; N shown, M skipped (P%), copy X ms" or why not.
+- Status: "second GPU shows the frames: <GPU>; game G fps, shown S fps, T ms a frame there, copy C ms, waiting W ms"
+  over the last second (and, when the shown rate is clearly below the game's and the cause is measured, two or three words:
+  "the viewer is slow", "waiting for the game's GPU" or "the second GPU is the limit"), or why not. The totals since the
+  swapchain started go to the log line every 3600 shown frames. With a viewer: "sent to the viewer: game G fps, sent
+  S fps" and the same reasons.
 
 ## Tests (lavapipe)
 
