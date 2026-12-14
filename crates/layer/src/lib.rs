@@ -25,6 +25,7 @@ mod dump;
 mod entry_points;
 #[cfg(target_arch = "x86_64")]
 mod gpu2_present;
+mod gpu2_sink;
 mod gpu_timer;
 mod hdr_present;
 mod hdr_verdict;

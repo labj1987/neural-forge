@@ -533,6 +533,51 @@ pub(crate) unsafe fn present_id_feature(instance: &ash::Instance, physical: vk::
     features.present_id == vk::TRUE
 }
 
+/// The finished-frame sink's device additions (`docs/FINISHED_FRAME_CONSUMER_DESIGN.md`, slice 2): the export
+/// extensions and the timelineSemaphore feature, only when the sink asked for them and the GPU has all of it. With
+/// `sink` false nothing is added and the device is exactly as before; when the sink asked and something is missing,
+/// the reason names it, so the caller can log why the sink stays off. The feature comes as its own struct chained in
+/// front of the others, which the base create info never has (it chains neither `VkPhysicalDeviceVulkan12Features`
+/// nor this), so there is no clash.
+///
+/// # Safety
+/// `instance` is live and `physical` is its.
+pub(crate) unsafe fn sink_additions(instance: &ash::Instance, physical: vk::PhysicalDevice, offers: impl Fn(&CStr) -> bool, sink: bool) -> SinkAdditions {
+    if !sink {
+        return SinkAdditions::NotAsked;
+    }
+    for (name, why) in [
+        (ash::khr::external_memory_fd::NAME, "VK_EXT_external_memory_fd is not offered"),
+        (ash::khr::external_semaphore_fd::NAME, "VK_EXT_external_semaphore_fd is not offered"),
+        (ash::khr::timeline_semaphore::NAME, "VK_KHR_timeline_semaphore is not offered"),
+    ] {
+        if !offers(name) {
+            return SinkAdditions::Missing(why);
+        }
+    }
+    let mut features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+    let mut info = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
+    // SAFETY: as the contract; `info` chains `features`.
+    unsafe { instance.get_physical_device_features2(physical, &mut info) };
+    if features.timeline_semaphore != vk::TRUE {
+        return SinkAdditions::Missing("the timelineSemaphore feature is off");
+    }
+    SinkAdditions::Have(
+        vec![ash::khr::external_memory_fd::NAME.as_ptr(), ash::khr::external_semaphore_fd::NAME.as_ptr(), ash::khr::timeline_semaphore::NAME.as_ptr()],
+        features,
+    )
+}
+
+/// What [`sink_additions`] answers: "not asked" is separate from "asked but missing", whose reason the caller logs.
+pub(crate) enum SinkAdditions {
+    /// The sink did not ask: the device is exactly as before.
+    NotAsked,
+    /// The sink asked and something is missing: the reason names it.
+    Missing(&'static str),
+    /// The sink asked and the GPU has all of it: the extensions to enable and the feature to chain.
+    Have(Vec<*const c_char>, vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>),
+}
+
 impl Offload {
     /// Makes the device `choice` names on the game's instance (`game`: the setup of the game's device being made from
     /// `game_info`). Called inside the game's `vkCreateDevice` ([`make_for`]): the loader's device callback needs the
@@ -541,7 +586,7 @@ impl Offload {
     /// # Safety
     /// `instance` is the game's (the next layer's dispatch), live for the call; `game_info` is the game's request, its
     /// chain the loader's.
-    unsafe fn create(instance: &ash::Instance, game: Setup, game_info: &vk::DeviceCreateInfo, choice: &Choice) -> Result<Self, String> {
+    unsafe fn create(instance: &ash::Instance, game: Setup, game_info: &vk::DeviceCreateInfo, choice: &Choice, sink: bool) -> Result<Self, String> {
         let callbacks = callbacks(game.instance).ok_or("the loader gave this instance no device callback (a Vulkan loader older than 1.2.x)")?;
         let layer_gipa = own_gipa().ok_or("the layer could not find its own vkGetInstanceProcAddr")?;
         // SAFETY: the game's live instance.
@@ -612,10 +657,25 @@ impl Offload {
                 names.push(ash::khr::present_id::NAME.as_ptr());
             }
         }
+        // The sink's export extensions and timeline feature, only when the sink asked for them and the GPU has them.
+        let mut sink_features = match sink_additions(instance, physical, offers, sink) {
+            SinkAdditions::NotAsked => None,
+            SinkAdditions::Missing(why) => {
+                crate::log!("[offload] the finished-frame sink stays off: {why}");
+                None
+            }
+            SinkAdditions::Have(extra, feats) => {
+                names.extend(extra.iter().copied());
+                Some((extra, feats))
+            }
+        };
         // Our feature is chained in front: `device_extend` copies the chain it is given into the one it returns, and
         // where the network does not run the create info goes as it is.
         let mut base = vk::DeviceCreateInfo::default().queue_create_infos(&queue).enabled_extension_names(&names);
-        if present_id {
+        if let Some((_, feats)) = &mut sink_features {
+            feats.p_next = if present_id { std::ptr::from_ref(&present_id_features).cast::<std::ffi::c_void>().cast_mut() } else { std::ptr::null_mut() };
+            base.p_next = std::ptr::from_ref(feats).cast::<std::ffi::c_void>();
+        } else if present_id {
             base.p_next = std::ptr::from_ref(&present_id_features).cast();
         }
         // The network's extensions and features on top (they outlive the call).
@@ -853,7 +913,7 @@ pub(crate) unsafe fn make_for(instance: &ash::Instance, game: Setup, device: vk:
         return;
     }
     // SAFETY: as the contract.
-    let made = unsafe { Offload::create(instance, game, info, &choice) };
+    let made = unsafe { Offload::create(instance, game, info, &choice, false) };
     if let Err(why) = &made {
         crate::log!("[offload] the model stays on the game's GPU: {why}");
         crate::logging::flush();
