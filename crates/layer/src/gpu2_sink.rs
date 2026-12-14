@@ -7,6 +7,7 @@
 use ash::vk;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Mutex;
 
 /// The images of a pool: CONFIG's `image_count` and the three IMAGE packets.
 pub const IMAGES: usize = 3;
@@ -188,6 +189,8 @@ pub struct Pool {
     slots: Slots,
     retired: bool,
     destroyed: bool,
+    /// The frame of the last finish that ran ([`Pool::last`]).
+    last_finished: Mutex<Option<FrameInfo>>,
     /// Test seam: which driver step fails next (1: end, 2: reset, 3: submit in `finish`; 4: the released
     /// timeline counter read; 5: a fence status read), so the failure path runs on the real device.
     #[cfg(test)]
@@ -256,10 +259,10 @@ impl Pool {
     }
 
     /// The same pool where the GPU cannot export timelines: for the lavapipe test runs (their GPU answers
-    /// the OPAQUE_FD timeline query with export=false).
-    #[cfg(test)]
+    /// the OPAQUE_FD timeline query with export=false), and for the presenter's sink target while the sink's
+    /// consumer is in the same process as the pool.
     #[allow(clippy::too_many_arguments)]
-    fn new_without_export(
+    pub(crate) fn new_without_export(
         device: &ash::Device,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
@@ -416,6 +419,7 @@ impl Pool {
             slots: Slots::new(),
             retired: false,
             destroyed: false,
+            last_finished: Mutex::new(None),
             #[cfg(test)]
             fail_step: None,
         })
@@ -470,9 +474,26 @@ impl Pool {
         Ok((export(self.ready)?, export(self.released)?))
     }
 
+    /// The frame of the last [`Pool::finish`] that ran, for the presenter's tests and the sink's diagnostics.
+    pub fn last(&self) -> Option<FrameInfo> {
+        *self.last_finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Which driver step fails next (the test seam's numbers, see [`Pool::fail_step`]).
+    #[cfg(test)]
+    pub(crate) fn set_fail_step(&mut self, step: Option<u8>) {
+        self.fail_step = step;
+    }
+
     /// The queue the pool submits on.
     pub fn queue(&self) -> vk::Queue {
         self.queue
+    }
+
+    /// The pool's three images, in index order: what a present's `pImageIndices` refers to, and what the
+    /// caller copies its frame into ([`Pool::reacquire_barrier`]).
+    pub fn images(&self) -> [vk::Image; IMAGES] {
+        self.images
     }
 
     /// The released timeline (the consumer's; polled, never GPU-waited and never signalled here).
@@ -583,7 +604,9 @@ impl Pool {
         // Only a submitted frame moves the machine: nothing submitted leaves the sequence and the slot
         // where the failed finish found them.
         let sequence = self.slots.finish(index);
-        Ok(FrameInfo { index: index as u32, source_present, sequence, ready_value: sequence, release_value: sequence })
+        let info = FrameInfo { index: index as u32, source_present, sequence, ready_value: sequence, release_value: sequence };
+        *self.last_finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+        Ok(info)
     }
 
     /// "Acquired, then processing failed or was cancelled" (the caller says its own work on the image is
@@ -669,6 +692,7 @@ mod tests {
     use super::*;
     use crate::composition::gpu::test_device;
     use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::time::{Duration, Instant};
 
     const EXTENT: vk::Extent2D = vk::Extent2D { width: 64, height: 48 };
     const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
@@ -1001,6 +1025,98 @@ mod tests {
             device.reset_fences(&fences).unwrap();
             let submits = [submit];
             device.queue_submit(pool.queue(), &submits, consumer_fence).unwrap();
+            device.wait_for_fences(&[consumer_fence], true, u64::MAX).unwrap();
+        }
+        pool.retire();
+        while !pool.fence_done(0).unwrap() {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.reclaim(), Ok(()));
+        // SAFETY: nothing of the test is in use.
+        unsafe {
+            device.destroy_fence(consumer_fence, None);
+            device.destroy_command_pool(cp, None);
+        };
+    }
+
+    /// The frame is ready for the consumer only once the waits its delivery was given have gone by: the pool's
+    /// submit carries them, so nothing of the frame is visible before them. The waits are named on a timeline the
+    /// consumer signals on another queue of the same family, so the pool's submit really has to wait for it.
+    #[test]
+    fn the_finished_frame_is_ready_only_after_the_waits_it_was_given() {
+        let Some((_e, instance, physical, _device, family)) = sink_device() else { return };
+        // The consumer's own queue, beside the pool's: a wait on a value only a later submit signals would
+        // otherwise wait for itself.
+        let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let count = queues.get(family as usize).map_or(0, |q| q.queue_count);
+        if count < 2 {
+            eprintln!("SKIP the waits test: family {family} offers {count} queue(s)");
+            return;
+        }
+        // Its own device of the same family with two queues: `sink_device`'s asks for one.
+        let (device, consumer_queue) = unsafe {
+            let names = [
+                ash::khr::external_memory_fd::NAME.as_ptr(),
+                ash::khr::external_semaphore_fd::NAME.as_ptr(),
+                ash::khr::timeline_semaphore::NAME.as_ptr(),
+                ash::khr::swapchain::NAME.as_ptr(),
+            ];
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
+            let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
+            let device = instance.create_device(physical, &info, None).expect("a device with two queues");
+            let queue = device.get_device_queue(family, 1);
+            (device, queue)
+        };
+        let mut pool =
+            Pool::new_without_export(&device, &instance, physical, family, unsafe { device.get_device_queue(family, 0) }, EXTENT, FORMAT, 7, 64 << 20).unwrap();
+        let cp = unsafe {
+            device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .unwrap()
+        };
+        let commands = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2),
+            )
+        }
+        .unwrap();
+        assert_eq!(pool.acquire().unwrap(), Some(0));
+        let command = commands[0];
+        // SAFETY: fresh buffer, valid begin info.
+        unsafe { device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap() };
+        // The writer of the frame has not signed `released` past 5 yet, so the frame must not be ready.
+        let released = pool.released();
+        let waits = [(released, 5u64)];
+        let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &waits, 1).expect("the frame is delivered");
+        assert_eq!(info.sequence, 1);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(200) {
+            if pool.fence_done(0).unwrap() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!pool.fence_done(0).unwrap(), "the frame is ready before its waits went by");
+        // The consumer signals the timeline the frame waits on, on its own queue: now the frame is ready.
+        let consumer_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+        let command = commands[1];
+        // SAFETY: fresh buffer; the release is waited for below.
+        unsafe {
+            device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap();
+            device.end_command_buffer(command).unwrap();
+            let signals = [5u64];
+            let signaled = [released];
+            let command_buffers = [command];
+            let mut values = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
+            let mut submit = vk::SubmitInfo::default().command_buffers(&command_buffers).signal_semaphores(&signaled);
+            submit = submit.push_next(&mut values);
+            let submits = [submit];
+            device.reset_fences(&[consumer_fence]).unwrap();
+            device.queue_submit(consumer_queue, &submits, consumer_fence).unwrap();
             device.wait_for_fences(&[consumer_fence], true, u64::MAX).unwrap();
         }
         pool.retire();

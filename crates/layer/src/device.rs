@@ -165,6 +165,11 @@ pub struct NeuralForgeDeviceInfo {
     /// of its own here. `None` where the layer has no queue of its own.
     #[cfg(target_arch = "x86_64")]
     gpu2_signal: Option<crate::gpu2_present::Signal>,
+    /// The command pool and buffer the finished-frame sink's delivery records into (`gpu2_pool_finish`): made once,
+    /// reused by the presenter thread alone, and freed with the record (its buffer is submitted every frame, so it
+    /// cannot be freed while a delivery is pending).
+    #[cfg(target_arch = "x86_64")]
+    sink_cmd: Mutex<Option<(vk::CommandPool, vk::CommandBuffer)>>,
     device: Arc<ash::Device>,
     /// `None` only in the hypothetical case `create_device_info`'s own doc comment
     /// notes (a device created against an instance from before this layer loaded,
@@ -1871,6 +1876,8 @@ impl NeuralForgeDeviceInfo {
             _loader_data: loader_data,
             #[cfg(target_arch = "x86_64")]
             gpu2_signal,
+            #[cfg(target_arch = "x86_64")]
+            sink_cmd: Mutex::new(None),
             device,
             instance,
             surface_caps: surface.caps,
@@ -2445,6 +2452,12 @@ impl crate::gpu2_present::Shower for HostShower {
         }
     }
 
+    unsafe fn create_pool(&self, _pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, handle: vk::SwapchainKHR, info: &vk::SwapchainCreateInfoKHR) {
+        // The images are the pool's, admitted like a swapchain's so the finished-frame path works on them; the
+        // driver has no swapchain of its own behind `handle`.
+        self.info.gpu2_register_pool(handle, &_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).images(), info);
+    }
+
     unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR) -> vk::Result {
         match self.info.queue_present_khr(queue, info) {
             LayerResult::Handled(Ok(())) => vk::Result::SUCCESS,
@@ -2454,21 +2467,168 @@ impl crate::gpu2_present::Shower for HostShower {
     }
 
     unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR) {
+        if crate::gpu2_present::is_pool(swapchain) {
+            self.info.gpu2_unregister_pool(swapchain);
+            return;
+        }
         let _ = self.info.destroy_swapchain_khr(swapchain, None);
     }
 
     unsafe fn set_hdr_metadata(&self, swapchain: vk::SwapchainKHR, metadata: &vk::HdrMetadataEXT) {
-        // The record notes it for the HDR verdict; the call itself is forwarded here.
+        // The record notes it for the HDR verdict; the call itself is forwarded here, and only for a real
+        // swapchain (the sink's pool handle is the layer's own).
         let _ = self.info.set_hdr_metadata_ext(&[swapchain], std::slice::from_ref(metadata));
+        if crate::gpu2_present::is_pool(swapchain) {
+            return;
+        }
         if let Some(hdr) = &self.hdr {
             // SAFETY: the real swapchain, the presenter's alone.
             unsafe { hdr.set_hdr_metadata(&[swapchain], std::slice::from_ref(metadata)) };
         }
     }
+
+    unsafe fn free_delivery_commands(&self, device: &ash::Device) {
+        self.info.gpu2_free_delivery_commands(device);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 impl NeuralForgeDeviceInfo {
+    /// Admits the finished-frame sink's pool images under `handle` (the layer's own swapchain handle for the pool):
+    /// what `create_swapchain_khr` does for a real swapchain, less the driver (there is no swapchain behind it) and
+    /// the surface (there is no window).
+    fn gpu2_register_pool(&self, handle: vk::SwapchainKHR, images: &[vk::Image], info: &vk::SwapchainCreateInfoKHR) {
+        let state = swapchain::SwapchainState {
+            format: info.image_format,
+            color_space: info.image_color_space,
+            width: info.image_extent.width,
+            height: info.image_extent.height,
+            hdr_kind: swapchain::detect_hdr_kind(info.image_format, info.image_color_space),
+            pass_through: false,
+            image_usage: crate::gpu2_sink::USAGE,
+            images: images.to_vec(),
+            hdr: crate::hdr_verdict::Facts::new(info.image_format, info.image_color_space, crate::hdr_verdict::Surface::Unknown),
+            hdr_text: String::new(),
+        };
+        let mut layer_state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).swapchain_images.extend(state.images.iter().copied());
+        layer_state.swapchains.insert(handle, state);
+        crate::log!(
+            "[present2] the sink's pool is admitted as swapchain {handle:?}: {} images of {}x{}",
+            layer_state.swapchains.get(&handle).map_or(0, |s| s.images.len()),
+            info.image_extent.width,
+            info.image_extent.height
+        );
+        crate::logging::flush();
+    }
+
+    /// Forgets the sink's pool admitted under `handle` (its images leave the tracker with it).
+    fn gpu2_unregister_pool(&self, handle: vk::SwapchainKHR) {
+        crate::gpu2_present::unregister_pool(handle);
+        let mut layer_state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = layer_state.swapchains.remove(&handle) {
+            self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).swapchain_images.retain(|i| !state.images.contains(i));
+        }
+    }
+
+    /// The waits a present of `present_info` waits on: the application's own where the layer submitted no relay (its
+    /// batch already waited on them and its semaphore stands in for them), then the relay's, `capture::run`'s, the
+    /// series' and the sharpening's. One list for the driver's present and for the sink's `Pool::finish`.
+    fn combined_waits(
+        &self,
+        present_info: &vk::PresentInfoKHR,
+        relay_semaphore: Option<vk::Semaphore>,
+        wait_semaphore: Option<vk::Semaphore>,
+        series_wait: Option<vk::Semaphore>,
+        sharpened: Option<vk::Semaphore>,
+    ) -> Vec<vk::Semaphore> {
+        let mut combined: Vec<vk::Semaphore> = Vec::with_capacity(present_info.wait_semaphore_count as usize + 3);
+        match relay_semaphore {
+            Some(relay) => combined.push(relay),
+            None if present_info.wait_semaphore_count > 0 && !present_info.p_wait_semaphores.is_null() => {
+                // SAFETY: `p_wait_semaphores` is a valid slice of `wait_semaphore_count` elements per
+                // `present_info`'s own contract, valid for this call's duration.
+                combined.extend_from_slice(unsafe { std::slice::from_raw_parts(present_info.p_wait_semaphores, present_info.wait_semaphore_count as usize) });
+            }
+            None => {}
+        }
+        combined.extend(wait_semaphore);
+        combined.extend(series_wait);
+        combined.extend(sharpened);
+        combined
+    }
+
+    /// The finished frame's delivery to the finished-frame sink's pool, where `vkQueuePresentKHR` would go: the pool
+    /// records the image's release, ends this command buffer and submits it with `waits` (consumed once) and its
+    /// ready signal, so the frame is ready for the consumer only after everything above wrote it. `number` is the
+    /// game's present number of the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu2_pool_finish(&self, queue: vk::Queue, swapchain: vk::SwapchainKHR, index: u32, waits: &[vk::Semaphore], number: u64) -> vk::Result {
+        let Some(pool) = crate::gpu2_present::pool(swapchain) else {
+            return vk::Result::ERROR_UNKNOWN;
+        };
+        // One present's worth of command buffer, on the family the queue was seen with: made once and reused, because
+        // a pool cannot be freed while the buffer recorded from it is still pending.
+        let family = self.queue_family(queue).unwrap_or(0);
+        let mut kept = self.sink_cmd.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, cmd) = match *kept {
+            Some(pair) => pair,
+            None => {
+                let made = (|| -> ash::prelude::VkResult<(vk::CommandPool, vk::CommandBuffer)> {
+                    // SAFETY: the device is live and `family` is one of its queue families.
+                    // Resettable, so the one buffer recorded from it can be recorded again by the next delivery.
+                    let cp = unsafe {
+                        self.device.create_command_pool(
+                            &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                            None,
+                        )
+                    }?;
+                    let alloc = vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+                    // SAFETY: `cp` was just made and `alloc` names one buffer of it.
+                    let cmds = unsafe { crate::loader_data::allocate_commands(&self.device, &alloc) }?;
+                    Ok((cp, cmds[0]))
+                })();
+                match made {
+                    Ok(pair) => *kept = Some(pair),
+                    Err(e) => return e,
+                }
+                kept.unwrap()
+            }
+        };
+        // SAFETY: `cmd` is from `cp` of this device, recorded by the presenter thread alone.
+        if let Err(e) =
+            unsafe { self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }
+        {
+            return e;
+        }
+        let values: Vec<(vk::Semaphore, u64)> = waits.iter().map(|&w| (w, 0)).collect();
+        let finished =
+            pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish(index as usize, vk::ImageLayout::PRESENT_SRC_KHR, cmd, &values, number);
+        drop(kept);
+        let info = match finished {
+            Ok(info) => info,
+            Err(why) => {
+                crate::log!("[present2] the sink did not take the frame: {why}");
+                return vk::Result::ERROR_UNKNOWN;
+            }
+        };
+        crate::log!("[present2] the sink took frame {} of game present {number} (ready value {})", info.index, info.ready_value);
+        vk::Result::SUCCESS
+    }
+
+    /// Gives back the sink's delivery command pool and buffer, once nothing is recorded into them.
+    ///
+    /// # Safety
+    /// `device` is this record's device and no delivery is pending on it.
+    unsafe fn gpu2_free_delivery_commands(&self, device: &ash::Device) {
+        let mut kept = self.sink_cmd.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((pool, _)) = *kept {
+            // SAFETY: `pool` is this device's and its one buffer was submitted and finished.
+            unsafe { device.destroy_command_pool(pool, None) };
+            *kept = None;
+        }
+    }
+
     /// Whether the second GPU is to show this swapchain itself, and with what: `Err(None)` when it is not asked for,
     /// `Err(Some(why))` when it is asked for and cannot be.
     fn gpu2_wanted(&self, info: &vk::SwapchainCreateInfoKHR) -> Result<Option<&'static neural_forge_protocol::ShmHeader>, Option<String>> {
@@ -2530,6 +2690,13 @@ impl NeuralForgeDeviceInfo {
             return say("the game's instance is unknown".into());
         }
         Ok(Some(header))
+    }
+
+    /// The shower of this record: the finished-frame path on its device, driven as a game's loader would drive it.
+    // Only the rig's sink test calls it until slice 4 reads the environment and hands the sink to a real second GPU.
+    #[allow(dead_code)]
+    pub(crate) fn into_shower(self) -> Box<dyn crate::gpu2_present::Shower> {
+        Box::new(HostShower { info: self, hdr: None })
     }
 
     /// The second GPU's side for this device: the one there is, or made now from the device `preupscale::offload` made.
@@ -2604,6 +2771,7 @@ impl NeuralForgeDeviceInfo {
             off.name.clone(),
             off.import,
             off.present_id,
+            false,
             header,
         ));
         crate::log!("[present2] {} is set up to show the game's frames itself (queue family {family}); the network runs there on the finished frame", off.name);
@@ -5186,26 +5354,28 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
 
         // SAFETY: `present_info` is valid for the duration of this call; `next_present`
         // was resolved from the next layer/driver's own proc-addr table.
-        let result = if relay_semaphore.is_some() || wait_semaphore.is_some() || series_wait.is_some() || sharpened.is_some() {
+        // The finished-frame sink: this present names one of the layer's pool handles, so the delivery is
+        // `Pool::finish` with the final combined wait list below and the game's present number, and the driver's
+        // present is never called.
+        // SAFETY: `p_swapchains` names `swapchain_count` swapchains for the duration of this call.
+        let sink =
+            present_info.swapchain_count == 1 && !present_info.p_swapchains.is_null() && crate::gpu2_present::is_pool(unsafe { *present_info.p_swapchains });
+        let result = if sink {
+            // The final wait list of the frame, consumed once by the pool's submit; the image is left where the
+            // processing left it (`PRESENT_SRC_KHR`, as a present would want it).
+            let combined = self.combined_waits(present_info, relay_semaphore, wait_semaphore, series_wait, sharpened);
+            // SAFETY: `p_image_indices` names the swapchain for this call, and `info`'s chain is the presenter's.
+            let (index, number) = unsafe {
+                let index = if present_info.p_image_indices.is_null() { 0 } else { *present_info.p_image_indices };
+                (index, crate::gpu2_present::sink_frame(present_info))
+            };
+            self.gpu2_pool_finish(queue, unsafe { *present_info.p_swapchains }, index, &combined, number)
+        } else if relay_semaphore.is_some() || wait_semaphore.is_some() || series_wait.is_some() || sharpened.is_some() {
             // Never drop a dependency the application had: either its own wait
             // semaphores go through unchanged (the layer did no relay), or the relay
             // batch already waited on them and its semaphore stands in for them.
             // `capture::run`'s own compute work is an *additional* dependency.
-            let mut combined: Vec<vk::Semaphore> = Vec::with_capacity(present_info.wait_semaphore_count as usize + 3);
-            match relay_semaphore {
-                Some(relay) => combined.push(relay),
-                None if present_info.wait_semaphore_count > 0 && !present_info.p_wait_semaphores.is_null() => {
-                    // SAFETY: `p_wait_semaphores` is a valid slice of `wait_semaphore_count`
-                    // elements per `present_info`'s own contract, valid for this call's
-                    // duration.
-                    combined
-                        .extend_from_slice(unsafe { std::slice::from_raw_parts(present_info.p_wait_semaphores, present_info.wait_semaphore_count as usize) });
-                }
-                None => {}
-            }
-            combined.extend(wait_semaphore);
-            combined.extend(series_wait);
-            combined.extend(sharpened);
+            let combined = self.combined_waits(present_info, relay_semaphore, wait_semaphore, series_wait, sharpened);
             // Copies every other field (`p_next`, `swapchain_count`, `p_swapchains`,
             // `p_image_indices`, `p_results`) unchanged from the app's own
             // `present_info` -- only the wait-semaphore list is actually different.

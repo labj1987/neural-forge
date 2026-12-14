@@ -98,6 +98,8 @@ struct RingInner {
     next: u64,
     /// The game's presents counted so far (`Ring::count`): the swapchain's first present is `start + 1`.
     presents: u64,
+    /// The sequence of the newest frame taken: a finished frame older than it is never shown.
+    taken: u64,
     shown: u64,
     skipped: u64,
     closed: bool,
@@ -132,6 +134,7 @@ impl Ring {
                 waiting: [false; SLOTS],
                 next: 1,
                 presents: start,
+                taken: 0,
                 shown: 0,
                 skipped: 0,
                 closed: false,
@@ -206,7 +209,8 @@ impl Ring {
         r.skipped += 1;
     }
 
-    /// The newest finished frame; only older finished frames are dropped. With copies in flight returns Idle so
+    /// The newest finished frame newer than the last one taken; older finished frames are dropped (a frame older than
+    /// the last taken would put the screen back in time and lower `VkPresentIdKHR`). With copies in flight returns Idle so
     /// the presenter can wait for any of them through `wait_copies`; with no frames waits up to `wait` for a submit.
     pub(crate) fn take(&self, wait: Duration, mut finished: impl FnMut(usize) -> ash::prelude::VkResult<bool>) -> ash::prelude::VkResult<Take> {
         let mut r = self.lock();
@@ -223,13 +227,22 @@ impl Ring {
                     complete[k] = finished(k)?;
                 }
             }
-            // The frame the pixels of are shown: the newest finished one, and the number that went with it travels in
-            // the frame itself.
+            // A frame older than the last one taken is never shown (copies can finish out of order): the screen would go
+            // back in time. Its slot is freed at once, or the wait for a finished copy would return for it for ever.
+            for (k, done) in complete.iter_mut().enumerate() {
+                if *done && matches!(r.slots[k], SlotState::Ready(f) if f.seq < r.taken) {
+                    r.slots[k] = SlotState::Free;
+                    r.skipped += 1;
+                    *done = false;
+                }
+            }
+            // The newest finished frame; the number that went with its pixels travels in the frame itself.
             let newest = (0..SLOTS)
                 .filter(|&k| complete[k])
                 .filter_map(|k| if let SlotState::Ready(f) = r.slots[k] { Some((f.seq, f)) } else { None })
                 .max_by_key(|(seq, _)| *seq);
             if let Some((_, frame)) = newest {
+                r.taken = frame.seq;
                 for (j, &done) in complete.iter().enumerate() {
                     if j != frame.slot && done {
                         r.slots[j] = SlotState::Free;
@@ -475,6 +488,12 @@ pub(crate) trait Shower: Send + Sync {
     /// # Safety
     /// `info` is a valid create info for the shower's device.
     unsafe fn create_swapchain(&self, info: &vk::SwapchainCreateInfoKHR) -> ash::prelude::VkResult<vk::SwapchainKHR>;
+    /// The finished-frame sink's target: `handle` (the layer's own, [`register_pool`]) stands for `pool`'s images from
+    /// now on, and the finished-frame path works on them as it does on a real swapchain. No driver swapchain exists.
+    ///
+    /// # Safety
+    /// `info` is a valid create info for the shower's device, `handle` is not in use by another thread.
+    unsafe fn create_pool(&self, pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, handle: vk::SwapchainKHR, info: &vk::SwapchainCreateInfoKHR);
     /// # Safety
     /// `queue` is the second device's present queue, used by this thread only; `info` is valid.
     unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR) -> vk::Result;
@@ -484,6 +503,12 @@ pub(crate) trait Shower: Send + Sync {
     /// # Safety
     /// `swapchain` is the shower's own, not in use by another thread.
     unsafe fn set_hdr_metadata(&self, swapchain: vk::SwapchainKHR, metadata: &vk::HdrMetadataEXT);
+    /// Gives back what the shower keeps on the second device for the delivery of a finished frame, once no delivery is
+    /// pending. Called between two generations of a shown swapchain; the next delivery makes it again.
+    ///
+    /// # Safety
+    /// `device` is the second device and the presenter that delivered on it was joined.
+    unsafe fn free_delivery_commands(&self, device: &ash::Device);
 }
 
 /// `VK_KHR_surface`'s queries, from the next layer's `vkGetInstanceProcAddr`.
@@ -540,6 +565,11 @@ pub(crate) struct Second {
     /// `VK_KHR_present_id` is enabled on it with its feature: its presents carry the game's present number
     /// (`present_loop`), so a program below the layer can tell which game frame a shown frame came from.
     pub present_id: bool,
+    /// The frames go to a finished-frame sink's [`crate::gpu2_sink::Pool`] instead of a real swapchain: no surface query,
+    /// no acquire and no present reaches the driver. Made by the tests of this slice; slice 4 reads the environment.
+    sink: bool,
+    /// The test's injected failure of the presenter's upload: its submit is refused.
+    fail_upload: AtomicBool,
     /// A swapchain of the game is being shown on it (one at a time: its queue is one presenter's).
     busy: AtomicBool,
     /// Why it stopped showing frames, for the session.
@@ -565,6 +595,7 @@ impl Second {
         name: String,
         import: bool,
         present_id: bool,
+        sink: bool,
         header: Option<&'static neural_forge_protocol::ShmHeader>,
     ) -> Self {
         Self {
@@ -578,6 +609,8 @@ impl Second {
             name,
             import,
             present_id,
+            sink,
+            fail_upload: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             failed: Mutex::new(None),
             header,
@@ -608,6 +641,31 @@ impl Second {
         info: &vk::SwapchainCreateInfoKHR,
         old: vk::SwapchainKHR,
     ) -> Result<(vk::SwapchainKHR, Vec<vk::Image>, vk::PresentModeKHR), String> {
+        // The finished-frame sink: nothing of the window is queried (there is no window to present to), the frames go
+        // into the pool's images under a handle of the layer's own.
+        if self.sink {
+            let generation = POOL_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let texels = u64::from(info.image_extent.width) * u64::from(info.image_extent.height);
+            let pool = crate::gpu2_sink::Pool::new_without_export(
+                &self.device,
+                &self.instance,
+                self.physical,
+                self.family,
+                self.queue,
+                info.image_extent,
+                info.image_format,
+                generation,
+                // The three images, priced as they will actually be allocated.
+                crate::gpu2_sink::IMAGES as u64 * texels * texel_bytes(info.image_format).unwrap_or(4),
+            )
+            .map_err(|why| format!("the sink's pool could not be made ({why})"))?;
+            let pool = Arc::new(Mutex::new(pool));
+            let images = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).images();
+            let handle = register_pool(pool.clone());
+            // SAFETY: as the contract.
+            unsafe { self.shower.create_pool(&pool, handle, info) };
+            return Ok((handle, images.to_vec(), vk::PresentModeKHR::FIFO));
+        }
         let s = &self.surface;
         let mut supported = vk::FALSE;
         // SAFETY: the instance's own physical device and the game's surface (an instance object).
@@ -931,6 +989,8 @@ impl Shared {
 /// The presenter's resources on the second device.
 struct SecondSide {
     swapchain: vk::SwapchainKHR,
+    /// The finished-frame sink's pool the frames go into, when there is one (else `swapchain` is real).
+    sink: Option<Arc<Mutex<crate::gpu2_sink::Pool>>>,
     images: Vec<vk::Image>,
     stages: Vec<Stage>,
     pool: vk::CommandPool,
@@ -955,7 +1015,14 @@ impl SecondSide {
             second.device.destroy_fence(self.fence, None);
             second.device.destroy_semaphore(self.acquired, None);
             second.device.destroy_command_pool(self.pool, None);
+            // The shower's own delivery commands of the frame that just went: nothing is recorded into them any more.
+            // SAFETY: the queue was waited idle just above and the presenter was joined.
+            second.shower.free_delivery_commands(&second.device);
             if !keep_swapchain {
+                if let Some(pool) = &self.sink {
+                    // The generation is done: no new offer, and an image whose frame never finished is quarantined.
+                    pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire();
+                }
                 second.shower.destroy_swapchain(self.swapchain);
             }
         }
@@ -1013,6 +1080,67 @@ unsafe impl Sync for Virtual {}
 
 static VIRTUALS: RwLock<Vec<(vk::SwapchainKHR, Arc<Virtual>)>> = RwLock::new(Vec::new());
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+// ---------------------------------------------------------------------------------------------------------------
+// The finished-frame sink's target: a `crate::gpu2_sink::Pool` behind a handle of the layer's own.
+
+/// The top bit of the handle: a driver's swapchain handle and a [`Virtual`]'s (an `Arc`'s address) both live far
+/// below it in this process, so neither can ever be mistaken for one of the layer's pools, and the reverse.
+const POOL_BIT: u64 = 1 << 63;
+static POOLS: RwLock<Vec<(vk::SwapchainKHR, Arc<Mutex<crate::gpu2_sink::Pool>>)>> = RwLock::new(Vec::new());
+static POOL_NEXT: AtomicU64 = AtomicU64::new(1);
+/// A new generation for every replacement (a pool that dies is never reused).
+static POOL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Whether `swapchain` is the layer's handle for a sink's pool.
+pub(crate) fn is_pool(swapchain: vk::SwapchainKHR) -> bool {
+    swapchain.as_raw() & POOL_BIT != 0
+}
+
+/// The pool of one of the layer's pool handles.
+pub(crate) fn pool(swapchain: vk::SwapchainKHR) -> Option<Arc<Mutex<crate::gpu2_sink::Pool>>> {
+    if !is_pool(swapchain) {
+        return None;
+    }
+    POOLS.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(h, _)| *h == swapchain).map(|(_, p)| p.clone())
+}
+
+/// Registers `pool` and returns the layer's handle for it.
+fn register_pool(pool: Arc<Mutex<crate::gpu2_sink::Pool>>) -> vk::SwapchainKHR {
+    let handle = vk::SwapchainKHR::from_raw(POOL_BIT | POOL_NEXT.fetch_add(1, Ordering::Relaxed));
+    POOLS.write().unwrap_or_else(std::sync::PoisonError::into_inner).push((handle, pool));
+    handle
+}
+
+/// The game's present number of `info`'s frame and the present fence it chained (null for none), for the sink's
+/// delivery: `present_loop` chains the number for every sink frame, whether the second device has
+/// `VK_KHR_present_id` or not.
+///
+/// # Safety
+/// `info` is the presenter's valid `VkPresentInfoKHR` for one swapchain.
+pub(crate) unsafe fn sink_frame(info: &vk::PresentInfoKHR) -> u64 {
+    let mut number = 0;
+    let mut next = info.p_next.cast::<vk::BaseInStructure>();
+    while !next.is_null() {
+        // SAFETY: every node of a valid chain starts with `sType` and `pNext`; one of each type is what is asked for.
+        let node = unsafe { &*next };
+        if node.s_type == vk::StructureType::PRESENT_ID_KHR {
+            let id = unsafe { &*next.cast::<vk::PresentIdKHR>() };
+            if !id.p_present_ids.is_null() {
+                number = unsafe { *id.p_present_ids };
+            }
+        }
+        next = node.p_next;
+    }
+    number
+}
+
+/// Unregisters the pool of one of the layer's pool handles.
+pub(crate) fn unregister_pool(swapchain: vk::SwapchainKHR) -> Option<Arc<Mutex<crate::gpu2_sink::Pool>>> {
+    let mut all = POOLS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let k = all.iter().position(|(h, _)| *h == swapchain)?;
+    Some(all.remove(k).1)
+}
 
 /// The layer's swapchain with this handle, if it is one.
 pub(crate) fn lookup(swapchain: vk::SwapchainKHR) -> Option<Arc<Virtual>> {
@@ -1294,7 +1422,16 @@ impl Virtual {
                     Ok((cmds[0], fence, acquired))
                 });
                 match made {
-                    Ok((cmd, fence, acquired)) => Ok(SecondSide { swapchain, images: Vec::new(), stages: Vec::new(), pool, cmd, fence, acquired }),
+                    Ok((cmd, fence, acquired)) => Ok(SecondSide {
+                        swapchain,
+                        sink: crate::gpu2_present::pool(swapchain),
+                        images: Vec::new(),
+                        stages: Vec::new(),
+                        pool,
+                        cmd,
+                        fence,
+                        acquired,
+                    }),
                     Err(e) => {
                         sd.destroy_command_pool(pool, None);
                         Err(e)
@@ -1738,17 +1875,56 @@ unsafe fn present_loop(
             // second device's buffer (its last upload was waited for).
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, side.stages[k].ptr, bytes as usize) };
         }
+        // The pool's next image, polled (never waited on): a full pool drops this frame -- no upload, no model work
+        // -- and the next present is tried. A full pool is not an error.
+        let offered = match &side.sink {
+            Some(pool) => match pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).acquire() {
+                Ok(Some(i)) => i,
+                Ok(None) => {
+                    ring.done(k, false);
+                    continue;
+                }
+                Err(why) => {
+                    ring.done(k, false);
+                    shared.fail(second, format!("the sink's pool did not hand out an image ({why})"));
+                    continue;
+                }
+            },
+            None => usize::MAX,
+        };
         // SAFETY: the real swapchain and the presenter's own objects, on this thread only.
         let acquired = std::cell::Cell::new(false);
         let shown = unsafe {
             (|| -> Result<bool, vk::Result> {
-                let (index, suboptimal) = fns.acquire_next_image(side.swapchain, 1_000_000_000, side.acquired, vk::Fence::null())?;
-                acquired.set(true);
+                // A real swapchain's next image comes with the acquire's semaphore the upload waits on; the pool's
+                // was polled above.
+                let (index, suboptimal) = match side.sink.is_some() {
+                    true => (offered as u32, false),
+                    false => {
+                        let (i, sub) = fns.acquire_next_image(side.swapchain, 1_000_000_000, side.acquired, vk::Fence::null())?;
+                        acquired.set(true);
+                        (i, sub)
+                    }
+                };
                 let image = side.images[index as usize];
                 d.reset_fences(&[side.fence])?;
                 d.begin_command_buffer(side.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-                let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-                let to_dst = [layout_barrier(image, vk::ImageLayout::UNDEFINED, dst, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)];
+                // The pool's image comes back from the consumer in `GENERAL` through the pool's own barrier; a real
+                // swapchain's is `UNDEFINED` after its acquire.
+                let to_dst = match &side.sink {
+                    Some(pool) => pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reacquire_barrier(index as usize),
+                    None => layout_barrier(
+                        image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    ),
+                };
+                let dst = match side.sink.is_some() {
+                    true => vk::ImageLayout::GENERAL,
+                    false => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                };
                 d.cmd_pipeline_barrier(
                     side.cmd,
                     vk::PipelineStageFlags::TRANSFER,
@@ -1756,7 +1932,7 @@ unsafe fn present_loop(
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
-                    &to_dst,
+                    &[to_dst],
                 );
                 d.cmd_copy_buffer_to_image(side.cmd, side.stages[k].buffer, image, dst, &[whole(extent)]);
                 let to_present = [layout_barrier(image, dst, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())];
@@ -1770,7 +1946,14 @@ unsafe fn present_loop(
                     &to_present,
                 );
                 d.end_command_buffer(side.cmd)?;
-                let (waits, stages, cmds) = ([side.acquired], [vk::PipelineStageFlags::TRANSFER], [side.cmd]);
+                let (waits, stages) = match side.sink.is_some() {
+                    true => (Vec::<vk::Semaphore>::new(), Vec::<vk::PipelineStageFlags>::new()),
+                    false => (vec![side.acquired], vec![vk::PipelineStageFlags::TRANSFER]),
+                };
+                let cmds = [side.cmd];
+                if second.fail_upload.load(Ordering::Acquire) {
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                }
                 let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds)];
                 d.queue_submit(second.queue, &submit, side.fence)?;
                 // The upload is the link's time: waited for here, so the slot is free for the game once this frame
@@ -1783,7 +1966,9 @@ unsafe fn present_loop(
                 // below the layer can then tell which game frame is on the screen.
                 let mut id = vk::PresentIdKHR::default().present_ids(std::slice::from_ref(&frame.number));
                 let mut info = vk::PresentInfoKHR::default().swapchains(&swapchains).image_indices(&indices);
-                if second.present_id {
+                // The sink's delivery reads the number from the chain, so it is carried there even where the second
+                // device has no `VK_KHR_present_id` (nothing of the chain reaches the driver in the sink's case).
+                if second.present_id || side.sink.is_some() {
                     info = info.push_next(&mut id);
                 }
                 presents += 1;
@@ -2052,10 +2237,15 @@ mod tests {
         assert_eq!(ring.counts(), (0, 1), "only the finished older frame is skipped");
         assert_eq!(ring.lock().slots[slots[0]], SlotState::Ready(Frame { slot: slots[0], seq: 1, number: 1 }), "an unfinished older copy stays Ready");
         ring.done(slots[2], true);
-        assert_eq!(take(&[slots[0]]), Take::Frame(Frame { slot: slots[0], seq: 1, number: 1 }));
-        ring.done(slots[0], true);
+        assert_eq!(take(&[slots[0]]), Take::Idle, "a finished frame older than the last one taken is never shown");
+        assert_eq!(ring.counts(), (1, 2), "and it is skipped at once");
+        assert_eq!(ring.lock().slots[slots[0]], SlotState::Free, "a finished frame left Ready would end every wait at once: a spin");
+        let newer = ring.claim(|_| true).unwrap();
+        ring.filled(newer, ring.count());
+        assert_eq!(take(&[slots[0], newer]), Take::Frame(Frame { slot: newer, seq: 6, number: 6 }));
+        ring.done(newer, true);
         ring.close();
-        assert_eq!(ring.counts().0 + ring.counts().1, SLOTS as u64);
+        assert_eq!(ring.counts(), (2, 4), "the two unfinished frames are skipped by close()");
     }
 
     #[test]
@@ -2453,6 +2643,191 @@ mod tests {
 
     // --- with two devices and a real swapchain (lavapipe's headless surface) ---
 
+    /// The driver's swapchain and surface commands, counted where the sink's second device is asked for them.
+    static DRIVER_CALLS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+    /// The rig's loader `vkGetInstanceProcAddr` and instance, for the trampolines below (one rig at a time, with
+    /// `--test-threads=1`). The loader's own function, not the `Entry`'s address: the rig is moved before these run.
+    static GIPA: AtomicUsize = AtomicUsize::new(0);
+    static INSTANCE: AtomicU64 = AtomicU64::new(0);
+
+    /// The rig's loader `vkGetInstanceProcAddr`.
+    fn rig_gipa() -> vk::PFN_vkGetInstanceProcAddr {
+        // SAFETY: the word stored above is this loader's `vkGetInstanceProcAddr`.
+        unsafe { std::mem::transmute(GIPA.load(Ordering::Acquire)) }
+    }
+
+    /// The driver's own `vkGetDeviceProcAddr`, and so the raw pointer of `name` on `device`.
+    ///
+    /// # Safety
+    /// `name` is NUL-terminated and the rig's loader is live.
+    unsafe fn raw_gdpa(device: vk::Device, name: *const std::ffi::c_char) -> *const std::ffi::c_void {
+        let gipa = rig_gipa();
+        // SAFETY: `vkGetDeviceProcAddr` is a core name the loader serves for as long as it lives.
+        // SAFETY: the loader's pointer is the command's.
+        // SAFETY: the loader's pointer is `vkGetDeviceProcAddr`'s.
+        let resolve: vk::PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute(gipa(rig_instance(), c"vkGetDeviceProcAddr".as_ptr())) };
+        unsafe { std::mem::transmute::<vk::PFN_vkVoidFunction, *const std::ffi::c_void>(resolve(device, name)) }
+    }
+
+    /// The rig's instance, for the loader's queries (the surface queries are instance-level, whatever physical
+    /// device they name).
+    fn rig_instance() -> vk::Instance {
+        vk::Instance::from_raw(INSTANCE.load(Ordering::Acquire))
+    }
+
+    /// The loader's own `name` for `instance`, as a raw pointer.
+    ///
+    /// # Safety
+    /// `name` is NUL-terminated and the rig's loader is live.
+    unsafe fn raw_gipa(instance: vk::Instance, name: *const std::ffi::c_char) -> *const std::ffi::c_void {
+        // SAFETY: the loader's pointer is the command's.
+        unsafe { std::mem::transmute::<vk::PFN_vkVoidFunction, *const std::ffi::c_void>(rig_gipa()(instance, name)) }
+    }
+
+    // The counted commands: each counts one call and passes the whole call on to the driver's own.
+    unsafe extern "system" fn counting_get_swapchain_images(
+        device: vk::Device,
+        swapchain: vk::SwapchainKHR,
+        count: *mut u32,
+        images: *mut vk::Image,
+    ) -> vk::Result {
+        DRIVER_CALLS[0].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut u32, *mut vk::Image) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gdpa(device, c"vkGetSwapchainImagesKHR".as_ptr())) })(device, swapchain, count, images)
+    }
+
+    unsafe extern "system" fn counting_acquire(
+        device: vk::Device,
+        swapchain: vk::SwapchainKHR,
+        timeout: u64,
+        semaphore: vk::Semaphore,
+        fence: vk::Fence,
+        index: *mut u32,
+    ) -> vk::Result {
+        DRIVER_CALLS[1].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, u64, vk::Semaphore, vk::Fence, *mut u32) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gdpa(device, c"vkAcquireNextImageKHR".as_ptr())) })(
+            device, swapchain, timeout, semaphore, fence, index,
+        )
+    }
+
+    unsafe extern "system" fn counting_acquire2(device: vk::Device, info: *const vk::AcquireNextImageInfoKHR, fence: vk::Fence, index: *mut u32) -> vk::Result {
+        DRIVER_CALLS[2].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::Device, *const vk::AcquireNextImageInfoKHR, vk::Fence, *mut u32) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gdpa(device, c"vkAcquireNextImage2KHR".as_ptr())) })(device, info, fence, index)
+    }
+
+    unsafe extern "system" fn counting_present(device: vk::Device, info: *const vk::PresentInfoKHR) -> vk::Result {
+        DRIVER_CALLS[3].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::Device, *const vk::PresentInfoKHR) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gdpa(device, c"vkQueuePresentKHR".as_ptr())) })(device, info)
+    }
+
+    unsafe extern "system" fn counting_destroy_swapchain(device: vk::Device, swapchain: vk::SwapchainKHR, callbacks: *mut std::ffi::c_void) {
+        DRIVER_CALLS[4].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut std::ffi::c_void);
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gdpa(device, c"vkDestroySwapchainKHR".as_ptr())) })(device, swapchain, callbacks)
+    }
+
+    unsafe extern "system" fn counting_surface_support(physical: vk::PhysicalDevice, family: u32, surface: vk::SurfaceKHR, supported: *mut i32) -> vk::Result {
+        DRIVER_CALLS[5].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::PhysicalDevice, u32, vk::SurfaceKHR, *mut i32) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gipa(rig_instance(), c"vkGetPhysicalDeviceSurfaceSupportKHR".as_ptr())) })(
+            physical, family, surface, supported,
+        )
+    }
+
+    unsafe extern "system" fn counting_surface_caps(
+        physical: vk::PhysicalDevice,
+        surface: vk::SurfaceKHR,
+        caps: *mut vk::SurfaceCapabilitiesKHR,
+    ) -> vk::Result {
+        DRIVER_CALLS[6].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::PhysicalDevice, vk::SurfaceKHR, *mut vk::SurfaceCapabilitiesKHR) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gipa(rig_instance(), c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR".as_ptr())) })(
+            physical, surface, caps,
+        )
+    }
+
+    unsafe extern "system" fn counting_surface_formats(
+        physical: vk::PhysicalDevice,
+        surface: vk::SurfaceKHR,
+        count: *mut u32,
+        formats: *mut vk::SurfaceFormatKHR,
+    ) -> vk::Result {
+        DRIVER_CALLS[7].fetch_add(1, Ordering::Relaxed);
+        type F = unsafe extern "system" fn(vk::PhysicalDevice, vk::SurfaceKHR, *mut u32, *mut vk::SurfaceFormatKHR) -> vk::Result;
+        (unsafe { std::mem::transmute::<*const std::ffi::c_void, F>(raw_gipa(rig_instance(), c"vkGetPhysicalDeviceSurfaceFormatsKHR".as_ptr())) })(
+            physical, surface, count, formats,
+        )
+    }
+
+    /// The loader's device proc-address table for the rig's second device, with the swapchain commands counted.
+    ///
+    /// # Safety
+    /// The rig's entry outlives every device made from it.
+    fn counting_gdpa(entry: &ash::Entry) -> vk::PFN_vkGetDeviceProcAddr {
+        // SAFETY: the loader's pointer, stored as a word so the rig's move cannot leave it dangling.
+        let gipa = entry.static_fn().get_instance_proc_addr as usize;
+        GIPA.store(gipa, Ordering::Release);
+        unsafe extern "system" fn counting(device: vk::Device, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+            // SAFETY: `name` is the loader's own NUL-terminated name for the duration of the call.
+            let asked = unsafe { std::ffi::CStr::from_ptr(name) };
+            let found = match asked.to_bytes() {
+                b"vkGetSwapchainImagesKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_get_swapchain_images as *const std::ffi::c_void)
+                },
+                b"vkAcquireNextImageKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_acquire as *const std::ffi::c_void)
+                },
+                b"vkAcquireNextImage2KHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_acquire2 as *const std::ffi::c_void)
+                },
+                b"vkQueuePresentKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_present as *const std::ffi::c_void)
+                },
+                b"vkDestroySwapchainKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_destroy_swapchain as *const std::ffi::c_void)
+                },
+                _ => unsafe { std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(raw_gdpa(device, name)) },
+            };
+            found
+        }
+        counting as vk::PFN_vkGetDeviceProcAddr
+    }
+
+    /// The loader's instance proc-address table, with the surface queries counted.
+    ///
+    /// # Safety
+    /// The rig's entry outlives every instance query made through it.
+    fn counting_gipa(entry: &ash::Entry) -> vk::PFN_vkGetInstanceProcAddr {
+        // SAFETY: the loader's pointer, stored as a word so the rig's move cannot leave it dangling.
+        let gipa = entry.static_fn().get_instance_proc_addr as usize;
+        GIPA.store(gipa, Ordering::Release);
+        unsafe extern "system" fn counting(instance: vk::Instance, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+            // SAFETY: `name` is the loader's own NUL-terminated name for the duration of the call.
+            match std::ffi::CStr::from_ptr(name).to_bytes() {
+                b"vkGetPhysicalDeviceSurfaceSupportKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_surface_support as *const std::ffi::c_void)
+                },
+                b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_surface_caps as *const std::ffi::c_void)
+                },
+                b"vkGetPhysicalDeviceSurfaceFormatsKHR" => unsafe {
+                    std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(counting_surface_formats as *const std::ffi::c_void)
+                },
+                _ => unsafe { std::mem::transmute::<*const std::ffi::c_void, vk::PFN_vkVoidFunction>(raw_gipa(instance, name)) },
+            }
+        }
+        counting as vk::PFN_vkGetInstanceProcAddr
+    }
+
+    /// The counted driver calls so far, in [`DRIVER_CALLS`] order.
+    fn driver_counts() -> [usize; DRIVER_CALLS.len()] {
+        std::array::from_fn(|i| DRIVER_CALLS[i].load(Ordering::Relaxed))
+    }
+
     /// A plain present on the second device, which first reads the image's first texel (what arrived), can be held
     /// (a slow second GPU) and can fail.
     struct Plain {
@@ -2555,6 +2930,8 @@ mod tests {
             }
         }
 
+        unsafe fn create_pool(&self, _pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, _handle: vk::SwapchainKHR, _info: &vk::SwapchainCreateInfoKHR) {}
+
         unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR) {
             unsafe { self.fns.destroy_swapchain(swapchain, None) }
         }
@@ -2562,6 +2939,8 @@ mod tests {
         unsafe fn set_hdr_metadata(&self, _swapchain: vk::SwapchainKHR, _metadata: &vk::HdrMetadataEXT) {
             self.metadata.fetch_add(1, Ordering::Relaxed);
         }
+
+        unsafe fn free_delivery_commands(&self, _device: &ash::Device) {}
     }
 
     struct Rig {
@@ -2581,7 +2960,8 @@ mod tests {
         fail: Arc<AtomicBool>,
         timeout: Arc<AtomicBool>,
         metadata: Arc<AtomicUsize>,
-        other: (ash::Device, vk::CommandPool, vk::Buffer, vk::DeviceMemory),
+        // The second device, its pool, the staging buffer the frames are copied into, its memory and its mapping.
+        other: (ash::Device, vk::CommandPool, vk::Buffer, vk::DeviceMemory, *mut u8),
         import: bool,
     }
 
@@ -2607,11 +2987,12 @@ mod tests {
                 let names = [ash::khr::surface::NAME.as_ptr(), ash::ext::headless_surface::NAME.as_ptr()];
                 let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
                 let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names), None).ok()?;
+                INSTANCE.store(instance.handle().as_raw(), Ordering::Release);
                 let physical = *instance.enumerate_physical_devices().ok()?.first()?;
                 let surface = ash::ext::headless_surface::Instance::new(&entry, &instance)
                     .create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
                     .ok()?;
-                let fns = SurfaceFns::load(entry.static_fn().get_instance_proc_addr, instance.handle())?;
+                let fns = SurfaceFns::load(counting_gipa(&entry), instance.handle())?;
                 let mut supported = vk::FALSE;
                 let _ = (fns.support)(physical, 0, surface, &mut supported);
                 if supported == vk::FALSE {
@@ -2628,16 +3009,23 @@ mod tests {
                 // the chain where it is off, so the driver never sees it without the feature on.
                 let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
                 let feature = crate::preupscale::offload::present_id_feature(&instance, physical, &mut present_id_features);
+                // The finished-frame sink's pool: the timelines and the FD handles its images and semaphores need.
+                let mut timelines = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
                 let mut make = |id: bool| {
                     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
-                    let mut exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+                    let mut exts = vec![
+                        ash::khr::swapchain::NAME.as_ptr(),
+                        ash::khr::timeline_semaphore::NAME.as_ptr(),
+                        ash::khr::external_memory_fd::NAME.as_ptr(),
+                        ash::khr::external_semaphore_fd::NAME.as_ptr(),
+                    ];
                     if import {
                         exts.push(crate::EXTERNAL_MEMORY_HOST_EXTENSION.as_ptr());
                     }
                     if id {
                         exts.push(ash::khr::present_id::NAME.as_ptr());
                     }
-                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
+                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts).push_next(&mut timelines);
                     if id {
                         info = info.push_next(&mut present_id_features);
                     }
@@ -2655,7 +3043,7 @@ mod tests {
                 let stage = Stage::new(&other, &instance, physical, 4, vk::BufferUsageFlags::TRANSFER_DST, true).ok()?;
                 let (seen, hold, fail, timeout, metadata) = (Arc::default(), Arc::default(), Arc::default(), Arc::default(), Arc::default());
                 let ids = Arc::default();
-                let other_parts = (other.clone(), other_pool, stage.buffer, stage.memory);
+                let other_parts = (other.clone(), other_pool, stage.buffer, stage.memory, stage.ptr);
                 let shower = Plain {
                     fns: ash::khr::swapchain::Device::new(&instance, &other),
                     device: other.clone(),
@@ -2683,6 +3071,7 @@ mod tests {
                     "the test's second device".into(),
                     import,
                     present_id,
+                    false,
                     None,
                 ));
                 Some(Self {
@@ -2721,6 +3110,93 @@ mod tests {
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .old_swapchain(old)
+        }
+
+        /// A [`Rig`] whose second GPU shows the frames through a finished-frame sink's pool: the second device has a
+        /// record of its own (the finished-frame path, as on a game's device) and every swapchain command the driver
+        /// is asked for through it is counted.
+        fn with_sink() -> Option<Self> {
+            unsafe {
+                let mut rig = Self::with(false, false)?;
+                let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
+                let exts = [ash::khr::swapchain::NAME.as_ptr()];
+                let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
+                // SAFETY: the rig's device is live and its entry and instance outlive the record.
+                let record = crate::device::NeuralForgeDeviceInfo::new(
+                    Some(Arc::new(rig.instance.clone())),
+                    crate::device::SurfaceQueries { caps: None, formats: None },
+                    rig.physical,
+                    Arc::new(rig.other.0.clone()),
+                    counting_gdpa(&rig._entry),
+                    &info,
+                    false,
+                );
+                let second = Arc::new(Second::new(
+                    rig.other.0.clone(),
+                    rig.instance.clone(),
+                    rig.physical,
+                    rig.other.0.get_device_queue(0, 0),
+                    0,
+                    rig.second.surface,
+                    record.into_shower(),
+                    rig.second.name.clone(),
+                    false,
+                    false,
+                    true,
+                    None,
+                ));
+                rig.second = second;
+                Some(rig)
+            }
+        }
+
+        /// The pool of the rig's one sink target (the tests run one at a time, with `--test-threads=1`).
+        fn sink(&self) -> Arc<Mutex<crate::gpu2_sink::Pool>> {
+            let all = POOLS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(all.len(), 1, "the rig registered one pool");
+            let (handle, pool) = all[0].clone();
+            assert!(is_pool(handle), "the layer's handle has the pool's bit: {handle:?}");
+            pool
+        }
+
+        /// The consumer of the sink: it releases the pool's images up to `value` on its released timeline.
+        fn release(&self, pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, value: u64) {
+            let released = pool.lock().unwrap().released();
+            let signals = [released];
+            let values = [value];
+            let mut signal = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let submit = [vk::SubmitInfo::default().signal_semaphores(&signals).push_next(&mut signal)];
+            // SAFETY: the timeline is live on this device, and this test is the consumer.
+            unsafe { self.other.0.queue_submit(self.second.queue, &submit, vk::Fence::null()) }.unwrap();
+            // SAFETY: as above.
+            unsafe { self.other.0.queue_wait_idle(self.second.queue) }.unwrap();
+        }
+
+        /// The first texel of one of the pool's images, after the frame it holds was delivered.
+        fn texel(&self, pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, index: usize) -> [u8; 4] {
+            let (d, cp, buffer, _, ptr) = &self.other;
+            let image = pool.lock().unwrap().images()[index];
+            // SAFETY: `cmd` comes from `cp` of a device live for the call.
+            let cmds = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(*cp).command_buffer_count(1)) }.unwrap();
+            let cmd = cmds[0];
+            unsafe {
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+                // The pool's image is left in GENERAL for the consumer (`Pool::finish`'s barrier ends there).
+                let (src, dst) = (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                let a = [layout_barrier(image, dst, src, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &a);
+                d.cmd_copy_image_to_buffer(cmd, image, src, *buffer, &[whole(vk::Extent2D { width: 1, height: 1 })]);
+                let b = [layout_barrier(image, src, dst, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty())];
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b);
+                d.end_command_buffer(cmd).unwrap();
+                let cmds = [cmd];
+                d.queue_submit(self.second.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null()).unwrap();
+                d.queue_wait_idle(self.second.queue).unwrap();
+                let mut texel = [0u8; 4];
+                std::ptr::copy_nonoverlapping(*ptr, texel.as_mut_ptr(), 4);
+                d.free_command_buffers(*cp, &cmds);
+                texel
+            }
         }
 
         fn create(&self, info: &vk::SwapchainCreateInfoKHR, old: Option<&Arc<Virtual>>) -> Result<Arc<Virtual>, String> {
@@ -2820,7 +3296,7 @@ mod tests {
                 }
                 self.game.destroy_command_pool(self.pool, None);
                 self.game.destroy_device(None);
-                let (other, pool, buffer, memory) = &self.other;
+                let (other, pool, buffer, memory, _) = &self.other;
                 let _ = other.device_wait_idle();
                 other.destroy_command_pool(*pool, None);
                 other.destroy_buffer(*buffer, None);
@@ -3056,5 +3532,111 @@ mod tests {
         // And the next one that can be shown is.
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
         assert!(unsafe { destroy(Rig::handle(&v)) });
+    }
+
+    // --- the finished-frame sink as the second target ---
+
+    /// Every frame the game presents reaches the pool's own image, carrying the game's present number, and the
+    /// sequence rises by one per frame. The driver of the second device is never asked for a swapchain or a surface.
+    #[test]
+    fn the_sink_takes_every_frame_with_its_own_number_and_a_sequence_rising_by_one() {
+        let Some(rig) = Rig::with_sink() else { return };
+        let before = driver_counts();
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        for n in 0..6u64 {
+            let shade = 10 + 20 * n as u8;
+            assert_eq!(rig.frame(&v, shade), vk::Result::SUCCESS, "frame {n}");
+            rig.wait_for(&v, n + 1);
+            let info = pool.lock().unwrap().last().expect("the pool took the frame");
+            assert_eq!(info.source_present, n + 1, "the frame carries the game's present number of its own present");
+            assert_eq!(info.sequence, n + 1, "the sequence rises by one per frame");
+            assert_eq!(rig.texel(&pool, info.index as usize)[2], shade, "the frame's pixels are the game's");
+            // The consumer takes the frame: its image is free for the next one.
+            rig.release(&pool, info.sequence);
+        }
+        assert_eq!(v.ring.counts(), (6, 0), "nothing dropped, nothing held back");
+        assert_eq!(pool.lock().unwrap().last().map(|f| f.sequence), Some(6));
+        assert_eq!(rig.second.failed(), None, "a full pool would not be an error, and none filled here");
+        assert_eq!(driver_counts(), before, "the driver's swapchain and surface commands were never called");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim().is_ok(), "every image was released, so the pool is given back");
+    }
+
+    /// The three images are held by the consumer: the frames that find the pool full are dropped without an upload and
+    /// without holding the game, and the ones after the consumer's release go through.
+    #[test]
+    fn a_full_pool_drops_frames_and_carries_on_when_the_consumer_releases_them() {
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        let t = Instant::now();
+        for n in 0..6u64 {
+            assert_eq!(rig.frame(&v, 10 + 20 * n as u8), vk::Result::SUCCESS, "frame {n}");
+            rig.wait_for(&v, n + 1);
+        }
+        let took = t.elapsed();
+        let (shown, skipped) = v.ring.counts();
+        assert_eq!((shown, skipped), (3, 3), "the three held images took frames 1 to 3; the rest were dropped: {shown} shown, {skipped} skipped");
+        assert!(took < Duration::from_secs(10), "a full pool must not be waited on: {took:?}");
+        assert_eq!(rig.second.failed(), None, "a full pool is not an error");
+        rig.release(&pool, 3);
+        assert_eq!(rig.frame(&v, 200), vk::Result::SUCCESS);
+        rig.wait_for(&v, 7);
+        let (shown, skipped) = v.ring.counts();
+        assert_eq!((shown, skipped), (4, 3), "the frames carry on once the consumer released: {shown} shown, {skipped} skipped");
+        let info = pool.lock().unwrap().last().expect("the pool took the frame");
+        assert_eq!(info.sequence, 4, "the sequence went on where it was");
+        assert_eq!(rig.texel(&pool, info.index as usize)[2], 200);
+        rig.release(&pool, 4);
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim().is_ok(), "every image was released, so the pool is given back");
+    }
+
+    /// An injected failure where the pool hands out an image, where the frame is uploaded and where it is delivered:
+    /// the presenter stops with a plain reason in each, and the pool can be given back.
+    #[test]
+    fn a_failure_in_the_acquire_upload_or_delivery_stops_the_presenter_and_lets_the_pool_go() {
+        // The acquire: the pool's read of the released timeline fails, so no image is ever offered.
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        pool.lock().unwrap().set_fail_step(Some(4));
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        rig.wait_for(&v, 1);
+        assert!(rig.second.failed().expect("the presenter stopped").contains("the sink's pool did not hand out an image"));
+        pool.lock().unwrap().set_fail_step(None);
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim().is_ok(), "nothing was offered, so the retired pool is given back");
+        drop(v);
+
+        // The upload: the frame's submit fails, so the image is held and never delivered.
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        rig.second.fail_upload.store(true, Ordering::Release);
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        rig.wait_for(&v, 1);
+        assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
+        assert!(pool.lock().unwrap().last().is_none(), "no frame was delivered");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        let why = pool.lock().unwrap().reclaim().expect_err("the frame that never finished quarantines its image");
+        assert!(why.contains("not all released"), "{why}");
+        pool.lock().unwrap().abandon(0).expect("the image was offered");
+        assert!(pool.lock().unwrap().reclaim().is_ok(), "the pool is given back once the unfinished frame is abandoned");
+        drop(v);
+
+        // The delivery: the pool's own submit of the finished frame fails.
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let pool = rig.sink();
+        pool.lock().unwrap().set_fail_step(Some(3));
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        rig.wait_for(&v, 1);
+        assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
+        assert!(pool.lock().unwrap().last().is_none(), "nothing was submitted, so the sequence never rose");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+        pool.lock().unwrap().abandon(0).expect("the image was offered");
+        assert!(pool.lock().unwrap().reclaim().is_ok());
     }
 }
