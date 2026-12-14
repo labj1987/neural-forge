@@ -86,6 +86,8 @@ struct RingInner {
     /// Ready slots reserved for the presenter's wait-any on their copy fences.
     waiting: [bool; SLOTS],
     next: u64,
+    /// The sequence of the newest frame taken: an older one is never shown.
+    taken: u64,
     shown: u64,
     skipped: u64,
     closed: bool,
@@ -111,7 +113,7 @@ pub(crate) struct Ring {
 impl Ring {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], waiting: [false; SLOTS], next: 1, shown: 0, skipped: 0, closed: false }),
+            inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], waiting: [false; SLOTS], next: 1, taken: 0, shown: 0, skipped: 0, closed: false }),
             wake: Condvar::new(),
         }
     }
@@ -191,6 +193,15 @@ impl Ring {
                     complete[k] = finished(k)?;
                 }
             }
+            // A frame older than the last one taken is never shown (copies can finish out of order): the screen would go
+            // back in time. Its slot is freed at once, or the wait for a finished copy would return for it for ever.
+            for (k, done) in complete.iter_mut().enumerate() {
+                if *done && matches!(r.slots[k], SlotState::Ready(seq) if seq < r.taken) {
+                    r.slots[k] = SlotState::Free;
+                    r.skipped += 1;
+                    *done = false;
+                }
+            }
             let newest = (0..SLOTS).filter(|&k| complete[k]).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).max();
             if let Some((seq, k)) = newest {
                 for (j, &done) in complete.iter().enumerate() {
@@ -200,6 +211,7 @@ impl Ring {
                     }
                 }
                 r.slots[k] = SlotState::Showing;
+                r.taken = seq;
                 return Ok(Take::Frame(k, seq));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1933,8 +1945,10 @@ mod tests {
         assert_eq!(ring.counts(), (0, 1), "only the finished older frame is skipped");
         assert_eq!(ring.lock().slots[slots[0]], SlotState::Ready(1), "an unfinished older copy stays Ready");
         ring.done(slots[2], true);
-        assert_eq!(take(&[slots[0]]), Take::Frame(slots[0], 1));
-        ring.done(slots[0], true);
+        // Its copy finishes after a newer frame was shown: freed and counted as skipped, never shown.
+        assert_eq!(take(&[slots[0]]), Take::Idle);
+        assert_eq!(ring.lock().slots[slots[0]], SlotState::Free);
+        assert_eq!(ring.counts(), (1, 2));
         ring.close();
         assert_eq!(ring.counts().0 + ring.counts().1, SLOTS as u64);
     }
