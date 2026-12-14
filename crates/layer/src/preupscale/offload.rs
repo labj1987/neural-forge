@@ -494,6 +494,9 @@ pub(crate) struct Offload {
     pub present: Option<(u32, u32)>,
     /// `VK_EXT_hdr_metadata` is enabled on it (with [`Self::present`]).
     pub hdr_metadata: bool,
+    /// `VK_KHR_present_id` is enabled on it with its feature: its presents can carry the game's present number
+    /// (`crate::gpu2_present`).
+    pub present_id: bool,
     destroy: PfnLayerDestroyDevice,
     _registration: crate::loader_data::Registration,
 }
@@ -516,6 +519,18 @@ fn present_queue(families: &[vk::QueueFamilyProperties], family: u32, taken: u32
     } else {
         (families[g as usize].queue_count > taken).then_some((g, taken))
     }
+}
+
+/// Whether the GPU has the `VK_KHR_present_id` feature ([`create`], where the extension is offered): the driver
+/// writes it into `features`, which the caller chains into its create info.
+///
+/// # Safety
+/// `instance` is live and `physical` is its.
+pub(crate) unsafe fn present_id_feature(instance: &ash::Instance, physical: vk::PhysicalDevice, features: &mut vk::PhysicalDevicePresentIdFeaturesKHR) -> bool {
+    let mut info = vk::PhysicalDeviceFeatures2::default().push_next(features);
+    // SAFETY: as the contract; `info` chains `features`.
+    unsafe { instance.get_physical_device_features2(physical, &mut info) };
+    features.present_id == vk::TRUE
 }
 
 impl Offload {
@@ -586,7 +601,23 @@ impl Offload {
         if hdr_metadata {
             names.push(ash::ext::hdr_metadata::NAME.as_ptr());
         }
-        let base = vk::DeviceCreateInfo::default().queue_create_infos(&queue).enabled_extension_names(&names);
+        // The swapchain's presents can say which game frame they are (`crate::gpu2_present`), where the GPU has
+        // `VK_KHR_present_id` and its feature.
+        let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut present_id = present.is_some() && offers(ash::khr::present_id::NAME);
+        if present_id {
+            present_id_features.present_id = vk::TRUE;
+            present_id = present_id_feature(instance, physical, &mut present_id_features);
+            if present_id {
+                names.push(ash::khr::present_id::NAME.as_ptr());
+            }
+        }
+        // Our feature is chained in front: `device_extend` copies the chain it is given into the one it returns, and
+        // where the network does not run the create info goes as it is.
+        let mut base = vk::DeviceCreateInfo::default().queue_create_infos(&queue).enabled_extension_names(&names);
+        if present_id {
+            base.p_next = std::ptr::from_ref(&present_id_features).cast();
+        }
         // The network's extensions and features on top (they outlive the call).
         let extension = if run_network {
             // SAFETY: the next layer's gipa for this 1.3 instance; `base` outlives the extension.
@@ -657,6 +688,7 @@ impl Offload {
             gdpa,
             present,
             hdr_metadata,
+            present_id,
             destroy: callbacks.destroy,
             _registration: registration,
         })
@@ -1729,5 +1761,30 @@ mod tests {
         assert_eq!(at, Some(WARM_FRAMES as usize + UNANSWERED_IN_A_ROW as usize - 1));
         let mut rule = LateRule::default();
         assert!((0..8).all(|k| rule.note(if k % 4 == 0 { Some(ms(20)) } else { None }, ms(16), D).is_none()), "an answer starts the count over");
+    }
+
+    /// The feature query and the chain [`create`] builds, on a real GPU (lavapipe has no `VK_KHR_present_id`): the
+    /// answer is what the driver's feature says, and a create info chaining the feature struct as `create` does still
+    /// makes a device.
+    #[test]
+    fn the_present_id_feature_is_asked_of_the_gpu_and_chained_into_the_create_info() {
+        // SAFETY: plain queries and valid requests on the test's own instance and device.
+        unsafe {
+            let Some(entry) = ash::Entry::load().ok() else { return };
+            let Some((instance, _)) = crate::composition::gpu::test_instance(&entry) else { return };
+            let Some(physical) = instance.enumerate_physical_devices().ok().and_then(|p| p.first().copied()) else { return };
+            let offered = instance
+                .enumerate_device_extension_properties(physical)
+                .is_ok_and(|e| e.iter().any(|x| std::ffi::CStr::from_ptr(x.extension_name.as_ptr()) == ash::khr::present_id::NAME));
+            let mut features = vk::PhysicalDevicePresentIdFeaturesKHR { present_id: vk::TRUE, ..Default::default() };
+            let asked = present_id_feature(&instance, physical, &mut features);
+            assert_eq!(asked, offered && features.present_id == vk::TRUE, "the answer is the driver's own feature");
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
+            let names: Vec<*const std::ffi::c_char> =
+                if offered { vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::present_id::NAME.as_ptr()] } else { Vec::new() };
+            let create = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut features);
+            let device = instance.create_device(physical, &create, None).expect("a device with the feature chained");
+            device.destroy_device(None);
+        }
     }
 }

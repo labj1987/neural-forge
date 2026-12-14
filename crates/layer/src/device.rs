@@ -2603,6 +2603,7 @@ impl NeuralForgeDeviceInfo {
             Box::new(HostShower { info, hdr }),
             off.name.clone(),
             off.import,
+            off.present_id,
             header,
         ));
         crate::log!("[present2] {} is set up to show the game's frames itself (queue family {family}); the network runs there on the finished frame", off.name);

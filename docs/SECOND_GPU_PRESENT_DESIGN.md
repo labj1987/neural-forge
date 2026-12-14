@@ -119,3 +119,11 @@ picture (its recording starts in the game's own black loading screen).
 Not tested: two different cards (the copy over a real link, a monitor on the second card,
 `vkGetPhysicalDeviceSurfaceSupportKHR` refusing the surface), X11/Xwayland surfaces, scRGB swapchains, a resize
 while it runs.
+
+Every present the game makes on the virtual swapchain gets a number (1 for the first, skipped frames included). It
+travels with the frame in the staging slot it was copied into, and when the second device offers `VK_KHR_present_id`
+and its feature, the second GPU's present chains `VkPresentIdKHR` with it, so a program below the layer can tell which
+game frame is on screen. The numbers keep increasing across a swapchain recreation only where the game passes its old
+swapchain as `oldSwapchain` (the new ring then starts where the old one stopped); a game that destroys the old swapchain
+first gets a fresh count from 1, which Vulkan allows because present ids belong to one swapchain -- a consumer must
+treat a new swapchain as a new count. Without the extension the present is exactly as before.

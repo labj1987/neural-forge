@@ -74,15 +74,27 @@ enum SlotState {
     Free,
     /// Claimed by a present that has not submitted its copy yet.
     Writing,
-    /// Holds the frame with this sequence number (its copy submitted; the presenter waits for it).
-    Ready(u64),
+    /// Holds this frame (its copy submitted; the presenter waits for it).
+    Ready(Frame),
     /// The presenter works on it.
     Showing,
+}
+
+/// A waiting frame: its slot, the ring's sequence number for it, and the game's present number of the present that
+/// copied it (the number the second GPU's present carries as `VK_KHR_present_id`). The number travels with the frame
+/// in the slot it was copied into, so the two can never be mixed up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    slot: usize,
+    seq: u64,
+    number: u64,
 }
 
 struct RingInner {
     slots: [SlotState; SLOTS],
     next: u64,
+    /// The game's presents counted so far (`Ring::count`): the swapchain's first present is `start + 1`.
+    presents: u64,
     shown: u64,
     skipped: u64,
     closed: bool,
@@ -91,8 +103,8 @@ struct RingInner {
 /// What the presenter gets from [`Ring::take`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Take {
-    /// The newest frame: its slot and sequence number.
-    Frame(usize, u64),
+    /// The newest frame.
+    Frame(Frame),
     /// Nothing came within the wait.
     Idle,
     Closed,
@@ -106,8 +118,15 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
-    pub(crate) fn new() -> Self {
-        Self { inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], next: 1, shown: 0, skipped: 0, closed: false }), wake: Condvar::new() }
+    /// `start`: the game's presents this swapchain's lineage already counted. A recreation carries the count on only
+    /// where the game passes its old swapchain as `oldSwapchain` (the new ring starts where the old one stopped); a
+    /// game that destroys the old swapchain first gets a fresh count from 1, which Vulkan allows because present ids
+    /// belong to one swapchain. A consumer must treat a new swapchain as a new count.
+    pub(crate) fn new(start: u64) -> Self {
+        Self {
+            inner: Mutex::new(RingInner { slots: [SlotState::Free; SLOTS], next: 1, presents: start, shown: 0, skipped: 0, closed: false }),
+            wake: Condvar::new(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RingInner> {
@@ -125,7 +144,7 @@ impl Ring {
         }
         let free = (0..SLOTS).find(|&k| r.slots[k] == SlotState::Free && idle(k));
         let pick = free.or_else(|| {
-            let oldest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).filter(|&(_, k)| idle(k)).min();
+            let oldest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(f) = r.slots[k] { Some((f.seq, k)) } else { None }).filter(|&(_, k)| idle(k)).min();
             oldest.map(|(_, k)| k)
         });
         match pick {
@@ -143,12 +162,20 @@ impl Ring {
         }
     }
 
-    /// The claimed slot's copy was submitted: its frame waits for the presenter. Returns its sequence number.
-    pub(crate) fn filled(&self, k: usize) -> u64 {
+    /// The game's next present number (1 for the first): called once per present the game makes, skipped ones too.
+    pub(crate) fn count(&self) -> u64 {
+        let mut r = self.lock();
+        r.presents += 1;
+        r.presents
+    }
+
+    /// The claimed slot's copy was submitted: its frame, with the game's present number `number`, waits for the
+    /// presenter. Returns its sequence number.
+    pub(crate) fn filled(&self, k: usize, number: u64) -> u64 {
         let mut r = self.lock();
         let seq = r.next;
         r.next += 1;
-        r.slots[k] = SlotState::Ready(seq);
+        r.slots[k] = SlotState::Ready(Frame { slot: k, seq, number });
         self.wake.notify_all();
         seq
     }
@@ -168,16 +195,16 @@ impl Ring {
             if r.closed {
                 return Take::Closed;
             }
-            let newest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(seq) = r.slots[k] { Some((seq, k)) } else { None }).max();
-            if let Some((seq, k)) = newest {
+            let newest = (0..SLOTS).filter_map(|k| if let SlotState::Ready(f) = r.slots[k] { Some((f.seq, f)) } else { None }).max_by_key(|(seq, _)| *seq);
+            if let Some((_, frame)) = newest {
                 for j in 0..SLOTS {
-                    if j != k && matches!(r.slots[j], SlotState::Ready(_)) {
+                    if j != frame.slot && matches!(r.slots[j], SlotState::Ready(_)) {
                         r.slots[j] = SlotState::Free;
                         r.skipped += 1;
                     }
                 }
-                r.slots[k] = SlotState::Showing;
-                return Take::Frame(k, seq);
+                r.slots[frame.slot] = SlotState::Showing;
+                return Take::Frame(frame);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -202,6 +229,11 @@ impl Ring {
     pub(crate) fn close(&self) {
         self.lock().closed = true;
         self.wake.notify_all();
+    }
+
+    /// The game's presents counted so far: what a recreated swapchain's ring starts at.
+    pub(crate) fn presents(&self) -> u64 {
+        self.lock().presents
     }
 
     /// Frames shown and skipped so far.
@@ -448,6 +480,9 @@ pub(crate) struct Second {
     pub name: String,
     /// `VK_EXT_external_memory_host` is enabled on it: the staging can be host memory both devices import.
     pub import: bool,
+    /// `VK_KHR_present_id` is enabled on it with its feature: its presents carry the game's present number
+    /// (`present_loop`), so a program below the layer can tell which game frame a shown frame came from.
+    pub present_id: bool,
     /// A swapchain of the game is being shown on it (one at a time: its queue is one presenter's).
     busy: AtomicBool,
     /// Why it stopped showing frames, for the session.
@@ -472,9 +507,24 @@ impl Second {
         shower: Box<dyn Shower>,
         name: String,
         import: bool,
+        present_id: bool,
         header: Option<&'static neural_forge_protocol::ShmHeader>,
     ) -> Self {
-        Self { device, instance, physical, queue, family, surface, shower, name, import, busy: AtomicBool::new(false), failed: Mutex::new(None), header }
+        Self {
+            device,
+            instance,
+            physical,
+            queue,
+            family,
+            surface,
+            shower,
+            name,
+            import,
+            present_id,
+            busy: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            header,
+        }
     }
 
     /// Why the second GPU stopped showing frames this session, if it did.
@@ -1002,8 +1052,10 @@ impl Virtual {
         second.busy.store(true, Ordering::Release);
         let extent = info.image_extent;
         let bytes = u64::from(extent.width) * u64::from(extent.height) * texel;
+        // The game's presents of the old swapchain carry on: the second GPU's present ids must keep increasing.
+        let counted = old.map_or(0, |o| o.ring.presents());
         // SAFETY: both devices are live; everything made is destroyed on failure.
-        let built = unsafe { Self::build(game, second, info, bytes, swapchain, second_images) };
+        let built = unsafe { Self::build(game, second, info, bytes, swapchain, second_images, counted) };
         match built {
             Ok(v) => {
                 let v = Arc::new(v);
@@ -1048,6 +1100,7 @@ impl Virtual {
         bytes: u64,
         swapchain: vk::SwapchainKHR,
         second_images: Vec<vk::Image>,
+        counted: u64,
     ) -> Result<Self, String> {
         let d = game.device;
         let extent = info.image_extent;
@@ -1217,7 +1270,7 @@ impl Virtual {
                 stages,
                 pages: Mutex::new(pages),
                 bytes,
-                ring: Arc::new(Ring::new()),
+                ring: Arc::new(Ring::new(counted)),
                 shared: Arc::new(Shared::new()),
                 second: second.clone(),
                 signal: game.signal.clone(),
@@ -1341,6 +1394,9 @@ impl Virtual {
             // its pool could not be made): nothing would ever be shown again, so the game gets its own swapchain.
             self.shared.fail(&self.second, format!("the game's frames cannot be copied out on the queue it presents on (family {family:?})"));
         }
+        // Every present the game makes gets a number, skipped frames too: the second GPU's present carries the one of
+        // the frame in the slot it shows.
+        let number = self.ring.count();
         let status = self.shared.status();
         let seqs = inner.slot_seq;
         let slot = if pool_ok { self.ring.claim(|k| seqs[k] == 0 || self.fence_done(k)) } else { None };
@@ -1385,7 +1441,7 @@ impl Virtual {
                 };
                 match submitted {
                     Ok(()) => {
-                        let seq = self.ring.filled(k);
+                        let seq = self.ring.filled(k, number);
                         inner.slot_seq[k] = seq;
                         inner.images[index as usize] = ImageState::Copying { slot: k, seq };
                     }
@@ -1567,11 +1623,12 @@ unsafe fn present_loop(
     let mut logged = 0u64;
     let mut presents = 0u64;
     loop {
-        let (k, _seq) = match ring.take(Duration::from_millis(100)) {
+        let frame = match ring.take(Duration::from_millis(100)) {
             Take::Closed => break,
             Take::Idle => continue,
-            Take::Frame(k, seq) => (k, seq),
+            Take::Frame(f) => f,
         };
+        let k = frame.slot;
         // A swapchain the surface has left takes no more frames: the game recreates it.
         if !matches!(verdict(shared.status()), Verdict::Shown | Verdict::Suboptimal) {
             ring.done(k, false);
@@ -1641,7 +1698,13 @@ unsafe fn present_loop(
                 shared.copy_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 shared.copies.fetch_add(1, Ordering::Relaxed);
                 let (swapchains, indices) = ([side.swapchain], [index]);
-                let info = vk::PresentInfoKHR::default().swapchains(&swapchains).image_indices(&indices);
+                // The game's present number of this frame, where the second device has `VK_KHR_present_id`: a program
+                // below the layer can then tell which game frame is on the screen.
+                let mut id = vk::PresentIdKHR::default().present_ids(std::slice::from_ref(&frame.number));
+                let mut info = vk::PresentInfoKHR::default().swapchains(&swapchains).image_indices(&indices);
+                if second.present_id {
+                    info = info.push_next(&mut id);
+                }
                 presents += 1;
                 if crate::preupscale::offload_server::test_fail_at() == Some(presents) {
                     // The test's failure (`NEURAL_FORGE_OFFLOAD_TEST_FAIL`): the fall-back, seen in a game.
@@ -1847,43 +1910,115 @@ unsafe extern "system" fn release_images(device: vk::Device, info: *const vk::Re
 mod tests {
     use super::*;
 
+    /// The second GPU's present says which game frame it shows: the number of the present the frame came from,
+    /// increasing over the swapchain's presents, skipped ones included.
+    #[test]
+    fn the_second_gpu_s_present_carries_the_number_of_the_game_frame_it_shows() {
+        let Some(rig) = Rig::new() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        rig.wait_for(&v, 1);
+        assert_eq!(rig.ids(), vec![1], "the game's first present");
+        // While the presenter is held, the game presents four times more (numbers 2 to 5); some of those frames are
+        // skipped, and the newest one shown last carries the number of the present it came from.
+        let held = rig.hold.lock().unwrap();
+        for shade in [20u8, 30, 40, 50] {
+            assert_eq!(rig.frame(&v, shade), vk::Result::SUCCESS);
+        }
+        drop(held);
+        rig.wait_for(&v, 5);
+        let (ids, (shown, skipped)) = (rig.ids(), v.ring.counts());
+        assert_eq!(shown + skipped, 5, "every present is accounted for");
+        assert_eq!(ids.len() as u64, shown, "one id per present the second GPU made");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "the ids increase over the swapchain: {ids:?}");
+        assert_eq!(*ids.last().unwrap(), 5, "the newest frame is the game's fifth present: {ids:?}");
+        assert!(shown < 5, "frames skipped while the presenter was held took numbers too: {shown} shown, {ids:?}");
+        assert_eq!(rig.shades().last(), Some(&50), "the last number is the newest frame's: {:?}", rig.shades());
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+    }
+
+    /// With `Second.present_id` false the layer chains no `VkPresentIdKHR` at all: the shower sees none.
+    #[test]
+    fn no_present_id_is_chained_when_the_second_has_no_present_id() {
+        let Some(rig) = Rig::with(false, false) else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        rig.wait_for(&v, 1);
+        assert!(rig.ids().is_empty(), "no VkPresentIdKHR is chained when Second.present_id is false: {:?}", rig.ids());
+        assert_eq!(rig.shades().last(), Some(&10), "the frame is shown");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
+    }
+
+    /// One present of the game: its number, and the frame its copy goes into (skipped when no slot is free).
+    fn present(ring: &Ring, idle: impl Fn(usize) -> bool) -> Option<(usize, u64)> {
+        let number = ring.count();
+        let k = ring.claim(idle)?;
+        ring.filled(k, number);
+        Some((k, number))
+    }
+
     #[test]
     fn the_newest_frame_wins_and_the_rest_count_as_skipped() {
-        let ring = Ring::new();
+        let ring = Ring::new(0);
         assert_eq!(ring.take(Duration::ZERO), Take::Idle);
         // Three presents while the presenter is away: each has a slot.
         let slots: Vec<usize> = (0..3).map(|_| ring.claim(|_| true).expect("a free slot")).collect();
-        let seqs: Vec<u64> = slots.iter().map(|&k| ring.filled(k)).collect();
+        let seqs: Vec<u64> = slots.iter().map(|&k| ring.filled(k, ring.count())).collect();
         assert_eq!(seqs, vec![1, 2, 3]);
         // A fourth replaces the oldest waiting frame.
         let k = ring.claim(|_| true).expect("the oldest waiting frame's slot");
         assert_eq!(k, slots[0]);
-        assert_eq!(ring.filled(k), 4);
+        assert_eq!(ring.filled(k, ring.count()), 4);
         assert_eq!(ring.counts(), (0, 1));
         // The presenter takes the newest; the two older ones are dropped.
-        assert_eq!(ring.take(Duration::ZERO), Take::Frame(slots[0], 4));
+        assert_eq!(ring.take(Duration::ZERO), Take::Frame(Frame { slot: slots[0], seq: 4, number: 4 }));
         assert_eq!(ring.counts(), (0, 3));
         // While it shows that one, two more presents have slots, a third replaces the older of them.
         let a = ring.claim(|_| true).unwrap();
-        ring.filled(a);
+        ring.filled(a, ring.count());
         let b = ring.claim(|_| true).unwrap();
-        ring.filled(b);
+        ring.filled(b, ring.count());
         assert!(a != slots[0] && b != slots[0] && a != b, "never the slot being shown");
         assert_eq!(ring.claim(|_| true), Some(a));
-        ring.filled(a);
+        ring.filled(a, ring.count());
         ring.done(slots[0], true);
         assert_eq!(ring.counts(), (1, 4));
-        assert_eq!(ring.take(Duration::ZERO), Take::Frame(a, 7));
+        assert_eq!(ring.take(Duration::ZERO), Take::Frame(Frame { slot: a, seq: 7, number: 7 }));
         ring.done(a, false);
         assert_eq!(ring.counts(), (1, 6), "the older one dropped, and the one that could not be shown");
     }
 
     #[test]
+    fn the_game_s_present_number_goes_with_its_frame_and_not_another_s() {
+        let ring = Ring::new(0);
+        // The first three presents: number and slot go together.
+        assert_eq!(present(&ring, |_| true), Some((0, 1)));
+        assert_eq!(present(&ring, |_| true), Some((1, 2)));
+        assert_eq!(present(&ring, |_| true), Some((2, 3)));
+        // The presenter shows the newest (number 3); the two older waiting frames are dropped.
+        assert_eq!(ring.take(Duration::ZERO), Take::Frame(Frame { slot: 2, seq: 3, number: 3 }));
+        // The next present gets no slot (the copies of the free ones are still running) and is skipped: it still has
+        // a number, and the next frame's number is the one after it.
+        assert_eq!(ring.count(), 4);
+        assert_eq!(ring.claim(|_| false), None);
+        assert_eq!(present(&ring, |k| k == 0), Some((0, 5)));
+        // Out of order slot reuse: the frame taken is the one in slot 0 (number 5), not the one shown from slot 2;
+        // the number read back is the one stored with that frame's pixels.
+        assert_eq!(ring.take(Duration::ZERO), Take::Frame(Frame { slot: 0, seq: 4, number: 5 }));
+        ring.done(0, true);
+        assert_eq!(ring.claim(|_| true), Some(0), "the slot just freed, while slot 2 is still being shown");
+        assert_eq!(ring.filled(0, ring.count()), 5);
+        assert_eq!(ring.take(Duration::ZERO), Take::Frame(Frame { slot: 0, seq: 5, number: 6 }));
+        // A ring that carries the presents of the swapchain it replaces starts where that one stopped.
+        assert_eq!(Ring::new(10_626).count(), 10_627);
+    }
+
+    #[test]
     fn a_slot_the_gpu_still_writes_is_never_given_and_the_frame_is_skipped() {
-        let ring = Ring::new();
+        let ring = Ring::new(0);
         for _ in 0..3 {
             let k = ring.claim(|_| true).unwrap();
-            ring.filled(k);
+            ring.filled(k, ring.count());
         }
         // Every waiting frame's copy is still running: the present has no slot and its own frame is skipped.
         assert_eq!(ring.claim(|_| false), None);
@@ -1901,11 +2036,11 @@ mod tests {
 
     #[test]
     fn a_waiting_presenter_wakes_for_a_frame_and_for_the_close() {
-        let ring = Arc::new(Ring::new());
+        let ring = Arc::new(Ring::new(0));
         let r = ring.clone();
         let t = std::thread::spawn(move || (r.take(Duration::from_secs(30)), r.take(Duration::from_secs(30))));
         let k = ring.claim(|_| true).unwrap();
-        let seq = ring.filled(k);
+        let frame = Frame { slot: k, seq: ring.filled(k, ring.count()), number: 1 };
         while ring.claim(|_| true).is_some_and(|j| {
             ring.abandon(j);
             ring.lock().slots[k] != SlotState::Showing
@@ -1913,7 +2048,7 @@ mod tests {
             std::thread::yield_now();
         }
         ring.close();
-        assert_eq!(t.join().unwrap(), (Take::Frame(k, seq), Take::Closed));
+        assert_eq!(t.join().unwrap(), (Take::Frame(frame), Take::Closed));
     }
 
     #[test]
@@ -2066,6 +2201,11 @@ mod tests {
         fail: Arc<AtomicBool>,
         timeout: Arc<AtomicBool>,
         metadata: Arc<AtomicUsize>,
+        /// The `VK_KHR_present_id` of every present the presenter made (none where it chained no id).
+        ids: Arc<Mutex<Vec<u64>>>,
+        /// The second device has the `presentId` feature on: where it is off, the id is recorded and the structure
+        /// taken out of the chain, so a driver without the feature never sees it.
+        feature: bool,
     }
 
     // SAFETY: handles, and a mapped pointer into memory it owns, used by the presenter thread only.
@@ -2121,7 +2261,28 @@ mod tests {
                 let mut texel = [0u8; 4];
                 std::ptr::copy_nonoverlapping(self.stage.ptr, texel.as_mut_ptr(), 4);
                 self.seen.lock().unwrap().push(texel);
-                match self.fns.queue_present(queue, info) {
+                let mut stripped = *info;
+                let mut node = info.p_next as *mut vk::BaseOutStructure;
+                let mut prev: *mut vk::BaseOutStructure = std::ptr::null_mut();
+                while !node.is_null() {
+                    if (*node).s_type == vk::StructureType::PRESENT_ID_KHR {
+                        let id = &*node.cast::<vk::PresentIdKHR>();
+                        self.ids.lock().unwrap().push(*id.p_present_ids);
+                        if !self.feature {
+                            // Unlink it, keeping every other structure of the chain.
+                            let next = (*node).p_next;
+                            if prev.is_null() {
+                                stripped.p_next = next.cast::<std::ffi::c_void>();
+                            } else {
+                                (*prev).p_next = next;
+                            }
+                        }
+                        break;
+                    }
+                    prev = node;
+                    node = (*node).p_next;
+                }
+                match self.fns.queue_present(queue, &stripped) {
                     Ok(false) => vk::Result::SUCCESS,
                     Ok(true) => vk::Result::SUBOPTIMAL_KHR,
                     Err(e) => e,
@@ -2150,6 +2311,7 @@ mod tests {
         second: Arc<Second>,
         surface: vk::SurfaceKHR,
         seen: Arc<Mutex<Vec<[u8; 4]>>>,
+        ids: Arc<Mutex<Vec<u64>>>,
         hold: Arc<Mutex<()>>,
         fail: Arc<AtomicBool>,
         timeout: Arc<AtomicBool>,
@@ -2163,11 +2325,13 @@ mod tests {
     impl Rig {
         /// `None` without a Vulkan device that has a headless surface and swapchains (lavapipe has both).
         fn new() -> Option<Self> {
-            Self::with(false)
+            Self::with(false, true)
         }
 
-        /// With `import`, both devices have `VK_EXT_external_memory_host` (`None` where it is not offered).
-        fn with(import: bool) -> Option<Self> {
+        /// With `import`, both devices have `VK_EXT_external_memory_host` (`None` where it is not offered). With
+        /// `present_id`, `Second.present_id`: the layer chains the present number, and the shower records it and
+        /// takes the structure out of the chain where the driver's device has the feature off.
+        fn with(import: bool, present_id: bool) -> Option<Self> {
             unsafe {
                 let entry = ash::Entry::load().ok()?;
                 let offered = entry.enumerate_instance_extension_properties(None).ok()?;
@@ -2195,15 +2359,26 @@ mod tests {
                 {
                     return None;
                 }
-                let device = || {
+                // The second device enables the feature where the GPU has it; the shower takes the structure out of
+                // the chain where it is off, so the driver never sees it without the feature on.
+                let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let feature = crate::preupscale::offload::present_id_feature(&instance, physical, &mut present_id_features);
+                let mut make = |id: bool| {
                     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
                     let mut exts = vec![ash::khr::swapchain::NAME.as_ptr()];
                     if import {
                         exts.push(crate::EXTERNAL_MEMORY_HOST_EXTENSION.as_ptr());
                     }
-                    instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts), None).ok()
+                    if id {
+                        exts.push(ash::khr::present_id::NAME.as_ptr());
+                    }
+                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
+                    if id {
+                        info = info.push_next(&mut present_id_features);
+                    }
+                    instance.create_device(physical, &info, None).ok()
                 };
-                let (game, other) = (device()?, device()?);
+                let (game, other) = (make(false)?, make(feature)?);
                 let queue = game.get_device_queue(0, 0);
                 let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(0).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
                 let pool = game.create_command_pool(&pool_info, None).ok()?;
@@ -2214,6 +2389,7 @@ mod tests {
                     other.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(other_pool).command_buffer_count(1)).ok()?[0];
                 let stage = Stage::new(&other, &instance, physical, 4, vk::BufferUsageFlags::TRANSFER_DST, true).ok()?;
                 let (seen, hold, fail, timeout, metadata) = (Arc::default(), Arc::default(), Arc::default(), Arc::default(), Arc::default());
+                let ids = Arc::default();
                 let other_parts = (other.clone(), other_pool, stage.buffer, stage.memory);
                 let shower = Plain {
                     fns: ash::khr::swapchain::Device::new(&instance, &other),
@@ -2226,6 +2402,8 @@ mod tests {
                     fail: Arc::clone(&fail),
                     timeout: Arc::clone(&timeout),
                     metadata: Arc::clone(&metadata),
+                    ids: Arc::clone(&ids),
+                    feature,
                 };
                 let _ = shower.pool;
                 let other_queue = other.get_device_queue(0, 0);
@@ -2239,6 +2417,7 @@ mod tests {
                     Box::new(shower),
                     "the test's second device".into(),
                     import,
+                    present_id,
                     None,
                 ));
                 Some(Self {
@@ -2253,6 +2432,7 @@ mod tests {
                     second,
                     surface,
                     seen,
+                    ids,
                     hold,
                     fail,
                     timeout,
@@ -2355,6 +2535,11 @@ mod tests {
             }
         }
 
+        /// The present ids the presenter's presents carried, in order.
+        fn ids(&self) -> Vec<u64> {
+            self.ids.lock().unwrap().clone()
+        }
+
         /// The shades shown so far (the red channel of each shown frame's first texel; BGRA).
         fn shades(&self) -> Vec<u8> {
             self.seen.lock().unwrap().iter().map(|t| t[2]).collect()
@@ -2406,7 +2591,7 @@ mod tests {
     /// with nothing copied by the CPU.
     #[test]
     fn frames_cross_through_host_memory_both_devices_import() {
-        let Some(rig) = Rig::with(true) else { return };
+        let Some(rig) = Rig::with(true, true) else { return };
         let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
         assert_eq!(v.shared_slots(), SLOTS);
         for n in 0..9u64 {
