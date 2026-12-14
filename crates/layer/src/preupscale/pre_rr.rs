@@ -377,6 +377,11 @@ pub(crate) fn frame_gains(f: &FrameInputs) -> (Vec<f32>, Vec<f32>) {
 /// `shaders/preupscale_rr_gain.comp`.
 const GAIN_SPV: &[u8] = include_bytes!("../../shaders/preupscale_rr_gain.spv");
 
+/// `shaders/preupscale_rr_gain_old.comp`: the fused apply (one stage 0 that linearises both images per tap), which the
+/// bit-for-bit tests build the apply from and compare against the luminance stage's split.
+#[cfg(test)]
+const OLD_GAIN_SPV: &[u8] = include_bytes!("../../shaders/preupscale_rr_gain_old.spv");
+
 /// The gain shader's push constants: the decode's ([`super::hdr::HdrPush`]) and then its own (append only, here and in
 /// the shader's `Params`).
 #[repr(C)]
@@ -433,16 +438,22 @@ pub(crate) fn frame_keep(histories: &mut Histories, extent: (u32, u32), identifi
 }
 
 /// The GPU apply of a hold before Ray Reconstruction, for one extent (the HDR pass's): the gain pipeline, its set (the
-/// Ray Reconstruction slot's two history buffers and the gain buffer; the decode's set is bound beside it) and the
-/// slot's [`Histories`]. Separate from everything the Super Resolution holds keep: nothing here is read by them.
+/// Ray Reconstruction slot's two history buffers, the gain buffer and the luminance buffer stage 2 writes; the decode's
+/// set is bound beside it) and the slot's [`Histories`]. Separate from everything the Super Resolution holds keep:
+/// nothing here is read by them.
 pub(crate) struct Gpu {
-    set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    history: [Option<super::hdr::DeviceBuffer>; 2],
-    gain: Option<super::hdr::DeviceBuffer>,
+    pub(crate) set: vk::DescriptorSet,
+    pub(crate) history: [Option<super::hdr::DeviceBuffer>; 2],
+    pub(crate) gain: Option<super::hdr::DeviceBuffer>,
+    /// Two f32 per pixel (the answer's and the encoded proxy's linear-light luminances), written by stage 2 and read
+    /// by stage 0's 5x5; made, sized and freed with the histories.
+    luma: Option<super::hdr::DeviceBuffer>,
+    /// The pipeline's SPIR-V ([`GAIN_SPV`], or the fused [`OLD_GAIN_SPV`] in the bit-for-bit tests).
+    spv: &'static [u8],
     extent: (u32, u32),
     /// Which history buffer the next frame reads ([`GainPush::flip`]).
     flip: std::cell::Cell<u32>,
@@ -467,6 +478,35 @@ impl Gpu {
         width: u32,
         height: u32,
     ) -> Option<Self> {
+        unsafe { Self::build_with(GAIN_SPV, device, instance, physical_device, hdr_set_layout, width, height) }
+    }
+
+    /// As [`Self::build`], with the pipeline from the fused shader ([`OLD_GAIN_SPV`]) the bit-for-bit tests compare
+    /// against; it runs the same [`Self::record`] (its stage 2 dispatch is the fused stage 0 to that shader).
+    ///
+    /// # Safety
+    /// As [`Self::build`].
+    #[cfg(test)]
+    pub(crate) unsafe fn build_old(
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        hdr_set_layout: vk::DescriptorSetLayout,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        unsafe { Self::build_with(OLD_GAIN_SPV, device, instance, physical_device, hdr_set_layout, width, height) }
+    }
+
+    unsafe fn build_with(
+        spv: &'static [u8],
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        hdr_set_layout: vk::DescriptorSetLayout,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
         let mut g = Self {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
@@ -475,6 +515,8 @@ impl Gpu {
             set: vk::DescriptorSet::null(),
             history: [None, None],
             gain: None,
+            luma: None,
+            spv,
             extent: (width, height),
             flip: std::cell::Cell::new(0),
             histories: std::cell::RefCell::new(Histories::default()),
@@ -507,7 +549,7 @@ impl Gpu {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
-        let bindings = [binding(0), binding(1), binding(2), binding(3), binding(4)];
+        let bindings = [binding(0), binding(1), binding(2), binding(3), binding(4), binding(5)];
         let bytes = u64::from(self.extent.0) * u64::from(self.extent.1) * 4;
         // SAFETY: forwarded.
         unsafe {
@@ -517,8 +559,8 @@ impl Gpu {
             self.pipeline_layout = device
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(std::slice::from_ref(&push)), None)
                 .ok()?;
-            self.pipeline = super::hdr::compute_pipeline(device, self.pipeline_layout, GAIN_SPV)?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 5 }];
+            self.pipeline = super::hdr::compute_pipeline(device, self.pipeline_layout, self.spv)?;
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 6 }];
             self.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
             self.set = device
                 .allocate_descriptor_sets(
@@ -531,10 +573,11 @@ impl Gpu {
             self.history[0] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             self.history[1] = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
             self.gain = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes)?);
+            self.luma = Some(super::hdr::DeviceBuffer::new(device, instance, physical_device, bytes * 2)?);
             let buffer = |b: &Option<super::hdr::DeviceBuffer>| b.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
             // Bindings 3 and 4 point at the gain buffer until [`Self::bind_pass`] binds the native pass's (never read
             // before: the motion mode and the cut check are 0 without them).
-            let infos = [&self.history[0], &self.history[1], &self.gain, &self.gain, &self.gain]
+            let infos = [&self.history[0], &self.history[1], &self.gain, &self.gain, &self.gain, &self.luma]
                 .map(|b| [vk::DescriptorBufferInfo { buffer: buffer(b), offset: 0, range: vk::WHOLE_SIZE }]);
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
@@ -577,8 +620,9 @@ impl Gpu {
         self.frame.set(frame);
     }
 
-    /// Records the apply in place of the decode, after the answer's copy into the HDR pass's answer image: the gains
-    /// and the next history over the extent, a barrier, the gain multiplied onto the colour input. `hdr_set` is the
+    /// Records the apply in place of the decode, after the answer's copy into the HDR pass's answer image: the two
+    /// luminances per pixel over the extent, a barrier, the gains and the next history over the extent, a barrier, the
+    /// gain multiplied onto the colour input. `hdr_set` is the
     /// HDR pass's set (bound as set 0), `push` its push constants for this hold. The caller closes with a
     /// `COMPUTE_SHADER/SHADER_WRITE` barrier as after the decode.
     ///
@@ -617,7 +661,7 @@ impl Gpu {
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[hdr_set, self.set], &[]);
-            for stage in 0..2u32 {
+            for stage in [2u32, 0u32, 1u32] {
                 let p = GainPush {
                     hdr: push,
                     stage,
@@ -632,7 +676,7 @@ impl Gpu {
                 // SAFETY: `GainPush` is `repr(C)`, plain data; read as bytes for its own size.
                 let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<GainPush>());
                 device.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
-                if stage == 1 {
+                if stage != 2 {
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -654,7 +698,7 @@ impl Gpu {
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded; destroying the pool frees the set; null handles are ignored.
         unsafe {
-            for b in self.history.iter().chain(std::iter::once(&self.gain)).flatten() {
+            for b in self.history.iter().chain(std::iter::once(&self.gain)).chain(std::iter::once(&self.luma)).flatten() {
                 b.destroy(device);
             }
             device.destroy_descriptor_pool(self.pool, None);
@@ -981,6 +1025,101 @@ mod tests {
             eprintln!("pre-RR moving disc ({mode} vectors): old trail {:.6}, change {:.6}; new trail {:.6}, change {:.6} stops", old.0, old.1, new.0, new.1);
             assert!(new.0 < 0.05 && old.0 > 0.05, "{mode}: trail {measured:?}");
             assert!(new.1 < 0.05 && old.1 > 0.05, "{mode}: change {measured:?}");
+        }
+    }
+
+    /// The shader's `linear_light` (and its `srgb_eotf`), step for step: the LINEAR flag clamps to 0..1, else the
+    /// sRGB EOTF with a NaN channel read as 0.
+    fn shader_linear_light(code: [f32; 3], linear: bool) -> [f32; 3] {
+        if linear {
+            [code[0].clamp(0.0, 1.0), code[1].clamp(0.0, 1.0), code[2].clamp(0.0, 1.0)]
+        } else {
+            let eotf = |s: f32| {
+                let s = if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            [eotf(code[0]), eotf(code[1]), eotf(code[2])]
+        }
+    }
+
+    /// The fused stage 0 the luminance split replaced (`preupscale_rr_gain_old.comp`): linearises both images per tap,
+    /// in the shader's addition order, then the same tail as [`current_gain`] and [`frame_gains`]' blend.
+    fn fused_frame_gains(answers: &[[f32; 3]], proxy: &[[f32; 3]], w: u32, h: u32, history: Option<&[f32]>, keep: f32, linear: bool) -> (Vec<f32>, Vec<f32>) {
+        let at = |values: &[[f32; 3]], x: i64, y: i64| {
+            let (x, y) = (x.clamp(0, i64::from(w) - 1) as usize, y.clamp(0, i64::from(h) - 1) as usize);
+            values[y * w as usize + x]
+        };
+        let (mut gains, mut kept) = (Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let (mut a_sum, mut p_sum, mut sum, mut squares) = (0.0, 0.0, 0.0, 0.0);
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let a = luminance(shader_linear_light(at(answers, i64::from(x) + dx, i64::from(y) + dy), linear));
+                        let p = luminance(shader_linear_light(at(proxy, i64::from(x) + dx, i64::from(y) + dy), linear));
+                        a_sum += a;
+                        p_sum += p;
+                        let ratio = (a / p.max(DARK)).clamp(0.25, 4.0);
+                        sum += ratio;
+                        squares += ratio * ratio;
+                    }
+                }
+                let valid = a_sum.is_finite() && p_sum.is_finite() && p_sum / 25.0 > DARK;
+                let mean = sum / 25.0;
+                let error = ((squares / 25.0 - mean * mean).max(0.0) / 25.0).sqrt();
+                let now = gain(a_sum / 25.0, p_sum / 25.0);
+                let previous = history.map(|history| history[(y * w + x) as usize]);
+                let g = if valid { blend(now, previous, error, keep) } else { 1.0 };
+                gains.push(g);
+                kept.push(g);
+            }
+        }
+        (gains, kept)
+    }
+
+    /// The luminance stage's split writes bit for bit what the fused stage 0 wrote: each pixel's two luminances once
+    /// (stored as f32, exact), the same additions in the same order. Random frames with NaN, infinities, dark areas,
+    /// edges and a history, in both transfers.
+    #[test]
+    fn the_luminance_split_is_bit_for_bit_the_fused_stage_on_the_cpu() {
+        let (w, h) = (23u32, 11u32);
+        let n = (w * h) as usize;
+        let mut seed = 0x2545F491u32;
+        let mut draw = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let pool = [0.0f32, -0.25, 1.0e-5, 0.004, 0.04045, 0.1, 0.35, 0.5, 1.0, 3.0, 64.0, 60000.0, f32::NAN, f32::INFINITY];
+        let mut pick = || pool[(draw() % pool.len() as u32) as usize];
+        for linear in [false, true] {
+            let answer_rgb: Vec<[f32; 3]> = (0..n).map(|_| [pick(), pick(), pick()]).collect();
+            let proxy_rgb: Vec<[f32; 3]> = (0..n).map(|_| [pick(), pick(), pick()]).collect();
+            let history: Vec<f32> = (0..n).map(|_| pick()).collect();
+            // The split's stage 2: each pixel's pair once, then the reference's 5x5 over the pairs.
+            let luma = |values: &[[f32; 3]]| -> Vec<f32> { values.iter().map(|c| luminance(shader_linear_light(*c, linear))).collect() };
+            let (answers, proxies) = (luma(&answer_rgb), luma(&proxy_rgb));
+            let split = frame_gains(&FrameInputs {
+                answers: Grid { width: w, height: h, values: &answers },
+                proxy: Grid { width: w, height: h, values: &proxies },
+                history: Some(&history),
+                mvec: None,
+                mv_scale: (1.0, 1.0),
+                jitter_change: (0.0, 0.0),
+            });
+            let fused = fused_frame_gains(&answer_rgb, &proxy_rgb, w, h, Some(&history), KEEP_IN_PLACE, linear);
+            assert_eq!(split.0.len(), fused.0.len());
+            for (a, b) in split.0.iter().zip(&fused.0) {
+                assert_eq!(a.to_bits(), b.to_bits(), "gain at transfer {}", if linear { "linear" } else { "sRGB" });
+            }
+            for (a, b) in split.1.iter().zip(&fused.1) {
+                assert_eq!(a.to_bits(), b.to_bits(), "kept history");
+            }
         }
     }
 
