@@ -23,11 +23,17 @@ the second device, and the game has to get something else to render into.
    asked), after `vkGetPhysicalDeviceSurfaceSupportKHR` and the surface's formats and modes were asked of the second
    GPU.
 3. **Present is a hand-off.** The game's `vkQueuePresentKHR` submits one copy on the game's queue (image to a
-   host-memory staging buffer, after the present's wait semaphores) and returns. Three staging slots: one the second
-   GPU is working on, one holding the newest finished frame, one free to write. A frame that finds no slot replaces
-   the waiting one or is dropped; both count as skipped.
-4. **A presenter thread** takes the newest slot once its copy finished, uploads it into the next image of the real
-   swapchain on the second device and presents it through the layer's own finished-frame path, run on that device.
+   host-memory staging buffer, after the present's wait semaphores) and returns. Five staging slots hold one frame
+   being shown and four queued render/copies (the CPU three frames ahead). A frame that finds no free slot replaces
+   the oldest waiting frame whose copy finished, or is dropped; both count as skipped. Compared with three slots,
+   this costs another 63.3 MiB at 3840x2160 and 4 bytes per pixel in shared host memory, or 126.6 MiB with a staging
+   buffer per device; scRGB doubles those amounts.
+4. **A presenter thread** checks the copy fences and takes the newest **finished** frame. Only older finished
+   frames are dropped and counted as skipped; copies still running stay Ready. When none is finished, it waits
+   for any pending copy to finish, checking for close at most every 10 ms without holding the ring lock. The slots
+   in that wait are reserved so the game cannot reuse them and reset their fences. Copy errors and the five-second
+   fence timeout fail the mode as before. It uploads the selected frame into the next image of the real swapchain
+   on the second device and presents it through the layer's own finished-frame path, run on that device.
    The second device gets a device record of its own (`NeuralForgeDeviceInfo`), so capture, network, composition,
    HDR path, sharpening, hotkey, captures and Status work there exactly as they do on a game's device. Each slot's
    staging is host memory both devices import (`VK_EXT_external_memory_host`), so the game's GPU writes the frame
@@ -86,7 +92,9 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
 
 ## Tests (lavapipe)
 
-Hand-off ring (newest wins, skipped counts), acquire/present image states, the newer commands' wrappers, and full
+Hand-off ring (newest finished frame wins, pending copies survive, reserved fences, close and skipped counts), a
+virtual-clock pacing emulator (55.6 fps, CPU zero to three frames ahead, presenter 1 or 10 ms, three/four/five slots
+and the old selection for comparison), acquire/present image states, the newer commands' wrappers, and full
 runs with a real swapchain on a second lavapipe device (headless surface): frames arrive unchanged (copied, and
 through imported host memory), skip under a slow presenter, recreate, failure falls back with `OUT_OF_DATE` and
 leaves the surface free, a swapchain that cannot be shown is refused.

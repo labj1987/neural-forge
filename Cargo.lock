@@ -722,7 +722,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cache-replay"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "half",
  "serde_json",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "ashpd",
  "async-channel",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge-cli"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "neural-forge-protocol",
  "neural-forge-supervisor",
@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge-layer"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "ash",
  "cache-replay",
@@ -3838,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge-native"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "ash",
  "cc",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge-protocol"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "libc",
  "rustix",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "neural-forge-supervisor"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
@@ -8173,7 +8173,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "4.7.0"
+version = "4.7.1"
 dependencies = [
  "ash",
  "libc",
