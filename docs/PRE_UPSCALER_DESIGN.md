@@ -2205,11 +2205,17 @@ How it is wired:
   is not called, so the post path stays off as with Super Resolution). The hold itself is Super Resolution's, unchanged
   (capture, encode, network, and the native history): only the write-back differs.
 - **The apply.** `Target::pre_rr` reaches the native hold, which builds `pre_rr::Gpu` beside the HDR pass
-  (`HdrPass::ensure_pre_rr`: its own two history buffers and gain buffer, nothing Super Resolution's holds read) and
+  (`HdrPass::ensure_pre_rr`: its own two history buffers, gain buffer and luminance buffer, nothing Super Resolution's
+  holds read; the luminance buffer is made, sized and freed with the histories) and
   marks the cache's hold `armed`, so the edit cache refreshes every time (the edit it carries is the answer's, which
-  this hold does not write). `HdrPass::record_decode` then records the gain shader in place of the decode: stage 0
-  computes, per pixel, the 5x5 ratio of sums and the standard error in linear proxy light, bounds and blends the
-  previous gain and writes that gain to the next history; stage 1 multiplies the full colour input by the gain. The lavapipe test
+  this hold does not write). `HdrPass::record_decode` then records the gain shader in place of the decode: stage 2
+  writes each pixel's two linear-light luminances (the answer's and the encoded proxy's, an f32 pair) once, so the
+  5x5 converts no pixel 25 times; stage 0 sums those 25 pairs -- no `pow()` in the neighbourhood -- computes the ratio
+  of sums and the standard error in linear proxy light, bounds and blends the previous gain and writes that gain to the
+  next history; stage 1 multiplies the full colour input by the gain. The split is bit for bit the fused two-dispatch
+  apply it replaced (kept as `shaders/preupscale_rr_gain_old.comp`): the same linear light per tap, stored as f32,
+  summed in the same order (`the_luminance_stage_split_is_bit_for_bit_the_fused_apply_on_the_gpu` on the GPU,
+  `the_luminance_split_is_bit_for_bit_the_fused_stage_on_the_cpu` beside it). The lavapipe test
   `the_gain_before_ray_reconstruction_matches_its_cpu_reference` checks it against `pre_rr::frame_gains` over two frames,
   and `a_split_hold_before_ray_reconstruction_applies_the_gain_with_its_history` runs the split native hold with it.
 - **A second GPU.** With the network asked onto another GPU (`NEURAL_FORGE_OFFLOAD_GPU`) a hold before RR would write
@@ -2263,8 +2269,12 @@ Cyberpunk 2077, 3840x2160, DLSS Quality, path tracing and RR, one RTX 4090, buil
 held at 2560x1440, with no error or fallback in about 10 minutes; edges are clean and show no trail in stills. Model on
 32.6-32.7 fps, off 54.8-54.9: about 12 ms more per frame, of which the network is 7.96 ms.
 
-Still to do: judge the flicker on a moving picture, find where the other 4 ms go (the gain's 5x5 reads, the copies and
-the encode are not timed apart), and the A/B against the after-RR path.
+The mode's own GPU time is not where the other 4 ms go: at 2560x1440 on an RTX 5070 the gain's stages took 0.71 ms with
+sRGB (fused) and take 0.39 ms with the luminances written once (0.42 and 0.39 ms with the linear transfer;
+`pre_rr_stage_times_at_2560x1440`, the best of 60). The luminances cost 8 bytes a pixel, 28 MiB at that size.
+
+Still to do: judge the flicker on a moving picture, time the rest of the hold (the copies, the encode, the waits between
+the queues) with the network in a path-traced game, and the A/B against the after-RR path.
 
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 

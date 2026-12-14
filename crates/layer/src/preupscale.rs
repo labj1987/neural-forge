@@ -12220,6 +12220,246 @@ mod tests {
         }
     }
 
+    /// Copies `count` f32 of a storage buffer into a readable host buffer (the apply's gains and histories).
+    fn read_f32_buffer(gpu: &Gpu, buffer: vk::Buffer, count: usize) -> Vec<f32> {
+        let d = &gpu.device;
+        let host = own_host_buffer(d, &gpu.instance, gpu.physical, count as u64 * 4).unwrap();
+        gpu.one_shot(|cmd| unsafe {
+            let to_transfer = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[to_transfer],
+                &[],
+                &[],
+            );
+            let copy = [vk::BufferCopy { size: count as u64 * 4, ..Default::default() }];
+            d.cmd_copy_buffer(cmd, buffer, host.buffer, &copy);
+            let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
+        });
+        let out = unsafe { std::slice::from_raw_parts(host.ptr, count * 4) }.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        unsafe { host.destroy(d) };
+        out
+    }
+
+    /// The luminance stage's split (`preupscale_rr_gain.comp`) is bit for bit the fused stage 0 it replaced
+    /// (`preupscale_rr_gain_old.comp`): the same gains and histories in both applies' buffers, and the same colour
+    /// after, over the same random frames (NaN, infinities, dark and negative values, edges, a frame with an unusable
+    /// exposure) in every transfer. Both passes run the same frames in the same order, so their slots and flips stay
+    /// alike.
+    #[test]
+    fn the_luminance_stage_split_is_bit_for_bit_the_fused_apply_on_the_gpu() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR bit-for-bit test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (19u32, 11u32);
+        let d = &gpu.device;
+        let mut seed = 0x9E3779B9u32;
+        let mut draw = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let pool = [0.0f32, -0.25, 1.0e-5, 0.004, 0.04045, 0.1, 0.35, 0.5, 1.0, 3.0, 64.0, 60000.0, f32::NAN, f32::INFINITY];
+        let mut pick = || pool[(draw() % pool.len() as u32) as usize];
+        for transfer in [hdr::LINEAR, 0u32, hdr::ACES] {
+            let scene = frame(w, h, |_, _| [pick(), pick(), pick()]);
+            // The same three answers for both passes: a normal one, one for the frame with an unusable exposure,
+            // and one with a NaN answer texel resuming on the other history buffer.
+            let values: Vec<[f32; 3]> = (0..w * h).map(|_| [pick(), pick(), pick()]).collect();
+            let answers: [Vec<u16>; 3] = [0.4f32, 1.7, 0.9].map(|scale| {
+                padded_answer((w, h), |x, y| {
+                    let v = values[(y * w + x) as usize];
+                    [v[0] * scale, v[1] * scale, v[2]]
+                })
+            });
+            let answers = [answers[0].clone(), answers[1].clone(), {
+                let mut resumed = answers[2].clone();
+                resumed[4 * 7] = 0x7e00; // a NaN answer texel
+                resumed
+            }];
+            let texels = (w * h) as usize;
+            let mut runs = Vec::new();
+            for old in [true, false] {
+                let (image, memory) = gpu.image(w, h);
+                let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+                pass.set_transfer(transfer);
+                if old {
+                    pass.pre_rr =
+                        Some(unsafe { pre_rr::Gpu::build_old(d, &gpu.instance, gpu.physical, pass.set_layout, w, h) }.expect("the fused apply builds"));
+                } else {
+                    assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) }, "the apply builds");
+                }
+                assert!(unsafe { pass.bind_colour(d, image) });
+                runs.push((image, memory, pass));
+            }
+            // A normal frame, one with an unusable exposure (gain 1, NaN history), and one resuming.
+            for (n, e) in [0.25f32, 0.0, 0.25].into_iter().enumerate() {
+                let answer = &answers[n];
+                let after =
+                    runs.iter().map(|(image, _, pass)| writeback_once(&gpu, pass, *image, (w, h), &scene, answer, (1.0, e), Some(9))).collect::<Vec<_>>();
+                assert_eq!(after[0], after[1], "the colour after frame {n}, transfer {transfer}");
+                let read = |old: bool| {
+                    let g = runs[usize::from(old)].2.pre_rr_gpu().expect("built");
+                    let gains = read_f32_buffer(&gpu, g.gain.as_ref().unwrap().buffer, texels);
+                    let written = if n % 2 == 0 { &g.history[1] } else { &g.history[0] };
+                    let history = read_f32_buffer(&gpu, written.as_ref().unwrap().buffer, texels);
+                    (gains, history)
+                };
+                let (old_gains, old_history) = read(true);
+                let (gains, history) = read(false);
+                assert_eq!(
+                    gains.iter().map(|g| g.to_bits()).collect::<Vec<u32>>(),
+                    old_gains.iter().map(|g| g.to_bits()).collect::<Vec<u32>>(),
+                    "gains, frame {n}"
+                );
+                assert_eq!(
+                    history.iter().map(|g| g.to_bits()).collect::<Vec<u32>>(),
+                    old_history.iter().map(|g| g.to_bits()).collect::<Vec<u32>>(),
+                    "history, frame {n}"
+                );
+            }
+            for (image, memory, pass) in runs.into_iter() {
+                unsafe {
+                    pass.destroy(d);
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                }
+            }
+        }
+    }
+
+    /// The mode's own stages at 2560x1440, timed apart: the new apply's three dispatches (luminances, gains and
+    /// history, apply) against the old fused two. Lavapipe's times say nothing about a real GPU; the manager runs
+    /// this on an RTX 5070.
+    #[ignore]
+    #[test]
+    fn pre_rr_stage_times_at_2560x1440() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let (w, h) = (2560u32, 1440u32);
+        let (pw, ph) = padded(w, h);
+        let d = &gpu.device;
+        let scene = frame(w, h, |x, y| {
+            [0.02 + 0.1 * ((x * 7 + y * 3) % 13) as f32 / 13.0, 0.05 + 0.2 * ((x + y) % 17) as f32 / 17.0, 0.01 + 0.3 * ((x * 5 + y) % 11) as f32 / 11.0]
+        });
+        let answer = padded_answer((w, h), |x, y| [0.03 + 0.1 * ((x + 2 * y) % 9) as f32 / 9.0, 0.06, 0.02]);
+        let source = own_host_buffer_with(d, &gpu.instance, gpu.physical, u64::from(pw * ph) * 8, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr().cast::<u8>(), source.ptr, answer.len() * 2) };
+        let period = f64::from(unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }.limits.timestamp_period);
+        let groups = (w.div_ceil(8), h.div_ceil(8));
+        // sRGB is where the fused stage converted every neighbour again (three pow() each).
+        for (transfer, name, old) in [(hdr::LINEAR, "linear", true), (hdr::LINEAR, "linear", false), (0, "sRGB", true), (0, "sRGB", false)] {
+            let (image, memory) = gpu.image(w, h);
+            let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+            pass.set_transfer(transfer);
+            if old {
+                pass.pre_rr = Some(unsafe { pre_rr::Gpu::build_old(d, &gpu.instance, gpu.physical, pass.set_layout, w, h) }.expect("the fused apply builds"));
+            } else {
+                assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+            }
+            assert!(unsafe { pass.bind_colour(d, image) });
+            let stages: Vec<u32> = if old { vec![0, 1] } else { vec![2, 0, 1] };
+            let queries = unsafe {
+                d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(stages.len() as u32 + 1), None)
+            }
+            .unwrap();
+            gpu.upload(image, w, h, &scene);
+            // The best of several, so a card still at its idle clocks does not count.
+            let mut best = [f64::MAX; 3];
+            for _ in 0..60 {
+                gpu.one_shot(|cmd| unsafe {
+                    d.cmd_fill_buffer(cmd, pass.exposure_buffer(), 0, 4, u32::from(f32_to_f16(1.0)));
+                    let open = [pass.encoded_to_general(), pass.answer_to_general()];
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &open,
+                    );
+                    pass.record_encode(d, cmd, None, 1.0);
+                    let encoded = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[encoded],
+                        &[],
+                        &[],
+                    );
+                    let g = pass.pre_rr_gpu().expect("built");
+                    d.cmd_reset_query_pool(cmd, queries, 0, stages.len() as u32 + 1);
+                    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, queries, 0);
+                    for (i, stage) in stages.iter().enumerate() {
+                        let p = pre_rr::GainPush {
+                            hdr: pass.push(1.0),
+                            stage: *stage,
+                            flip: 0,
+                            keep: 0.0,
+                            unused: 0,
+                            mv_scale: [0.0; 2],
+                            jitter_change: [0.0; 2],
+                            motion: 0,
+                            cut_check: 0,
+                        };
+                        // SAFETY: `GainPush` is `repr(C)`, plain data; read as bytes for its own size.
+                        let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&p).cast::<u8>(), std::mem::size_of::<pre_rr::GainPush>());
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, g.pipeline);
+                        d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, g.pipeline_layout, 0, &[pass.set, g.set], &[]);
+                        d.cmd_push_constants(cmd, g.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+                        d.cmd_dispatch(cmd, groups.0, groups.1, 1);
+                        d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, queries, i as u32 + 1);
+                        if i + 1 < stages.len() {
+                            let between = vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                            d.cmd_pipeline_barrier(
+                                cmd,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::DependencyFlags::empty(),
+                                &[between],
+                                &[],
+                                &[],
+                            );
+                        }
+                    }
+                });
+                let mut ticks = [0u64; 4];
+                unsafe { d.get_query_pool_results(queries, 0, &mut ticks[..stages.len() + 1], vk::QueryResultFlags::TYPE_64) }.unwrap();
+                for (a, b) in best.iter_mut().enumerate().take(stages.len()) {
+                    *b = b.min((ticks[a + 1] - ticks[a]) as f64 * period / 1.0e6);
+                }
+            }
+            let total: f64 = best[..stages.len()].iter().sum();
+            if old {
+                eprintln!("pre-RR at {w}x{h}, {name}: old gains {:.3} ms, apply {:.3} ms, all {total:.3} ms", best[0], best[1]);
+            } else {
+                eprintln!("pre-RR at {w}x{h}, {name}: new luminances {:.3} ms, gains {:.3} ms, apply {:.3} ms, all {total:.3} ms", best[0], best[1], best[2]);
+            }
+            unsafe {
+                d.destroy_query_pool(queries, None);
+                pass.destroy(d);
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+            }
+        }
+        unsafe { source.destroy(d) };
+    }
+
     /// One write-back of `answer` (padded RGBA16F halves) over `scene` in `pass` (bound to `image`), as the hold records
     /// it (encode, then the decode or, with `pre_rr`, the apply before Ray Reconstruction); returns the colour input after.
     #[allow(clippy::too_many_arguments)]
