@@ -4,6 +4,17 @@ One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.
 
+## 4.8.0 — 2026-12-14
+
+- The finished frame can go to a viewer program on the second GPU instead of a screen (#63). Set
+  `NEURAL_FORGE_SECOND_GPU_SINK=/path/to/viewer.sock` together with the second GPU showing the frame itself; the viewer
+  listens on that socket and reads each frame straight from the second GPU's memory, with the game's frame number. It
+  can be closed and started again while the game runs. 8-bit SDR only for now, and the game's own window stays black.
+  `cargo xtask finished-frame-probe --sink` is a small test viewer, and the example for writing one.
+- New, experimental and off by default: `NEURAL_FORGE_PRE_RR=1` runs the model before DLSS Ray Reconstruction instead
+  of after it, without flicker or trails in our tests (#63). It is slow: in Cyberpunk 2077 at 4K on an RTX 4090 it cost
+  12 ms a frame. The method that keeps it steady comes from SpatialHub Neural 0.5.29 by the-cave-dweller, with thanks.
+
 ## 4.7.1 — 2026-12-13
 
 - When the second GPU shows the frame itself, it now shows every frame it can keep up with. Before, it could show only
