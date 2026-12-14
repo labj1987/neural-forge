@@ -122,6 +122,7 @@ pub(crate) mod placement;
 pub(crate) mod post_flow;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod post_history;
+pub(crate) mod pre_rr;
 pub(crate) mod probe_image;
 pub(crate) mod restore;
 #[cfg(target_arch = "x86_64")]
@@ -876,6 +877,9 @@ pub(crate) struct Inputs {
     /// DLSS's exposure input (`ExposureTexture`), which the HDR encode multiplies in; `None` when the game gives DLSS
     /// none (the exposure is measured from the frame then).
     pub exposure_input: Option<(vk::Image, ImageDesc)>,
+    /// Ray Reconstruction's inputs, identified because `NEURAL_FORGE_PRE_RR=1` ([`pre_rr`]): a hold of them applies the
+    /// gain in place of the network's answer. `false` for Super Resolution's (every identification without the switch).
+    pub pre_rr: bool,
 }
 
 /// The motion-vector formats the hold inside DLSS's buffer copies into its RG16F staging image: RG16F as it is,
@@ -1414,8 +1418,9 @@ pub(crate) struct LaunchRefs {
 
 impl LaunchRefs {
     /// The buffer's Super Resolution evaluate, if it carries one: the hold point before the upscaler.
+    /// With `NEURAL_FORGE_PRE_RR=1`, Ray Reconstruction's evaluate is that hold point too ([`pre_rr::holds_before`]).
     pub(crate) fn sr(&self) -> Option<crate::ngx_ring::Record> {
-        self.ngx.filter(|r| !r.is_rr())
+        self.ngx.filter(|r| pre_rr::holds(r.is_rr()))
     }
 }
 
@@ -1762,6 +1767,8 @@ pub(crate) struct InlinePoint {
     /// copy): at the colour input's extent, in a layout [`depth_copy_layout`] takes.
     pub depth_input: Option<Aux>,
     pub identification: u64,
+    /// A hold before Ray Reconstruction ([`Inputs::pre_rr`]).
+    pub pre_rr: bool,
     pub hazard: Hazard,
     /// The stage this hold runs at and which passes ([`placement::Hold`]).
     pub hold: placement::Hold,
@@ -1949,6 +1956,12 @@ impl Tracker {
         self.rr
     }
 
+    /// Ray Reconstruction's inputs are identified for a hold before it (`NEURAL_FORGE_PRE_RR=1`, [`Inputs::pre_rr`]):
+    /// the placements then treat it as Super Resolution (passes before the upscaler).
+    fn held_before_rr(&self) -> bool {
+        self.inputs.is_some_and(|i| i.pre_rr)
+    }
+
     /// [`Self::launch_kernel`] without the kernel (its name unknown).
     #[cfg(test)]
     pub(crate) fn launch(&mut self, command_buffer: vk::CommandBuffer, params: Option<&[u8]>) {
@@ -2030,12 +2043,12 @@ impl Tracker {
         // The last write of DLSS's output as many as the evaluates before wrote it in.
         if let Some(o) = write.filter(|o| self.dlss_output.is_some_and(|l| same_output(&l, o, &self.images))) {
             let frame = self.frame();
-            let plan = placement::current(placement::Frame { rr: o.rr || frame.rr, ..frame });
+            let plan = placement::current(placement::Frame { rr: (o.rr && !self.held_before_rr()) || frame.rr, ..frame });
             if plan.has(placement::Stage::Upscaled) {
                 self.after_at = Some((command_buffer, o, plan));
             }
         }
-        self.inline_at = joined.filter(|r| !r.is_rr()).map(|r| (command_buffer, r));
+        self.inline_at = joined.filter(|r| pre_rr::holds(r.is_rr())).map(|r| (command_buffer, r));
         if crate::probe_ngx::enabled() {
             self.probe_layout(function, bytes, open.map(|r| r.colour));
         }
@@ -2141,7 +2154,7 @@ impl Tracker {
         }
         // The evaluate's own depth, motion vectors and exposure image; the identification's where its record names an
         // image the layer did not see created.
-        let inputs = self.inputs_of(record).unwrap_or(identified);
+        let inputs = self.evaluate_inputs(record).unwrap_or(identified);
         if self.rendering.get(&cb).is_some_and(|r| r.last_suspending || r.open_resume) {
             return Err(InlineRefusal::SuspendedRendering);
         }
@@ -2248,6 +2261,7 @@ impl Tracker {
             mv_units: record.mv_units(),
             depth_input,
             identification: self.generation,
+            pre_rr: identified.pre_rr,
             hazard,
             hold: placement::Hold::ALL_BEFORE,
             guessed,
@@ -2258,7 +2272,50 @@ impl Tracker {
     /// created on this device; its exposure image where it names one the layer saw created.
     fn inputs_of(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
         let get = |i: vk::Image| (i != vk::Image::null()).then(|| self.images.get(&i).map(|d| (i, *d))).flatten();
-        Some(Inputs { colour: get(record.colour)?, depth: get(record.depth)?, mvec: get(record.mvec)?, exposure_input: get(record.exposure) })
+        Some(Inputs { colour: get(record.colour)?, depth: get(record.depth)?, mvec: get(record.mvec)?, exposure_input: get(record.exposure), pre_rr: false })
+    }
+
+    /// The inputs of one buffer's evaluate (`record`, the scan's and the inline hold's): Super Resolution's
+    /// ([`Self::inputs_of`]). Ray Reconstruction's (reached only with `NEURAL_FORGE_PRE_RR=1`): the record's own images
+    /// where it names motion vectors and all its images were seen created on this device (a game alternating colour
+    /// inputs gets each evaluate's own depth and vectors); otherwise (none named, or one not seen), the identification's where it is that
+    /// evaluate's colour input held before RR ([`Self::refresh`] picked its motion vectors once, from the launches it
+    /// saw), else none: the scan and the identification never disagree on a pick.
+    fn evaluate_inputs(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
+        if !record.is_rr() {
+            return self.inputs_of(record);
+        }
+        // Named but not seen created (or a depth not seen): the identification's pick, as refresh made it.
+        self.inputs_of(record).map(|i| Inputs { pre_rr: true, ..i }).or_else(|| self.inputs.filter(|i| i.pre_rr && i.colour.0 == record.colour))
+    }
+
+    /// Ray Reconstruction's inputs as `record` names them, for a hold before it (`NEURAL_FORGE_PRE_RR=1`): as
+    /// [`Self::inputs_of`], but where NGX names no motion vectors (or ones this device did not see created) they are
+    /// picked from the images the evaluate's launches named, in the order they named them ([`pre_rr::motion_vectors`],
+    /// logged once). `None` without motion vectors: Ray Reconstruction is then not held, as without the switch.
+    fn rr_inputs_of(&self, record: &crate::ngx_ring::Record) -> Option<Inputs> {
+        let get = |i: vk::Image| (i != vk::Image::null()).then(|| self.images.get(&i).map(|d| (i, *d))).flatten();
+        let colour = get(record.colour)?;
+        let depth = get(record.depth)?;
+        let named: Vec<pre_rr::Candidate> = self
+            .launch
+            .values()
+            .find(|l| l.ngx.is_some_and(|n| n.seq == record.seq))
+            .map(|l| {
+                l.images
+                    .iter()
+                    .filter_map(|&image| {
+                        self.images.get(&image).map(|d| pre_rr::Candidate { image, format: d.format, extent: (d.width, d.height), usage: d.usage })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let named_mvec = get(record.mvec).map_or(vk::Image::null(), |m| m.0);
+        let picked = pre_rr::motion_vectors(named_mvec, colour.0, (colour.1.width, colour.1.height), &named)?;
+        if let Some(line) = pre_rr::pick_line(Some(picked)) {
+            crate::log!("{line}");
+        }
+        Some(Inputs { colour, depth, mvec: get(picked.0)?, exposure_input: get(record.exposure), pre_rr: true })
     }
 
     /// `image`'s layout at this point of `cb` and whether `cb` set it: the buffer's own last barrier on it,
@@ -2398,7 +2455,7 @@ impl Tracker {
 
     fn frame_at(&self, now: Instant) -> placement::Frame {
         let refused = self.after_refused.is_some_and(|(o, until)| Some(o) == self.dlss_output && now < until);
-        placement::Frame { rr: self.rr_running(), output: self.dlss_output.is_some() && !refused, hook: true }
+        placement::Frame { rr: self.rr_running() && !self.held_before_rr(), output: self.dlss_output.is_some() && !refused, hook: true }
     }
 
     /// DLSS's output size, once its output is learnt.
@@ -2537,6 +2594,7 @@ impl Tracker {
             depth_input: None,
             // Its own identification: the output image's handle with the top bit set (never an input's).
             identification: o.image.as_raw() | (1 << 63),
+            pre_rr: false,
             hazard: Hazard::NotSplittable,
             hold: placement::Hold::of(plan, placement::Stage::Upscaled, render, (desc.width, desc.height)),
             guessed,
@@ -2902,12 +2960,17 @@ impl Tracker {
 
     /// Identifies DLSS's inputs from NGX's records: the newest upscaling evaluate whose colour input the layer saw created
     /// on this device ([`crate::ngx_ring::newest`]), where its depth and motion vectors are such images too. Ray
-    /// Reconstruction's identifies nothing: its input is not held. A new identification is a new shape of the colour
+    /// Reconstruction identifies nothing unless the opt-in pre-RR hold is enabled. A new identification is a new shape of the colour
     /// input, motion vectors or exposure image ([`Key`]); other images of the same shapes, or another depth image, are
     /// the same one. Called at every launch-bearing submit; returns a log line when the identification changed.
     pub(crate) fn refresh(&mut self) -> Option<String> {
         let record = crate::ngx_ring::newest(|i| self.images.contains_key(&i));
         let rr = record.is_some_and(|r| r.is_rr());
+        // Ray Reconstruction's evaluate is held only with `NEURAL_FORGE_PRE_RR=1` (`pre_rr::holds_before`; without it,
+        // exactly the rule before the switch existed).
+        let inputs = record.filter(|r| pre_rr::holds(r.is_rr())).and_then(|r| if r.is_rr() { self.rr_inputs_of(&r) } else { self.inputs_of(&r) });
+        // Held before it, Ray Reconstruction counts as Super Resolution does: the post path and the placements see
+        // a hold before the upscaler, so only RR that is not held before it is noted below.
         // Ray Reconstruction runs while it is evaluated: a new record. The newest record alone says nothing once the
         // game paused DLSS (a menu, a map): other launch-bearing submits go on (Frame Generation's), every one of them
         // comes here, and counting them kept "Ray Reconstruction runs" true through the pause. With no hold after
@@ -2918,13 +2981,12 @@ impl Tracker {
         // after-the-upscaler path is where the model runs with Ray Reconstruction there), the run is kept through
         // pauses as before: ended by each, it would begin again at every resume and leave the frames without the
         // model for [`RAY_RECONSTRUCTION_SETTLE`], with nothing to protect.
-        if let Some(r) = record.filter(|r| r.is_rr()) {
+        if let Some(r) = record.filter(|r| r.is_rr() && !inputs.is_some_and(|i| i.pre_rr)) {
             let evaluated = self.rr_evaluate(r.seq);
             if keeps_rr_run(evaluated, held_in_run(*lock(&RAY_RECONSTRUCTION_RUN), after_dlss_last())) {
                 note_ray_reconstruction();
             }
         }
-        let inputs = record.filter(|r| !r.is_rr()).and_then(|r| self.inputs_of(&r));
         let key = inputs.map(|i| (ColourWatch::of(&i.colour.1), ColourWatch::of(&i.mvec.1), i.exposure_input.map(|e| ColourWatch::of(&e.1))));
         // Back to images identified before (a rotation): the same identification, its tracking kept. Only while the
         // colour shape watched is that key's: a switch back to an earlier shape (a DLSS mode or resolution changed and
@@ -2953,7 +3015,7 @@ impl Tracker {
         }
         let line = match (inputs, record) {
             (Some(i), _) => format!(
-                "colour input: image {} ({}x{} {:?} {:?}), depth {} {:?}, motion vectors {} {:?}, exposure input {}; from NGX's record of DLSS's evaluate",
+                "colour input: image {} ({}x{} {:?} {:?}), depth {} {:?}, motion vectors {} {:?}, exposure input {}; from NGX's record of DLSS's evaluate{}",
                 hex(i.colour.0),
                 i.colour.1.width,
                 i.colour.1.height,
@@ -2964,6 +3026,7 @@ impl Tracker {
                 hex(i.mvec.0),
                 i.mvec.1.format,
                 i.exposure_input.map_or_else(|| "none (the game gives DLSS none; measured from the frame)".to_string(), |(image, _)| hex(image)),
+                if i.pre_rr { " (Ray Reconstruction's, held before it: NEURAL_FORGE_PRE_RR=1, experimental)" } else { "" },
             ),
             (None, Some(_)) if rr => {
                 "no DLSS input: DLSS Ray Reconstruction runs (NGX's record): its input is the noisy ray-traced frame with its guide buffers, so the model can't run before it; nothing is held, the model runs after the upscaler".to_string()
@@ -3070,7 +3133,7 @@ impl Tracker {
                     // The inputs this frame's hold in front of the buffer reads: where the buffer copies into one DLSS
                     // reads before the launch, the copy's source ([`Self::copy_source`], [`Self::hold_depth`]). GTA V
                     // Enhanced copies its depth and motion vectors into the ones DLSS reads inside the launch buffer.
-                    let inputs = self.inputs_of(&record).map(|i| {
+                    let inputs = self.evaluate_inputs(&record).map(|i| {
                         let before = self.before_launch(cb, i.colour.0);
                         let same = |named: (vk::Image, ImageDesc)| {
                             self.copy_source(cb, named, before, |d| (d.width, d.height, d.format) == (named.1.width, named.1.height, named.1.format))
@@ -4834,6 +4897,9 @@ pub(crate) struct Target {
     /// Which identification of DLSS's inputs this hold works on ([`Scan::identification`]): the
     /// auto-exposure starts its adaptation afresh when it changes.
     pub identification: u64,
+    /// A hold before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`, [`Inputs::pre_rr`]): its write-back applies the gain
+    /// ([`pre_rr`]) instead of writing the network's answer, and the edit cache refreshes on every hold.
+    pub pre_rr: bool,
 }
 
 impl Target {
@@ -4919,6 +4985,8 @@ pub(crate) enum Which {
 /// What a hold did.
 #[derive(Debug, Default)]
 pub(crate) struct HoldResult {
+    /// The hold was before Ray Reconstruction and its write-back applied the gain ([`pre_rr`]).
+    pub pre_rr: bool,
     /// The capture batch was submitted, so the moved waits were consumed by it.
     pub waits_consumed: bool,
     /// The write-back was submitted.
@@ -5375,7 +5443,7 @@ unsafe fn record_writeback(
             timer.record_start(device, cmd);
         }
         match hdr {
-            Some(pass) => pass.record_decode(device, cmd, source, target.paper_white, edit_capture),
+            Some(pass) => pass.record_decode(device, cmd, source, target.paper_white, edit_capture, target.pre_rr.then_some(target.identification)),
             None => device.cmd_copy_buffer_to_image(cmd, source, target.colour, vk::ImageLayout::GENERAL, &[writeback_region(target.width, target.height)]),
         }
         if let Some(c) = cache {
@@ -8265,6 +8333,127 @@ mod tests {
         assert!(scan.is_some_and(|s| s.identified_now) && !t.frame().rr);
     }
 
+    /// With `NEURAL_FORGE_PRE_RR=1` (issue #63) Ray Reconstruction's evaluate is identified from its record (its motion
+    /// vectors) and its buffer is held before it, as Super Resolution's: the placements no longer see Ray Reconstruction
+    /// in the way of the hold before the upscaler, and the identification line says why.
+    #[test]
+    fn with_the_switch_on_ray_reconstruction_is_identified_and_held() {
+        pre_rr::set_test_switch(true);
+        let mut rr = gta_record(1);
+        rr.feature = crate::ngx_ring::FEATURE_RR;
+        crate::ngx_ring::inject(vec![rr]);
+        let mut t = tracker_with(&gta_registered());
+        t.launch(cb(1), Some(&param_block(&[0x1100, 0x1200, 0x1300])));
+        assert!(t.launch[&cb(1)].sr().is_some_and(|r| r.is_rr()), "Ray Reconstruction's evaluate is the hold point");
+        let (scan, lines) = submit(&mut t, &[vec![cb(1)]]);
+        assert!(scan.is_some_and(|s| s.identified_now && s.inputs.is_some_and(|i| i.pre_rr)), "{scan:?}");
+        assert!(t.inputs.is_some_and(|i| i.pre_rr && i.mvec.0 == rr.mvec));
+        assert!(!t.frame().rr, "held before it: the passes stay before the upscaler");
+        assert!(lines.iter().any(|l| l.contains("held before it: NEURAL_FORGE_PRE_RR=1")), "{lines:#?}");
+    }
+
+    /// The switch on and no Ray Reconstruction: Super Resolution's identification, hold point and placements are the
+    /// ones the switch off gives (`pre_rr::holds_before`), and nothing is marked as a hold before Ray Reconstruction.
+    #[test]
+    fn with_the_switch_on_and_no_ray_reconstruction_nothing_changes() {
+        let run = |on: bool| {
+            pre_rr::set_test_switch(on);
+            crate::ngx_ring::inject(vec![gta_record(1)]);
+            let mut t = tracker_with(&gta_registered());
+            t.launch(cb(1), Some(&param_block(&[0x1100, 0x1200, 0x1300])));
+            let hold_point = t.launch[&cb(1)].sr().map(|r| r.seq);
+            let inline = t.take_inline_at().map(|(c, r)| (c, r.seq));
+            let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
+            (hold_point, inline, scan.map(|s| (s.inputs, s.identified_now, s.batch, s.index)), t.inputs, t.frame())
+        };
+        let (off, on) = (run(false), run(true));
+        assert_eq!(off, on);
+        assert!(on.3.is_some_and(|i| !i.pre_rr) && on.2.is_some());
+    }
+
+    /// With the switch on but the network asked onto a second GPU (`NEURAL_FORGE_OFFLOAD_GPU`), a hold before Ray
+    /// Reconstruction would write nothing: RR is neither a hold point nor identified, and takes the path after it.
+    #[test]
+    fn with_the_network_on_a_second_gpu_ray_reconstruction_takes_the_path_after_it() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(true);
+        let mut rr = gta_record(1);
+        rr.feature = crate::ngx_ring::FEATURE_RR;
+        crate::ngx_ring::inject(vec![rr]);
+        let mut t = tracker_with(&gta_registered());
+        t.launch(cb(1), Some(&param_block(&[0x1100, 0x1200, 0x1300])));
+        assert!(t.launch[&cb(1)].sr().is_none() && t.take_inline_at().is_none());
+        let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
+        assert!(scan.is_none() && t.inputs.is_none() && t.frame().rr);
+        // Super Resolution is held as ever.
+        assert!(pre_rr::holds(false));
+    }
+
+    /// A Ray Reconstruction record naming no motion vectors: the identification picks them from the evaluate's launch
+    /// (the first render-size RGBA16F image that is not the colour input or a render target), and the scan of the same
+    /// evaluate's buffer holds with the same pick; with no such image named, neither finds any.
+    #[test]
+    fn without_named_vectors_the_identification_and_the_scan_agree_on_the_pick() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(false);
+        let storage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut set = gta_registered();
+        set.insert(0x800, (vk::Image::from_raw(0x800), desc(1707, 960, vk::Format::R16G16B16A16_SFLOAT, storage)));
+        let run_with = |named: &[u64], record_mvec: u64| {
+            let mut rr = sr_record(1, [0x100, record_mvec, 0x200, 0x400, 0x610]);
+            rr.feature = crate::ngx_ring::FEATURE_RR;
+            crate::ngx_ring::inject(vec![rr]);
+            let mut t = tracker_with(&set);
+            t.launch(cb(1), Some(&param_block(named)));
+            let (scan, _) = submit(&mut t, &[vec![cb(1)]]);
+            (t.inputs.map(|i| i.mvec.0.as_raw()), scan.and_then(|s| s.inputs).map(|i| i.mvec.0.as_raw()))
+        };
+        let run = |named: &[u64]| run_with(named, 0);
+        assert_eq!(run(&[0x1100, 0x1200, 0x1800]), (Some(0x800), Some(0x800)));
+        assert_eq!(run(&[0x1100, 0x1200]), (None, None));
+        // A record naming vectors this device did not see created: the pick, the same in both.
+        assert_eq!(run_with(&[0x1100, 0x1200, 0x1800], 0x9900), (Some(0x800), Some(0x800)));
+    }
+
+    /// Before Ray Reconstruction, a game alternating colour inputs (with their own depth and motion vectors) per
+    /// frame: each evaluate's buffer is held with the images its own record names, not the identification's.
+    #[test]
+    fn alternating_ray_reconstruction_inputs_are_each_held_with_their_own_images() {
+        pre_rr::set_test_switch(true);
+        pre_rr::set_test_offload(false);
+        let rgba = vk::Format::R16G16B16A16_SFLOAT;
+        let storage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut set = gta_registered();
+        set.insert(0x110, (img(0x110), desc(1707, 960, rgba, storage)));
+        set.insert(0x310, (img(0x310), desc(1707, 960, vk::Format::R16G16_SFLOAT, vk::ImageUsageFlags::COLOR_ATTACHMENT)));
+        set.insert(0x210, (img(0x210), desc(1707, 960, vk::Format::D32_SFLOAT_S8_UINT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)));
+        let mut t = tracker_with(&set);
+        let mut records = Vec::new();
+        for frame in 0..6u64 {
+            let k = frame as usize % 2;
+            let (colour, mvec, depth) = ([0x100, 0x110][k], [0x300, 0x310][k], [0x200, 0x210][k]);
+            let mut rec = sr_record(2 * frame + 1, [colour, mvec, depth, 0x400, 0x610]);
+            rec.feature = crate::ngx_ring::FEATURE_RR;
+            records.push(rec);
+            crate::ngx_ring::inject(records.clone());
+            t.begin(cb(1));
+            t.launch(cb(1), Some(&param_block(&[colour + 0x1000, depth + 0x1000, mvec + 0x1000])));
+            // The hold inside the buffer is built at record time, while the identification is still the previous
+            // submit's (the other colour input): the evaluate's inputs there are still its own images.
+            if frame > 0 {
+                let own = t.evaluate_inputs(&rec).map(|i| (i.colour.0.as_raw(), i.mvec.0.as_raw(), i.depth.0.as_raw(), i.pre_rr));
+                assert_ne!(t.inputs.map(|i| i.colour.0.as_raw()), Some(colour), "frame {frame}: the identification is the other frame's");
+                assert_eq!(own, Some((colour, mvec, depth, true)), "frame {frame}: at record time");
+            }
+            records.push(crate::ngx_ring::end_of(&rec, 2 * frame + 2));
+            crate::ngx_ring::inject(records.clone());
+            let s = submit(&mut t, &[vec![cb(1)]]).0.expect("every evaluate's buffer is held");
+            let i = s.inputs.expect("its inputs");
+            assert!(i.pre_rr, "frame {frame}");
+            assert_eq!((i.colour.0.as_raw(), i.mvec.0.as_raw(), i.depth.0.as_raw()), (colour, mvec, depth), "frame {frame}: its own images");
+        }
+    }
+
     /// #63: Ray Reconstruction identifies nothing (`Tracker::refresh`), so only the output it learns watches its motion
     /// vectors. Cyberpunk 2077 with ray tracing and path tracing off hands DLSS vectors it renders (no `STORAGE`, so
     /// not taken as `GENERAL`), two in turn: the hold after DLSS reads the one its evaluate names in the layout the
@@ -9491,6 +9680,7 @@ mod tests {
             mv_units: None,
             depth_input: None,
             identification: 1,
+            pre_rr: false,
             hazard: Hazard::MemoryBarrier,
             hold: placement::Hold::ALL_BEFORE,
             guessed: Guessed::default(),
@@ -11679,6 +11869,7 @@ mod tests {
                 exposure_input: exposure_aux(exposure),
                 paper_white: white,
                 lift_exposure: false,
+                pre_rr: false,
                 pre_exposed: false,
                 identification: 1,
             };
@@ -11838,6 +12029,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -11879,6 +12071,407 @@ mod tests {
     /// The ACES transfer on the GPU against its CPU reference (`hdr::aces`): the encode of every texel, the
     /// decode of an edited answer (a tenth darker, linear), and the decode of the answer left as it was sent
     /// (the frame back), at the game's exposure and the default paper white.
+    /// The apply before Ray Reconstruction on the GPU (`preupscale_rr_gain.comp`) against its CPU reference
+    /// (`pre_rr::frame_gains`): on a synthetic frame whose answer differs from the colour input by a varying gain (some
+    /// beyond the 0.5..2 clamp, some dark), the colour input after the hold is the original times the reference's gain
+    /// per pixel, on a first frame (no history) and a second (the slot's history kept in place, clamped). The linear
+    /// transfer at an exposure and paper white of 1 leaves the proxy below the shoulder, so the reference reads
+    /// the same linear proxy and answer values the shader does.
+    #[test]
+    fn the_gain_before_ray_reconstruction_matches_its_cpu_reference() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (7u32, 5u32);
+        let (pw, ph) = padded(w, h);
+        let d = &gpu.device;
+        let (image, memory) = gpu.image(w, h);
+        let scene_rgb = |x: u32, y: u32| {
+            if (x + y).is_multiple_of(6) {
+                [0.0, 0.0, 0.0]
+            } else {
+                let base = 0.05 + 0.08 * ((x * 3 + y * 5) % 8) as f32;
+                [base, base * 0.9, base * 0.7]
+            }
+        };
+        let scene = frame(w, h, scene_rgb);
+        let white = 1.0;
+        let e = 1.0;
+        let original = |x: u32, y: u32, c: usize| f16_to_f32(half_at(&scene, w, x, y, c));
+        let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+        pass.set_transfer(hdr::LINEAR);
+        assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) }, "the apply builds");
+        assert!(unsafe { pass.bind_colour(d, image) });
+        let source = own_host_buffer_with(d, &gpu.instance, gpu.physical, u64::from(pw * ph) * 8, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        // The answer per texel (padded, edges repeated): the original scaled by `scale(x, y)`, within 0..0.7.
+        let answer_of = |scale: &dyn Fn(u32, u32) -> f32| {
+            let mut out = Vec::with_capacity((pw * ph * 4) as usize);
+            for y in 0..ph {
+                for x in 0..pw {
+                    let (sx, sy) = (x.min(w - 1), y.min(h - 1));
+                    for c in 0..3 {
+                        out.push(f32_to_f16((original(sx, sy, c) * scale(sx, sy)).min(0.7)));
+                    }
+                    out.push(0x3c00);
+                }
+            }
+            out
+        };
+        let hold = |answer: &[u16]| {
+            unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr().cast::<u8>(), source.ptr, answer.len() * 2) };
+            gpu.upload(image, w, h, &scene);
+            gpu.one_shot(|cmd| unsafe {
+                d.cmd_fill_buffer(cmd, pass.exposure_buffer(), 0, 4, u32::from(f32_to_f16(e)));
+                let open = [pass.encoded_to_general(), pass.answer_to_general()];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &open,
+                );
+                pass.record_encode(d, cmd, None, white);
+                let encoded = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[encoded],
+                    &[],
+                    &[],
+                );
+                pass.record_decode(d, cmd, source.buffer, white, None, Some(7));
+            });
+            gpu.read(image, w, h)
+        };
+        let lum_grid = |px: &dyn Fn(u32, u32, usize) -> f32| -> Vec<f32> {
+            (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pre_rr::luminance([0, 1, 2].map(|c| px(x, y, c)))).collect()
+        };
+        let proxy = lum_grid(&original);
+        let mut history: Option<Vec<f32>> = None;
+        // Frame 1: gains from 0.3 to 2.6 (both clamps reached); frame 2: a flicker of the same answer.
+        let scales: [&dyn Fn(u32, u32) -> f32; 2] = [&|x, y| 0.3 + 0.33 * ((x + 2 * y) % 8) as f32, &|x, y| 0.4 + 0.25 * ((3 * x + y) % 7) as f32];
+        for (n, scale) in scales.into_iter().enumerate() {
+            let answer = answer_of(scale);
+            let answer_at = |x: u32, y: u32, c: usize| f16_to_f32(answer[((y * pw + x) * 4) as usize + c]);
+            let answers = lum_grid(&answer_at);
+            let inputs = pre_rr::FrameInputs {
+                answers: pre_rr::Grid { width: w, height: h, values: &answers },
+                proxy: pre_rr::Grid { width: w, height: h, values: &proxy },
+                history: history.as_deref(),
+                mvec: None,
+                mv_scale: (1.0, 1.0),
+                jitter_change: (0.0, 0.0),
+            };
+            let (gains, kept) = pre_rr::frame_gains(&inputs);
+            let spread = gains.iter().copied().fold(f32::NEG_INFINITY, f32::max) - gains.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(spread > 0.1, "frame {n}: the gains vary over the frame: {gains:?}");
+            let after = hold(&answer);
+            for y in 0..h {
+                for x in 0..w {
+                    let g = gains[(y * w + x) as usize];
+                    for c in 0..4 {
+                        let want = if c == 3 { original(x, y, 3) } else { original(x, y, c) * g };
+                        let got = f16_to_f32(half_at(&after, w, x, y, c));
+                        assert!(
+                            (got - want).abs() <= want.abs() * 2e-3 + 1e-6,
+                            "frame {n} at {x},{y} channel {c}: {got}, the CPU reference says {want} (gain {g})"
+                        );
+                    }
+                }
+            }
+            history = Some(kept);
+        }
+        unsafe {
+            source.destroy(d);
+            pass.destroy(d);
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+        }
+    }
+
+    /// One write-back of `answer` (padded RGBA16F halves) over `scene` in `pass` (bound to `image`), as the hold records
+    /// it (encode, then the decode or, with `pre_rr`, the apply before Ray Reconstruction); returns the colour input after.
+    #[allow(clippy::too_many_arguments)]
+    fn writeback_once(
+        gpu: &Gpu,
+        pass: &hdr::HdrPass,
+        image: vk::Image,
+        (w, h): (u32, u32),
+        scene: &[u8],
+        answer: &[u16],
+        (white, e): (f32, f32),
+        pre_rr: Option<u64>,
+    ) -> Vec<u8> {
+        let d = &gpu.device;
+        let (pw, ph) = padded(w, h);
+        let source = own_host_buffer_with(d, &gpu.instance, gpu.physical, u64::from(pw * ph) * 8, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr().cast::<u8>(), source.ptr, answer.len() * 2) };
+        gpu.upload(image, w, h, scene);
+        gpu.one_shot(|cmd| unsafe {
+            d.cmd_fill_buffer(cmd, pass.exposure_buffer(), 0, 4, u32::from(f32_to_f16(e)));
+            let open = [pass.encoded_to_general(), pass.answer_to_general()];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &open,
+            );
+            pass.record_encode(d, cmd, None, white);
+            let encoded = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[encoded],
+                &[],
+                &[],
+            );
+            pass.record_decode(d, cmd, source.buffer, white, None, pre_rr);
+        });
+        let after = gpu.read(image, w, h);
+        unsafe { source.destroy(d) };
+        after
+    }
+
+    /// The padded answer for `w` x `h`: `rgb(x, y)` at each texel, the padding repeating the edge.
+    fn padded_answer((w, h): (u32, u32), rgb: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u16> {
+        let (pw, ph) = padded(w, h);
+        let mut out = Vec::with_capacity((pw * ph * 4) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                out.extend(rgb(x.min(w - 1), y.min(h - 1)).map(f32_to_f16));
+                out.push(0x3c00);
+            }
+        }
+        out
+    }
+
+    /// The apply before Ray Reconstruction reprojects its history with the native pass's motion field: a frame shifted
+    /// one pixel right with vectors of -1 matches `pre_rr::frame_gains` with those vectors (keeping `KEEP`, the left
+    /// column off the frame keeping none); then the scene-cut detector's verdict in the native state (`cut` 1) drops
+    /// the history as the reference without one does.
+    #[test]
+    fn the_gain_before_ray_reconstruction_follows_the_motion_vectors_and_the_cut() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR motion test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (8u32, 4u32);
+        let d = &gpu.device;
+        let (image, memory) = gpu.image(w, h);
+        let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+        pass.set_transfer(hdr::LINEAR);
+        assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+        assert!(unsafe { pass.bind_colour(d, image) });
+        let texels = (w * h) as usize;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let motion = own_host_buffer_with(d, &gpu.instance, gpu.physical, texels as u64 * 8, usage).unwrap();
+        let state = own_host_buffer_with(d, &gpu.instance, gpu.physical, 64, usage).unwrap();
+        // A scene with structure along x, shifted by `shift` pixels to the right.
+        let base = |x: i64, y: u32| 0.08 + 0.07 * (((x.rem_euclid(9)) as u32 * 2 + y) % 9) as f32;
+        let scene_at = |shift: i64| move |x: u32, y: u32| [base(i64::from(x) - shift, y), base(i64::from(x) - shift, y) * 0.8, 0.3];
+        let gain_at = |shift: i64, k: f32| move |x: u32, y: u32| 0.6 + k * ((((i64::from(x) - shift).rem_euclid(5)) as u32 + y) % 4) as f32;
+        let frames: [(i64, f32, Option<f32>, u32); 3] = [(0, 0.3, None, 0), (1, 0.25, Some(-1.0), 0), (1, 0.35, Some(-1.0), 1)];
+        let mut history: Option<Vec<f32>> = None;
+        for (n, (shift, k, mv, cut)) in frames.into_iter().enumerate() {
+            let scene = frame(w, h, scene_at(shift));
+            let original = |x: u32, y: u32, c: usize| f16_to_f32(half_at(&scene, w, x, y, c));
+            let gain = gain_at(shift, k);
+            let answer = padded_answer((w, h), |x, y| [0, 1, 2].map(|c| (original(x, y, c) * gain(x, y)).min(0.7)));
+            let vectors: Vec<(f32, f32)> = vec![(mv.unwrap_or(0.0), 0.0); texels];
+            unsafe {
+                let words: Vec<f32> = vectors.iter().flat_map(|v| [v.0, v.1]).collect();
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), motion.ptr, texels * 8);
+                std::ptr::write_bytes(state.ptr, 0, 64);
+                state.ptr.add(8).cast::<u32>().write_unaligned(cut);
+                let gain = pass.pre_rr_gpu().expect("built");
+                assert!(gain.bind_pass(d, pre_rr::GainBuffers { pass: 1, motion: motion.buffer, half: false, state: state.buffer }));
+                gain.set_frame(pre_rr::GainFrame { reset: false, vectors: mv.is_some(), mv_scale: [1.0, 1.0], jitter_change: [0.0, 0.0] });
+            }
+            let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (1.0, 1.0), Some(3));
+            let (pw, _) = padded(w, h);
+            let grid = |px: &dyn Fn(u32, u32) -> [f32; 3]| -> Vec<f32> {
+                (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pre_rr::luminance(px(x, y))).collect()
+            };
+            let answers = grid(&|x, y| [0, 1, 2].map(|c| f16_to_f32(answer[((y * pw + x) * 4) as usize + c])));
+            let proxy = grid(&|x, y| [0, 1, 2].map(|c| original(x, y, c)));
+            let inputs = pre_rr::FrameInputs {
+                answers: pre_rr::Grid { width: w, height: h, values: &answers },
+                proxy: pre_rr::Grid { width: w, height: h, values: &proxy },
+                history: history.as_deref().filter(|_| cut == 0),
+                mvec: mv.map(|_| vectors.as_slice()),
+                mv_scale: (1.0, 1.0),
+                jitter_change: (0.0, 0.0),
+            };
+            let (gains, kept) = pre_rr::frame_gains(&inputs);
+            for y in 0..h {
+                for x in 0..w {
+                    let g = gains[(y * w + x) as usize];
+                    for c in 0..3 {
+                        let want = original(x, y, c) * g;
+                        let got = f16_to_f32(half_at(&after, w, x, y, c));
+                        assert!(
+                            (got - want).abs() <= want.abs() * 2e-3 + 1e-6,
+                            "frame {n} at {x},{y} channel {c}: {got}, the CPU reference says {want} (gain {g})"
+                        );
+                    }
+                }
+            }
+            // Without the vectors the shifted frame would read the unshifted history: the reference tells them apart.
+            if n == 1 {
+                let in_place = pre_rr::frame_gains(&pre_rr::FrameInputs { mvec: None, ..inputs }).0;
+                assert_ne!(in_place, gains, "the vectors change the result");
+            }
+            history = Some(kept);
+        }
+        unsafe {
+            motion.destroy(d);
+            state.destroy(d);
+            pass.destroy(d);
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+        }
+    }
+
+    /// The proxy the network saw differs from scene HDR through the exposure, shoulder and ACES curve.
+    /// Identity on that proxy must give gain 1, including highlights; edited answers match the CPU in every transfer.
+    /// Invalid exposure skips the write and invalidates history before a valid frame resumes.
+    #[test]
+    fn the_rr_gain_uses_the_actual_proxy_in_all_transfers_and_drops_unusable_exposure() {
+        let Some(gpu) = Gpu::open(false) else { return };
+        let (w, h) = (8, 6);
+        let (pw, ph) = padded(w, h);
+        let d = &gpu.device;
+        let (image, memory) = gpu.image(w, h);
+        let scene = hdr_pattern(w, h);
+        for transfer in [hdr::LINEAR, 0, hdr::ACES] {
+            let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.unwrap();
+            pass.set_transfer(transfer);
+            assert!(unsafe { pass.bind_colour(d, image) && pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+            let mut history: Option<Vec<f32>> = None;
+            for (n, e) in [0.5, 0.5, 0.0, 0.5].into_iter().enumerate() {
+                gpu.upload(image, w, h, &scene);
+                gpu.one_shot(|cmd| unsafe {
+                    d.cmd_fill_buffer(cmd, pass.exposure_buffer(), 0, 4, u32::from(f32_to_f16(e)));
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[pass.encoded_to_general()],
+                    );
+                    pass.record_encode(d, cmd, None, 2.5);
+                });
+                let encoded = gpu.read(pass.encoded_image(), pw, ph);
+                let linear = |v| if transfer == hdr::LINEAR { v } else { hdr::aces::srgb_eotf(v) };
+                let answer = padded_answer((w, h), |x, y| {
+                    [0, 1, 2].map(|c| {
+                        let v = f16_to_f32(half_at(&encoded, pw, x, y, c));
+                        if n == 0 {
+                            v
+                        } else {
+                            let light = (linear(v) * (0.6 + 0.12 * ((x + y) % 6) as f32)).min(1.0);
+                            if transfer == hdr::LINEAR {
+                                light
+                            } else {
+                                hdr::aces::srgb_oetf(light)
+                            }
+                        }
+                    })
+                });
+                let grid = |px: &dyn Fn(u32, u32, usize) -> f32| -> Vec<f32> {
+                    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| pre_rr::luminance([0, 1, 2].map(|c| linear(px(x, y, c))))).collect()
+                };
+                let proxy = grid(&|x, y, c| f16_to_f32(half_at(&encoded, pw, x, y, c)));
+                let answers = grid(&|x, y, c| f16_to_f32(answer[((y * pw + x) * 4) as usize + c]));
+                let (gains, kept) = pre_rr::frame_gains(&pre_rr::FrameInputs {
+                    answers: pre_rr::Grid { width: w, height: h, values: &answers },
+                    proxy: pre_rr::Grid { width: w, height: h, values: &proxy },
+                    history: history.as_deref(),
+                    mvec: None,
+                    mv_scale: (1.0, 1.0),
+                    jitter_change: (0.0, 0.0),
+                });
+                let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (2.5, e), Some(1));
+                if e == 0.0 {
+                    assert_eq!(after, scene, "unusable exposure leaves the colour untouched");
+                    history = None;
+                    continue;
+                }
+                if n == 0 {
+                    assert!(gains.iter().all(|g| (*g - 1.0).abs() < 1e-6), "identity on the actual proxy");
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..4 {
+                            let original = f16_to_f32(half_at(&scene, w, x, y, c));
+                            let want = original * if c == 3 { 1.0 } else { gains[(y * w + x) as usize] };
+                            let got = f16_to_f32(half_at(&after, w, x, y, c));
+                            assert!((got - want).abs() <= want.abs() * 3e-3 + 1e-5, "transfer {transfer}, frame {n}, {x},{y},{c}: {got} vs {want}");
+                        }
+                    }
+                }
+                history = Some(kept);
+            }
+            unsafe { pass.destroy(d) };
+        }
+        unsafe {
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+        }
+    }
+
+    /// With no hold before Ray Reconstruction (`pre_rr` `None`), the write-back of an RR-shaped frame (render-size
+    /// RGBA16F with noisy, high-range light) is byte for byte what a pass without the apply built writes, the decode
+    /// main has; the apply itself writes something else.
+    #[test]
+    fn without_the_switch_the_write_back_is_the_decode_byte_for_byte() {
+        let Some(gpu) = Gpu::open(false) else {
+            eprintln!("preupscale pre-RR decode test: no Vulkan device, skipping");
+            return;
+        };
+        let (w, h) = (9u32, 5u32);
+        let d = &gpu.device;
+        let noise = |x: u32, y: u32, c: u32| ((x.wrapping_mul(73) ^ y.wrapping_mul(151) ^ c.wrapping_mul(29)) % 97) as f32 / 97.0;
+        let scene = frame(w, h, |x, y| [0, 1, 2].map(|c| noise(x, y, c) * 6.0 + 0.01));
+        let answer = padded_answer((w, h), |x, y| [0, 1, 2].map(|c| noise(y, x, c + 3)));
+        let run = |apply_built: bool, pre_rr: Option<u64>| {
+            let (image, memory) = gpu.image(w, h);
+            let mut pass = unsafe { hdr::HdrPass::build(d, &gpu.instance, gpu.physical, w, h) }.expect("the HDR pass builds");
+            if apply_built {
+                assert!(unsafe { pass.ensure_pre_rr(d, &gpu.instance, gpu.physical) });
+            }
+            assert!(unsafe { pass.bind_colour(d, image) });
+            let after = writeback_once(&gpu, &pass, image, (w, h), &scene, &answer, (hdr::DEFAULT_PAPER_WHITE, 0.25), pre_rr);
+            unsafe {
+                pass.destroy(d);
+                d.destroy_image(image, None);
+                d.free_memory(memory, None);
+            }
+            after
+        };
+        let main = run(false, None);
+        assert_ne!(main, scene, "the decode wrote the answer");
+        assert_eq!(run(true, None), main, "switch off: the decode, byte for byte");
+        assert_eq!(run(false, Some(1)), main, "the apply not built: the decode");
+        assert_ne!(run(true, Some(1)), main, "the apply writes the gain instead");
+    }
+
     #[test]
     fn the_aces_transfer_matches_its_cpu_reference() {
         let Some(gpu) = Gpu::open(false) else {
@@ -11942,7 +12535,7 @@ mod tests {
                     &[],
                     &[],
                 );
-                pass.record_decode(d, cmd, source.buffer, white, None);
+                pass.record_decode(d, cmd, source.buffer, white, None, None);
             });
             (gpu.read(image, w, h), gpu.read(pass.encoded_image(), pw, ph))
         };
@@ -12049,7 +12642,7 @@ mod tests {
                     &[],
                     &[],
                 );
-                pass.record_decode(d, cmd, source.buffer, white, None);
+                pass.record_decode(d, cmd, source.buffer, white, None, None);
             });
             (gpu.read(image, w, h), gpu.read(pass.encoded_image(), pw, ph))
         };
@@ -12258,6 +12851,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification,
         };
@@ -12385,6 +12979,7 @@ mod tests {
                 exposure_input: exposure_aux(exposure),
                 paper_white: hdr::DEFAULT_PAPER_WHITE,
                 lift_exposure: true,
+                pre_rr: false,
                 pre_exposed: false,
                 identification: identification as u64 + 1,
             };
@@ -12417,6 +13012,7 @@ mod tests {
             exposure_input: exposure_aux(zero),
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: true,
+            pre_rr: false,
             pre_exposed: false,
             identification: 9,
         };
@@ -12485,6 +13081,7 @@ mod tests {
                     exposure_input: exposure_aux(exposure).filter(|_| session.game_exposure_trusted(identification)),
                     paper_white: white,
                     lift_exposure: false,
+                    pre_rr: false,
                     pre_exposed: session.pre_exposed_measured(identification),
                     identification,
                 };
@@ -12801,6 +13398,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -12958,6 +13556,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };
@@ -13144,6 +13743,7 @@ mod tests {
             exposure_input: None,
             paper_white: hdr::DEFAULT_PAPER_WHITE,
             lift_exposure: false,
+            pre_rr: false,
             pre_exposed: false,
             identification: 1,
         };

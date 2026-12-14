@@ -551,15 +551,15 @@ thread_local! {
 
 /// A device-local storage buffer of the layer's own (the auto-exposure histogram: it takes
 /// atomics from every workgroup, which must not cross the bus to host memory).
-struct DeviceBuffer {
-    buffer: vk::Buffer,
+pub(super) struct DeviceBuffer {
+    pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
 }
 
 impl DeviceBuffer {
     /// # Safety
     /// `device` is live.
-    unsafe fn new(device: &ash::Device, instance: &ash::Instance, physical_device: vk::PhysicalDevice, bytes: u64) -> Option<Self> {
+    pub(super) unsafe fn new(device: &ash::Device, instance: &ash::Instance, physical_device: vk::PhysicalDevice, bytes: u64) -> Option<Self> {
         let info = vk::BufferCreateInfo::default()
             .size(bytes)
             .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
@@ -599,7 +599,7 @@ impl DeviceBuffer {
 
     /// # Safety
     /// Nothing submitted may still use it.
-    unsafe fn destroy(&self, device: &ash::Device) {
+    pub(super) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded.
         unsafe {
             device.destroy_buffer(self.buffer, None);
@@ -833,6 +833,9 @@ pub(crate) struct HdrPass {
     auto: Option<AutoExposure>,
     /// The transfer's [`HdrPush::flags`] bits ([`transfer_flags`]).
     transfer: u32,
+    /// The apply before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`), built on the first such hold
+    /// ([`Self::ensure_pre_rr`]); `None` otherwise, and the decode runs.
+    pre_rr: Option<super::pre_rr::Gpu>,
 }
 
 // SAFETY: plain handles and the layer's own mapped allocation, only used behind the device's
@@ -932,6 +935,7 @@ impl HdrPass {
             id: NEXT_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto: None,
             transfer: transfer_flags(),
+            pre_rr: None,
         };
         Some(pass)
     }
@@ -1049,6 +1053,24 @@ impl HdrPass {
         self.auto.is_some()
     }
 
+    /// Builds the apply before Ray Reconstruction ([`super::pre_rr::Gpu`]) if it is not built; `false` when it cannot
+    /// be built (the hold's write-back then decodes as without the mode).
+    ///
+    /// # Safety
+    /// `device` is live.
+    pub(crate) unsafe fn ensure_pre_rr(&mut self, device: &ash::Device, instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> bool {
+        if self.pre_rr.is_none() {
+            // SAFETY: forwarded; the set layout is this pass's.
+            self.pre_rr = unsafe { super::pre_rr::Gpu::build(device, instance, physical_device, self.set_layout, self.width, self.height) };
+        }
+        self.pre_rr.is_some()
+    }
+
+    /// The apply before Ray Reconstruction, once [`Self::ensure_pre_rr`] built it.
+    pub(crate) fn pre_rr_gpu(&self) -> Option<&super::pre_rr::Gpu> {
+        self.pre_rr.as_ref()
+    }
+
     /// Whether the auto-exposure's adaptation starts afresh for `identification` (a new colour input), noting
     /// that it does: the hold inside DLSS's buffer clears its state there ([`Self::auto_state_buffer`]).
     pub(crate) fn auto_reset_due(&mut self, identification: u64) -> bool {
@@ -1159,7 +1181,7 @@ impl HdrPass {
         true
     }
 
-    fn push(&self, paper_white: f32) -> HdrPush {
+    pub(crate) fn push(&self, paper_white: f32) -> HdrPush {
         HdrPush {
             width: self.width,
             height: self.height,
@@ -1240,6 +1262,10 @@ impl HdrPass {
     /// # Safety
     /// `cmd` is recording, the answer image is in `GENERAL` (the caller's opening barrier), the
     /// encoded image still holds this hold's capture, [`Self::bind_colour`] was called for it.
+    ///
+    /// `pre_rr`: a hold before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`), with its identification: where
+    /// [`Self::ensure_pre_rr`] built the apply, the gain ([`super::pre_rr::Gpu::record`]) is recorded in place of the
+    /// decode. `None` (every other hold) records exactly what it recorded before the mode existed.
     pub(crate) unsafe fn record_decode(
         &self,
         device: &ash::Device,
@@ -1247,6 +1273,7 @@ impl HdrPass {
         source: vk::Buffer,
         paper_white: f32,
         before: Option<&dyn Fn(vk::CommandBuffer)>,
+        pre_rr: Option<u64>,
     ) {
         // SAFETY: forwarded; every handle is live.
         unsafe {
@@ -1254,7 +1281,10 @@ impl HdrPass {
             if let Some(before) = before {
                 before(cmd);
             }
-            self.dispatch(device, cmd, self.decode, paper_white, self.width, self.height);
+            match (pre_rr, self.pre_rr.as_ref()) {
+                (Some(identification), Some(gain)) => gain.record(device, cmd, self.set, self.push(paper_white), identification),
+                _ => self.dispatch(device, cmd, self.decode, paper_white, self.width, self.height),
+            }
         }
     }
 
@@ -1307,6 +1337,9 @@ impl HdrPass {
             }
             if let Some(auto) = &self.auto {
                 auto.destroy(device);
+            }
+            if let Some(gain) = &self.pre_rr {
+                gain.destroy(device);
             }
             self.encoded.destroy(device);
             self.answer.destroy(device);
