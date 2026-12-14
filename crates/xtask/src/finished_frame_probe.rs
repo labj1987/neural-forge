@@ -1243,10 +1243,8 @@ fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
         let socket = match accept_consumer(&listener) {
             Ok(socket) => socket,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if let Some(line) = stats.line() {
-                    println!("{line}");
-                }
                 std::thread::sleep(SINK_TICK);
+                stats.window = Instant::now();
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -1376,10 +1374,7 @@ fn session(
             Packet::Retire(r) => {
                 let mut l = load.take().ok_or("RETIRE before SYNC")?;
                 println!("sink: generation {} retires after sequence {}", l.generation, r.last_sequence);
-                // Our own work on that generation first: its submits, then its imports.
-                if let Some(gpu) = slot.gpu() {
-                    gpu.finish()?;
-                }
+                // Every frame's copy was waited for when it came, so nothing of ours still uses the generation.
                 finish(slot.gpu(), &mut l);
                 let retired = Packet::Retired(Retired { h: header("RETIRED", r.h.ids().0, r.h.ids().1), last_sequence: r.last_sequence });
                 hand.sent(&retired)?;
@@ -1559,6 +1554,10 @@ fn save_frame(opts: &SinkOptions, stats: &mut Stats, load: &Load, gpu: &Gpu) -> 
 /// One packet, or `None` when the producer closed; every SINK_TICK it prints a line when one is due.
 fn packet_in(socket: &OwnedFd, stats: &mut Stats) -> Result<Option<(Packet, Vec<OwnedFd>)>> {
     loop {
+        // Also while packets keep coming: a busy producer never leaves the poll idle.
+        if let Some(line) = stats.line() {
+            println!("{line}");
+        }
         let mut fds = [PollFd::new(socket, PollFlags::IN)];
         if poll(&mut fds, Some(&Timespec::try_from(SINK_TICK)?))? > 0 && fds[0].revents().contains(PollFlags::IN) {
             return match wire_recv(socket) {
@@ -1567,9 +1566,6 @@ fn packet_in(socket: &OwnedFd, stats: &mut Stats) -> Result<Option<(Packet, Vec<
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset) => Ok(None),
                 Err(e) => Err(e.into()),
             };
-        }
-        if let Some(line) = stats.line() {
-            println!("{line}");
         }
     }
 }

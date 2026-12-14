@@ -1670,6 +1670,9 @@ pub struct Session {
     /// The test seam's socket buffer, in bytes (0 leaves the kernel's default).
     #[cfg(test)]
     test_socket_buffer: i32,
+    /// [`Session::force_ready`]: there is no consumer to offer the frames to.
+    #[cfg(test)]
+    forced: bool,
     socket: Option<OwnedFd>,
     hand: Handshake,
     session: u64,
@@ -1726,6 +1729,8 @@ impl Session {
             greeted: false,
             #[cfg(test)]
             test_socket_buffer: 0,
+            #[cfg(test)]
+            forced: false,
             next_try: Instant::now(),
             next_pool: Instant::now(),
             delivered: 0,
@@ -1765,6 +1770,7 @@ impl Session {
     pub fn force_ready(&mut self) {
         self.ready = true;
         self.greeted = true;
+        self.forced = true;
     }
 
     /// How many packets are queued and not yet sent (the EAGAIN tests read it).
@@ -1966,10 +1972,13 @@ impl Session {
                 }
                 self.setup(width, height, format, usage)?;
             }
-            Packet::Ready(_) => {
+            // A READY for a generation retired meanwhile says nothing about the live one (a game that makes its
+            // swapchain twice at its start): the live generation's own follows.
+            Packet::Ready(m) if m.h.ids().1 == self.generation => {
                 self.ready = true;
                 self.say("the consumer is ready".into());
             }
+            Packet::Ready(_) => {}
             Packet::Retired(m) => {
                 // The consumer answered the RETIRE of that generation: its pool may be freed once our submits
                 // using it are done. A RETIRED for a generation the sink does not have is a broken consumer.
@@ -2036,6 +2045,10 @@ impl Session {
         if !self.ready {
             return;
         }
+        #[cfg(test)]
+        if self.forced {
+            return;
+        }
         let packet = Packet::Frame(Frame {
             h: neural_forge_protocol::finished_frame::header("FRAME", self.session, self.generation),
             index: info.index,
@@ -2046,7 +2059,8 @@ impl Session {
         });
         match self.queue(packet, Vec::new()) {
             Ok(()) => self.delivered += 1,
-            Err(why) => crate::log!("[present2] the frame was not offered to the consumer: {why}"),
+            // The image is filled and nobody will ever release it: a fresh session and pool, never a pool that fills up.
+            Err(why) => self.disconnect(format!("a frame could not be offered to the consumer ({why})")),
         }
     }
 
@@ -2765,6 +2779,37 @@ mod session_tests {
         let resumed = session.pool().expect("the resumed session has a live pool");
         assert_eq!(resumed.lock().unwrap().extent(), bigger, "the resume makes the size of the resize that was refused");
         assert_eq!(peer.kinds(&mut session, &socket, 5), vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+    }
+
+    /// The consumer's READY for a generation that a resize retired meanwhile does not make the new one deliverable: its
+    /// frames would come before its own READY.
+    #[test]
+    fn a_ready_for_the_retired_generation_does_not_start_the_new_one() {
+        let (_entry, instance, physical, device, family) = gpu();
+        let mut peer = Peer::new();
+        let path = peer.path();
+        let mut session = make_session(&path, &device, &instance, physical, family, 1);
+        if !session.exported {
+            println!("SKIP: without timeline export the session needs no READY");
+            return;
+        }
+        let socket = peer.accept(&mut session);
+        peer.say(&socket, hello(&"a".repeat(32), &"b".repeat(32), 0, 0));
+        assert_eq!(peer.kinds(&mut session, &socket, 5), vec!["CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+        let old = session.generation();
+        session.replace(fresh_pool(&device, &instance, physical, family, 2)).expect("the resize fits");
+        let ready = |session: &Session, generation: u64| {
+            Packet::Ready(Ready { h: neural_forge_protocol::finished_frame::header("READY", session.session(), generation) })
+        };
+        peer.say(&socket, ready(&session, old));
+        assert_eq!(peer.kinds(&mut session, &socket, 6), vec!["RETIRE", "CONFIG", "IMAGE", "IMAGE", "IMAGE", "SYNC"]);
+        for _ in 0..20 {
+            // SAFETY: the test's device is live and this thread is the presenter.
+            unsafe { session.pump() }.expect("a late READY is no error");
+        }
+        assert!(!session.ready(), "the old generation's READY is not the new one's");
+        peer.ready(&mut session, &socket);
+        assert!(session.ready());
     }
 
     /// A consumer that dies while holding an image: not a GPU error. Its generation is quarantined, a fresh

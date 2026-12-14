@@ -1994,10 +1994,10 @@ unsafe fn present_loop(
                     None => showing_line(&second.name, shown, skipped, copy_ms),
                 };
                 second.publish(&line);
-            }
-            if shown >= logged + 3600 {
-                logged = shown;
-                crate::log!("[present2] {}", showing_line(&second.name, shown, skipped, copy_ms));
+                if shown >= logged + 3600 {
+                    logged = shown;
+                    crate::log!("[present2] {line}");
+                }
             }
         }
         // SAFETY: take queries only Ready slots under the ring lock; claim cannot reset those fences meanwhile.
@@ -3861,7 +3861,19 @@ mod tests {
             }
             println!("{more} frames in {:.1} s", t.elapsed().as_secs_f64());
         };
+        // As GTA V starts: the swapchain is made again while the viewer is still setting up the first one.
         let mut one = start(&[]);
+        let session = rig.second.sink_session().unwrap();
+        let t = Instant::now();
+        while session.lock().unwrap().session() == 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "the viewer never connected");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        info.old_swapchain = Rig::handle(&first);
+        let remade = rig.create(&info, Some(&first)).expect("the remade swapchain");
+        assert!(unsafe { destroy(Rig::handle(&first)) });
+        let first = remade;
         play(&first, 180);
         info.image_extent = vk::Extent2D { width: 2560, height: 1440 };
         info.old_swapchain = Rig::handle(&first);
