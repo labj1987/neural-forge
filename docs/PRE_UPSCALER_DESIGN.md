@@ -2148,7 +2148,7 @@ the same launches without names: held); `super_resolution_is_held_whatever_its_k
 (`hiluma_*`, `cuda_engine_*`, `rrlite_*` and an unknown name beside Frame Generation's kernels: held
 from the frame after the identification, no Ray Reconstruction line).
 
-## Before Ray Reconstruction (opt-in, #63; experimental, not yet run in a game)
+## Before Ray Reconstruction (opt-in, #63; experimental)
 
 Nothing is held before Ray Reconstruction by default (the section above). Issue #63's reporter ran the model before
 RR in their own project and wrote up what made it stable: the first attempt flickered (each frame the network
@@ -2158,8 +2158,8 @@ SpatialHub Neural **v0.5.29, commit `784c28d`**, `shaders/nr_blend.comp` (`gainN
 and `shaders/nr_post.comp` (`guidedGain`), with the author's
 [written permission](https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344).
 `docs/CHANGES.md` 0.5.29 explains why keeping the old answer ghosted. Its logic is `crates/layer/src/preupscale/pre_rr.rs`, with unit tests; its GPU apply is
-`shaders/preupscale_rr_gain.comp`. It is wired (below) and checked on lavapipe, but not yet run in a game; what remains
-is listed at the end.
+`shaders/preupscale_rr_gain.comp`. It is wired (below), checked on lavapipe and an RTX 5070,
+and run in one game by the reporter; the result and what remains are at the end.
 
 1. **RR's motion vectors.** RR's evaluate reads several RGBA16F guides of the render size next to the colour
    (normals and roughness, specular albedo), so "the RGBA16F image that is not the colour" is ambiguous. NGX's
@@ -2258,10 +2258,13 @@ also compare the linear, sRGB and ACES transfers with the actual encoded proxy, 
 highlights and resuming after unusable exposure. The split-hold reference reads back the network's proxy and answer,
 linearizing both, instead of comparing a decoded answer against full scene colour.
 
-Still to do: the A/B against the after-RR path in Cyberpunk 2077 with path tracing on an NVIDIA GPU (recorded with
-`vw`, as every game run), including the cost of running the network on every frame there; it is also the first check
-that RR's colour input can be held at all (its format, usage and layout at the hold) and that RR's other guides are not
-mistaken for its motion vectors; then the README's line.
+First run in a game ([the reporter, #63](https://github.com/labj1987/neural-forge/issues/63#issuecomment-7685890756):
+Cyberpunk 2077, 3840x2160, DLSS Quality, path tracing and RR, one RTX 4090, build `test-pre-rr-169`): RR's colour input is
+held at 2560x1440, with no error or fallback in about 10 minutes; edges are clean and show no trail in stills. Model on
+32.6-32.7 fps, off 54.8-54.9: about 12 ms more per frame, of which the network is 7.96 ms.
+
+Still to do: judge the flicker on a moving picture, find where the other 4 ms go (the gain's 5x5 reads, the copies and
+the encode are not timed apart), and the A/B against the after-RR path.
 
 ## Auto-exposure when the game gives DLSS none (RE Requiem)
 
