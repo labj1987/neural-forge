@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 half = "2.7"
-serde_json = "1"
+serde_json = "1.0.157"
 
 [lints]
 workspace = true
