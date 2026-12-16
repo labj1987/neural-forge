@@ -4270,7 +4270,9 @@ mod tests {
         check();
         assert_eq!(rig.frame(&v, 10), vk::Result::SUBOPTIMAL_KHR);
         assert_eq!(rig.frame(&v, 10), vk::Result::SUBOPTIMAL_KHR, "until the game makes another swapchain");
+        let pool = rig.sink();
         assert!(unsafe { destroy(Rig::handle(&v)) });
+        assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the pool is given back");
     }
 
     /// The model may work on the viewer's frames as soon as the game renders steadily, whatever the viewer does: one
