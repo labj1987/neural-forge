@@ -5102,6 +5102,9 @@ mod tests {
                 let req_after = hdr_now.seq_req.load(AtomicOrdering::Relaxed);
                 assert!(req_after > req_before, "the compositing present must itself have sent the request");
                 assert_eq!(hdr_now.seq_resp.load(AtomicOrdering::Relaxed), req_after, "no request may be left in flight");
+                assert!(!shm.model_answers(), "this server echoes the frame, as one whose network still loads: composed, and not the model's");
+                hdr_now.seq_eval.store(req_after, AtomicOrdering::Relaxed);
+                assert!(shm.model_answers());
                 got_semaphore = true;
                 // Stand in for what the real present call does: wait on the semaphore
                 // before the image is considered final, exactly like

@@ -2506,7 +2506,7 @@ impl crate::gpu2_present::Shower for HostShower {
             LayerResult::Unhandled => vk::Result::ERROR_EXTENSION_NOT_PRESENT,
         };
         // Delivered, and the present just made composited the model's answer onto it.
-        if result == vk::Result::SUCCESS && self.info.composited.load(std::sync::atomic::Ordering::Relaxed) {
+        if matches!(result, vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR) && self.info.composited.load(std::sync::atomic::Ordering::Relaxed) {
             crate::gpu2_present::note_edited();
         }
         result
@@ -5631,7 +5631,11 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             }
         }
 
-        let composited = wait_semaphore.is_some() || series_composed;
+        // While the network loads the model server answers with the frames themselves, composed like any answer, and while
+        // the channel rests the one-present-late path shows frames it never sent. The finished frame's trial timed
+        // both GPUs on such frames and chose by them, and counted they say that the model runs where it does not.
+        let composited =
+            (wait_semaphore.is_some() || series_composed) && self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm.model_answers();
         note_present_rate(composited);
         self.composited.store(composited, std::sync::atomic::Ordering::Relaxed);
         // The finished frame's measured choice between the second GPU and the game's (`offload_trial`, #63).
@@ -5653,7 +5657,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                 trial_frame,
                 std::time::Instant::now(),
                 crate::preupscale::offload::active(),
-                wait_semaphore.is_some() || series_composed,
+                composited,
                 crate::preupscale::native::post_miss(self.device.handle()),
             );
         }
