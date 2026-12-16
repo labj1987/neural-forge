@@ -170,6 +170,9 @@ pub struct NeuralForgeDeviceInfo {
     /// buffers are submitted every frame, so they cannot be freed while a delivery is pending).
     #[cfg(target_arch = "x86_64")]
     sink_cmd: Mutex<Option<(vk::CommandPool, Vec<vk::CommandBuffer>)>>,
+    /// Whether the last present on this device composited the model's answer: read by the second GPU's presenter, whose
+    /// presents are the only ones on its device.
+    composited: std::sync::atomic::AtomicBool,
     /// How many frames the sink has taken, for the first frame's log line: the totals come from the presenter's own
     /// rate-limited Status line, so there is no per-frame log.
     #[cfg(target_arch = "x86_64")]
@@ -1905,6 +1908,7 @@ impl NeuralForgeDeviceInfo {
             gpu2_signal,
             #[cfg(target_arch = "x86_64")]
             sink_cmd: Mutex::new(None),
+            composited: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_arch = "x86_64")]
             sink_frames: std::sync::atomic::AtomicU64::new(0),
             device,
@@ -2495,11 +2499,22 @@ impl crate::gpu2_present::Shower for HostShower {
     unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, steady: bool) -> vk::Result {
         // SAFETY: the presenter's valid info for one swapchain.
         self.info.note_game_steady(unsafe { *info.p_swapchains }, steady);
-        match self.info.queue_present_khr(queue, info) {
+        self.info.composited.store(false, std::sync::atomic::Ordering::Relaxed);
+        let result = match self.info.queue_present_khr(queue, info) {
             LayerResult::Handled(Ok(())) => vk::Result::SUCCESS,
             LayerResult::Handled(Err(e)) => e,
             LayerResult::Unhandled => vk::Result::ERROR_EXTENSION_NOT_PRESENT,
+        };
+        // Delivered, and the present just made composited the model's answer onto it.
+        if result == vk::Result::SUCCESS && self.info.composited.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::gpu2_present::note_edited();
         }
+        result
+    }
+
+    #[cfg(test)]
+    fn engages(&self, swapchain: vk::SwapchainKHR) -> bool {
+        self.info.state.lock().unwrap().renders_steadily(swapchain, std::time::Instant::now())
     }
 
     unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR) {
@@ -3086,6 +3101,10 @@ impl NeuralForgeDeviceInfo {
                 // own: it gets one frame of a swapchain of the game's device here, and nothing more.
                 #[cfg(target_arch = "x86_64")]
                 if crate::gpu2_sink::sink_path().is_some() {
+                    if let (Some(query), Some(v)) = (self.surface_caps, crate::gpu2_present::lookup(swapchain)) {
+                        // SAFETY: the next layer's query; the game makes its swapchain on a live surface.
+                        unsafe { v.check_window(query, self.physical_device) };
+                    }
                     // The game recreated its swapchain: its window's old swapchain is still alive on the surface,
                     // so the new one names it as `oldSwapchain` and it is destroyed once the new one is made.
                     let old_window = old.as_ref().map_or(vk::SwapchainKHR::null(), |o| o.take_window());
@@ -3188,12 +3207,9 @@ impl NeuralForgeDeviceInfo {
         let mut worst = vk::Result::SUCCESS;
         for (k, (v, &index)) in virtuals.iter().zip(indices).enumerate() {
             let v = v.as_ref().expect("all are the layer's");
-            if let Some(query) = self.surface_caps.filter(|_| v.window_check_due()) {
-                let mut caps = vk::SurfaceCapabilitiesKHR::default();
-                // SAFETY: the next layer's query; the surface outlives the game's swapchain on it.
-                if unsafe { query(self.physical_device, v.surface, &mut caps) } == vk::Result::SUCCESS {
-                    v.note_window(caps.current_extent);
-                }
+            if let Some(query) = self.surface_caps {
+                // SAFETY: the next layer's query for the device the surface is used with.
+                unsafe { v.check_window(query, self.physical_device) };
             }
             // SAFETY: the game's present queue, synchronized by the game for this call; its waits go with the first copy.
             let r = unsafe { v.present(queue, family, index, if k == 0 { waits } else { &[] }, fences.get(k).copied().unwrap_or_default()) };
@@ -5617,10 +5633,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
 
         let composited = wait_semaphore.is_some() || series_composed;
         note_present_rate(composited);
-        #[cfg(target_arch = "x86_64")]
-        if composited && crate::gpu2_present::any() {
-            crate::gpu2_present::note_composited();
-        }
+        self.composited.store(composited, std::sync::atomic::Ordering::Relaxed);
         // The finished frame's measured choice between the second GPU and the game's (`offload_trial`, #63).
         #[cfg(target_arch = "x86_64")]
         // A present of another window or device (a launcher, a second swapchain) pauses nothing: only the primary
@@ -6002,7 +6015,7 @@ mod steady_tests {
         assert!(state.renders_steadily(pool, at(0)) && state.renders_steadily(pool, at(900)), "a steady game, a viewer that pauses");
         state.game_steady.insert(pool, false);
         assert!(!(0..400).any(|i| state.renders_steadily(pool, at(1000 + i * 16))), "the game loads, whatever is delivered");
-        assert!((0..400).map(|i| state.renders_steadily(own, at(i * 16))).any(|b| b), "the game's own swapchain warms up by its presents");
+        assert!((0..400).any(|i| state.renders_steadily(own, at(i * 16))), "the game's own swapchain warms up by its presents");
     }
 }
 

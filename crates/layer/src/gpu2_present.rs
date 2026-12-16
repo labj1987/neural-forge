@@ -469,11 +469,11 @@ pub(crate) fn clear_trial_refusal(header: &neural_forge_protocol::ShmHeader) {
 }
 
 /// Frames the second GPU delivered with the model's edit since the presenter's last line.
-static COMPOSITED: AtomicU64 = AtomicU64::new(0);
+static EDITED: AtomicU64 = AtomicU64::new(0);
 
-/// One delivered frame carries the model's edit (`device`'s present hook).
-pub(crate) fn note_composited() {
-    COMPOSITED.fetch_add(1, Ordering::Relaxed);
+/// One delivered frame carries the model's edit (`device`'s shower).
+pub(crate) fn note_edited() {
+    EDITED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The numbers behind the Status lines over the last second: what the game presented and the presenter showed
@@ -603,6 +603,11 @@ pub(crate) trait Shower: Send + Sync {
     /// # Safety
     /// `device` is the second device and the presenter that delivered on it was joined.
     unsafe fn free_delivery_commands(&self, device: &ash::Device);
+    /// Whether the finished-frame path would work on a frame of `swapchain` now, as far as the game's steadiness goes.
+    #[cfg(test)]
+    fn engages(&self, _swapchain: vk::SwapchainKHR) -> bool {
+        false
+    }
 }
 
 /// `VK_KHR_surface`'s queries, from the next layer's `vkGetInstanceProcAddr`.
@@ -1175,7 +1180,7 @@ impl Shared {
     /// (`VK_SUBOPTIMAL_KHR`: the frames still go out), so the game makes a swapchain of the new size. A surface
     /// without a size of its own (Wayland) or a minimised window says nothing.
     fn note_window(&self, extent: vk::Extent2D) {
-        if extent.width == u32::MAX || extent.width == 0 || extent.height == 0 {
+        if extent.width == u32::MAX || extent.height == u32::MAX || extent.width == 0 || extent.height == 0 {
             return;
         }
         let first = *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).first.get_or_insert(extent);
@@ -1835,22 +1840,28 @@ impl Virtual {
         }
     }
 
-    /// Whether to ask for the size of the game's window now, twice a second at most ([`Self::note_window`]). Only where
-    /// a viewer gets the frames: elsewhere a real swapchain on the window says when it no longer fits.
-    pub(crate) fn window_check_due(&self) -> bool {
-        if self.second.sink_session().is_none() {
-            return false;
+    /// Asks for the size of the game's window, twice a second at most ([`Shared::note_window`]). Only where a viewer
+    /// gets the frames: elsewhere a real swapchain on the window says when it no longer fits.
+    ///
+    /// # Safety
+    /// `query` is the next layer's, for `physical` of the game's instance; the game's surface is live (it outlives the
+    /// swapchain on it).
+    pub(crate) unsafe fn check_window(&self, query: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, physical: vk::PhysicalDevice) {
+        if !self.second.sink {
+            return;
         }
-        let mut window = self.shared.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let due = window.asked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
-        if due {
+        {
+            let mut window = self.shared.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if window.asked.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                return;
+            }
             window.asked = Some(Instant::now());
         }
-        due
-    }
-
-    pub(crate) fn note_window(&self, extent: vk::Extent2D) {
-        self.shared.note_window(extent);
+        let mut caps = vk::SurfaceCapabilitiesKHR::default();
+        // SAFETY: as the contract.
+        if unsafe { query(physical, self.surface, &mut caps) } == vk::Result::SUCCESS {
+            self.shared.note_window(caps.current_extent);
+        }
     }
 
     /// The game's present of image `index` on `queue` (of `family`): the copy into a staging slot is submitted
@@ -2107,6 +2118,7 @@ unsafe fn present_loop(
     // The ring's (presents, shown, skipped) at the last line: the rates are the difference to it. A recreated swapchain
     // carries the game's count on, so it does not start at 0.
     let mut prev_ring = ring.tally();
+    EDITED.store(0, Ordering::Relaxed);
     loop {
         // The sink's connection, driven here and never blocking: a consumer that is not there costs the game nothing.
         if second.sink_session().is_some() {
@@ -2158,7 +2170,7 @@ unsafe fn present_loop(
                 copies: n,
                 wait_us: shared.wait_us.swap(0, Ordering::Relaxed),
                 pool_full: shared.pool_full.swap(0, Ordering::Relaxed),
-                edited: COMPOSITED.swap(0, Ordering::Relaxed),
+                edited: EDITED.swap(0, Ordering::Relaxed),
             };
             prev_ring = ring_now;
             let copy_ms = shared.last_copy_us.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -3425,7 +3437,8 @@ mod tests {
         unsafe fn free_delivery_commands(&self, _device: &ash::Device) {}
     }
 
-    /// The sink rig's shower, which notes what the presenter says of the game with each frame it delivers.
+    /// The sink rig's shower, which notes with each delivered frame whether the layer's finished-frame path would work
+    /// on it.
     struct Noting {
         inner: Box<dyn Shower>,
         steady: Arc<Mutex<Vec<bool>>>,
@@ -3441,8 +3454,9 @@ mod tests {
         }
 
         unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, steady: bool) -> vk::Result {
-            self.steady.lock().unwrap().push(steady);
-            unsafe { self.inner.present(queue, info, steady) }
+            let result = unsafe { self.inner.present(queue, info, steady) };
+            self.steady.lock().unwrap().push(self.inner.engages(unsafe { *info.p_swapchains }));
+            result
         }
 
         unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR) {
@@ -3473,7 +3487,7 @@ mod tests {
         surface: vk::SurfaceKHR,
         seen: Arc<Mutex<Vec<[u8; 4]>>>,
         ids: Arc<Mutex<Vec<u64>>>,
-        /// What each frame delivered to the sink said of the game ([`Noting`]).
+        /// Whether the model could work on each frame delivered to the sink ([`Noting`]).
         steady: Arc<Mutex<Vec<bool>>>,
         hold: Arc<Mutex<()>>,
         fail: Arc<AtomicBool>,
@@ -4232,6 +4246,31 @@ mod tests {
         assert_eq!(rig.second.failed(), None, "no viewer's end is a GPU error");
         assert!(unsafe { destroy(Rig::handle(&second)) });
         rig.second.shutdown();
+    }
+
+    /// With a viewer, the game's window is asked for its size and the game is told when it changed; the frames go on.
+    #[test]
+    fn a_window_resized_under_a_viewer_makes_the_game_s_presents_suboptimal() {
+        static WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1280);
+        unsafe extern "system" fn caps(_: vk::PhysicalDevice, _: vk::SurfaceKHR, out: *mut vk::SurfaceCapabilitiesKHR) -> vk::Result {
+            unsafe { (*out).current_extent = vk::Extent2D { width: WIDTH.load(Ordering::Relaxed), height: 720 } };
+            vk::Result::SUCCESS
+        }
+        let Some(rig) = Rig::with_sink() else { return };
+        let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+        let check = || {
+            v.shared.window.lock().unwrap().asked = None;
+            unsafe { v.check_window(caps, rig.physical) };
+        };
+        check();
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
+        WIDTH.store(1920, Ordering::Relaxed);
+        unsafe { v.check_window(caps, rig.physical) };
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS, "asked twice a second, not at every present");
+        check();
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUBOPTIMAL_KHR);
+        assert_eq!(rig.frame(&v, 10), vk::Result::SUBOPTIMAL_KHR, "until the game makes another swapchain");
+        assert!(unsafe { destroy(Rig::handle(&v)) });
     }
 
     /// The model may work on the viewer's frames as soon as the game renders steadily, whatever the viewer does: one
