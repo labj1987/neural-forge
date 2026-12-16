@@ -805,11 +805,9 @@ impl ShmClient {
         slot == Slot::Primary && req != 0 && hdr.seq_eval.load(Ordering::Acquire) == req
     }
 
-    /// Whether frames get the model's answers now: the last one was
-    /// ([`neural_forge_protocol::ShmHeader::last_answer_from_model`]), and frames are sent. After answers that did not come
-    /// the channel rests for a few seconds ([`Self::begin_async_request`]), and the frames shown then are nobody's.
-    pub fn model_answers(&self) -> bool {
-        !self.dead && self.header().is_some_and(|hdr| hdr.last_answer_from_model())
+    /// [`neural_forge_protocol::ShmHeader::last_answer_from_model`]; `false` with no channel.
+    pub fn last_answer_from_model(&self) -> bool {
+        self.header().is_some_and(|hdr| hdr.last_answer_from_model())
     }
 
     /// The channel's path once it is open (empty before).
@@ -1352,24 +1350,6 @@ fn ensure_private_parent_dir(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Frames shown while the channel rests were never sent, and an echoed one was not the model's: neither counts as
-    /// a frame of the GPU that serves.
-    #[test]
-    fn a_resting_channel_and_an_echo_are_no_answers_of_the_model() {
-        let hdr = ShmHeader::default();
-        hdr.init_defaults();
-        hdr.seq_resp.store(7, Ordering::Relaxed);
-        hdr.seq_eval.store(7, Ordering::Relaxed);
-        let mut client = ShmClient { header: std::ptr::from_ref(&hdr).cast_mut(), ..ShmClient::default() };
-        assert!(client.model_answers());
-        client.dead = true;
-        assert!(!client.model_answers(), "the channel rests: the frames shown now were not sent");
-        client.dead = false;
-        hdr.seq_resp.store(8, Ordering::Relaxed);
-        assert!(!client.model_answers(), "the last answer was the frame itself");
-        assert!(!ShmClient::default().model_answers(), "no channel");
-    }
 
     /// The lease back in the same process while its own capture runs: the session goes on (the capture
     /// is not reported as ended); another process's running capture, or none, is a new session.

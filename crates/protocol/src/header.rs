@@ -1894,10 +1894,10 @@ impl ShmHeader {
 
     /// Whether the last answer on slot 0 came from the model. While its network loads, or when a frame could not run,
     /// the model server answers with the frame itself (`seq_eval` then stays at an older request): composed like any
-    /// answer, it is no frame with the model. (`seq_eval` is stored right before `seq_resp`, so it may be one ahead.)
+    /// answer, it is no frame with the model.
     pub fn last_answer_from_model(&self) -> bool {
-        let (answered, evaluated) = (self.seq_resp.load(Ordering::Acquire), self.seq_eval.load(Ordering::Acquire));
-        evaluated != 0 && (evaluated == answered || evaluated == crate::next_request(answered))
+        let answered = self.seq_resp.load(Ordering::Acquire);
+        answered != 0 && self.seq_eval.load(Ordering::Acquire) == answered
     }
 
     /// The pass count ([`Self::resolved_passes`]) and each pass's settings, read as one unit under
@@ -2763,8 +2763,7 @@ mod tests {
         assert!(!answers(0, 0), "nothing answered yet");
         assert!(!answers(40, 0), "the network never ran: every answer so far is an echo");
         assert!(!answers(40, 12), "it ran once, and the last answers are echoes again");
-        assert!(answers(40, 40) && answers(40, 41), "the model's, also just before its answer is published");
-        assert!(answers(u32::MAX, 1), "the count goes round past 0");
+        assert!(answers(40, 40));
     }
 
     #[test]

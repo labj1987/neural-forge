@@ -5634,8 +5634,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
         // While the network loads the model server answers with the frames themselves, composed like any answer, and while
         // the channel rests the one-present-late path shows frames it never sent. The finished frame's trial timed
         // both GPUs on such frames and chose by them, and counted they say that the model runs where it does not.
-        let composited =
-            (wait_semaphore.is_some() || series_composed) && self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm.model_answers();
+        let composited = (wait_semaphore.is_some() || series_composed) && capture::showed_model();
         note_present_rate(composited);
         self.composited.store(composited, std::sync::atomic::Ordering::Relaxed);
         // The finished frame's measured choice between the second GPU and the game's (`offload_trial`, #63).

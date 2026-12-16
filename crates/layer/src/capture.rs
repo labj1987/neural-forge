@@ -519,6 +519,9 @@ pub struct Inflight {
     /// The CPU delayed present's two pairs ([`delayed_present_cpu`]), and the answer it reads (kept between presents).
     kept_cpu: [KeptCpu; 2],
     answer_cpu: Vec<u8>,
+    /// The last accepted answer came from the model ([`showed_model`]), set when it was accepted: once the next frame is
+    /// posted the channel may speak of that one.
+    evaluated: bool,
 }
 
 impl Inflight {}
@@ -659,6 +662,7 @@ fn take_previous(
                 Some(true) => {
                     answered = true;
                     let req = pending.expect("checked");
+                    inflight[SLOT.index()].evaluated = shm.answer_evaluated(SLOT);
                     fits = answer_fits(shm.answered_dims(), req.proxy, pq10, shm.answer_evaluated(SLOT));
                     round_trip = Some(req.posted.elapsed());
                     if fits {
@@ -1213,6 +1217,9 @@ fn paced_previous(
         }
         None => (false, None),
     };
+    // Submitted on the other device: that is the network's work. Else the relay has seen the answer, and nothing was
+    // posted since.
+    inflight[SLOT.index()].evaluated = gate.is_some() || shm.last_answer_from_model();
     let previous = previous_frame(Some(req), valid, valid, dims, age);
     let goes_on = valid && matches!(previous, Previous::Answer(_)) && gpu.pacer().is_some_and(|p| !p.lost());
     if !goes_on && gate.take().is_some() {
@@ -2422,6 +2429,17 @@ thread_local! {
     static PREVIOUS_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The last [`run`] on this thread composed an answer of the model's ([`showed_model`]).
+    static MODEL_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last [`run`] on this thread composed an answer the model gave. Not a frame shown as it was for want of
+/// its answer, and not the server's echo of the frame while its network loads, which is composed like any answer.
+pub(crate) fn showed_model() -> bool {
+    MODEL_SHOWN.with(std::cell::Cell::get)
+}
+
 /// Whether the last [`run`] on this thread showed the previous present's frame ([`PREVIOUS_FRAME`]); cleared by the read.
 pub(crate) fn presented_previous_frame() -> bool {
     // Read once: a present that never reaches `run` (a capture of an untouched frame) does not see an older one's.
@@ -2485,6 +2503,7 @@ pub unsafe fn run(
     crate::breadcrumbs::mark("capture::run enter");
     UNTOUCHED.with(|u| u.set(reason::NOT_COMPOSED));
     PREVIOUS_FRAME.with(|p| p.set(false));
+    MODEL_SHOWN.with(|m| m.set(false));
     let pipeline_start = std::time::Instant::now();
     // `composition_settings()` (and everything else below) only ever reads through an
     // already-open mapping -- nothing about it opens one. Every real path that DOES
@@ -2731,6 +2750,10 @@ pub unsafe fn run(
                 let answer_bytes = (u64::from(aw) * u64::from(ah) * bytes_per_pixel) as usize;
                 answer_scratch.resize(answer_bytes, 0);
                 shm.read_answer(slot, answer_scratch);
+                // (Only slot 0 says whether the model ran.)
+                if slot == Slot::Primary {
+                    inflight[slot.index()].evaluated = shm.answer_evaluated(slot);
+                }
                 // Preserve the exact game frame supplied to the model before the next
                 // request replaces `inflight[slot.index()].original`; the temporal GPU path
                 // uses it to carry only the model's enhancement delta onto current
@@ -2939,6 +2962,7 @@ pub unsafe fn run(
                 }
                 match delayed {
                     Delayed::Composed(sem) => {
+                        MODEL_SHOWN.with(|m| m.set(inflight[SLOT.index()].evaluated));
                         shm.publish_frame_timing(pipeline_start.elapsed(), true);
                         crate::preupscale::offload::note_present();
                         UNTOUCHED.with(|u| u.set(reason::NONE));
@@ -3145,6 +3169,7 @@ pub unsafe fn run(
                             shm.publish_frame_timing(pipeline_start.elapsed(), false);
                             return untouched(reason::NO_ANSWER);
                         }
+                        inflight[SLOT.index()].evaluated = shm.answer_evaluated(SLOT);
                         // Published before the answer, so it is this answer's.
                         break shm.server_stage_ms();
                     }
@@ -3319,6 +3344,7 @@ pub unsafe fn run(
                 }
             }
             shm.publish_frame_timing(pipeline_start.elapsed(), true);
+            MODEL_SHOWN.with(|m| m.set(inflight[Slot::Primary.index()].evaluated));
             return Some(sem);
         }
     }
@@ -5102,9 +5128,6 @@ mod tests {
                 let req_after = hdr_now.seq_req.load(AtomicOrdering::Relaxed);
                 assert!(req_after > req_before, "the compositing present must itself have sent the request");
                 assert_eq!(hdr_now.seq_resp.load(AtomicOrdering::Relaxed), req_after, "no request may be left in flight");
-                assert!(!shm.model_answers(), "this server echoes the frame, as one whose network still loads: composed, and not the model's");
-                hdr_now.seq_eval.store(req_after, AtomicOrdering::Relaxed);
-                assert!(shm.model_answers());
                 got_semaphore = true;
                 // Stand in for what the real present call does: wait on the semaphore
                 // before the image is considered final, exactly like
@@ -5720,6 +5743,8 @@ mod tests {
         shm: ShmClient,
         hdr_ptr: usize,
         answering: Arc<AtomicBool>,
+        /// The server says its answers are the model's (`seq_eval`); else they read as its echo of the frame.
+        evaluating: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
         state: RunState,
@@ -5745,6 +5770,8 @@ mod tests {
             hdr.server_state.store(neural_forge_protocol::enums::server_state::RUNNING, AtomicOrdering::Relaxed);
             let (answering, stop) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
             let (answering_clone, stop_clone) = (Arc::clone(&answering), Arc::clone(&stop));
+            let evaluating = Arc::new(AtomicBool::new(true));
+            let evaluating_clone = Arc::clone(&evaluating);
             let first_seen = hdr.seq_req.load(AtomicOrdering::Relaxed);
             let regions = (shm.proxy_region(Slot::Primary).map_or(0, |(p, _)| p as usize), shm.answer_region(Slot::Primary).map_or(0, |(p, _)| p as usize));
             let server = std::thread::spawn(move || {
@@ -5766,7 +5793,10 @@ mod tests {
                         }
                         hdr.answered_w.store(hdr.width.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
                         hdr.answered_h.store(hdr.height.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
-                        hdr.seq_resp.store(req, AtomicOrdering::Relaxed);
+                        if evaluating_clone.load(AtomicOrdering::Relaxed) {
+                            hdr.seq_eval.store(req, AtomicOrdering::Relaxed);
+                        }
+                        hdr.seq_resp.store(req, AtomicOrdering::Release);
                     }
                     std::thread::sleep(Duration::from_micros(500));
                 }
@@ -5791,6 +5821,7 @@ mod tests {
                 shm,
                 hdr_ptr,
                 answering,
+                evaluating,
                 stop,
                 server: Some(server),
                 state: RunState::default(),
@@ -6107,6 +6138,59 @@ mod tests {
             rig.finish();
             eprintln!("own answer, scale {scale}: {checked} delayed presents compared with the synchronous composition, worst difference {worst} of 255");
             assert!(checked >= 18, "scale {scale}: only {checked} delayed presents were compared");
+        }
+    }
+
+    /// Which presents count as shown with the model ([`showed_model`], the GPU trial's frames): those composed with an
+    /// answer it gave. Not the server's echoes while its network loads, though they are composed, and not a frame shown
+    /// as it was because its answer did not come. Where the present waits for its own answer, and one present late.
+    #[test]
+    fn only_a_frame_with_the_models_answer_counts_as_shown_with_it() {
+        for offloaded in [false, true] {
+            let guard = Offloaded::on();
+            crate::preupscale::offload::set_active_for_test(offloaded);
+            for scale in [0.5f32, 1.0] {
+                let (w, h) = (128u32, 96u32);
+                let Some(mut rig) = PresentRig::new_with("shown-with-model", w, h, Some(|_| {})) else {
+                    eprintln!("only_a_frame_with_the_models_answer_counts_as_shown_with_it: no Vulkan device, skipping");
+                    return;
+                };
+                rig.hdr().working_scale_bits.store(scale.to_bits(), AtomicOrdering::Relaxed);
+                let (mut echoes, mut model, mut raw) = (0, 0, 0);
+                for k in 0..60usize {
+                    rig.evaluating.store(k >= 20, AtomicOrdering::Relaxed);
+                    rig.answering.store(!(40..=41).contains(&k), AtomicOrdering::Relaxed);
+                    rig.upload(&flat(w, h, colour_of(k)));
+                    let composed = rig.present();
+                    let what = format!("offloaded {offloaded}, scale {scale}, present {k}");
+                    match k {
+                        0..20 => {
+                            assert!(!showed_model(), "{what}: the network still loads, and its echo counts as the model's");
+                            echoes += usize::from(composed);
+                        }
+                        // The last echoes may still be on their way.
+                        20..24 => {}
+                        // The frame whose answer does not come: where it is shown one present late, at the next one.
+                        40 | 41 => {
+                            if k == 40 + usize::from(offloaded) {
+                                assert!(!showed_model(), "{what}: a frame without its answer counts as the model's");
+                                raw += usize::from(composed);
+                            }
+                        }
+                        // Its late answer is dropped, and the presents after it find their way back.
+                        42..48 => {}
+                        _ => {
+                            assert_eq!(showed_model(), composed, "{what}");
+                            model += usize::from(composed);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                assert!(echoes >= 10 && model >= 20, "offloaded {offloaded}, scale {scale}: {echoes} echoes and {model} answers composed");
+                assert_eq!(raw, usize::from(offloaded), "the frame without its answer is shown as it was one present late, and left alone otherwise");
+                rig.finish();
+            }
+            drop(guard);
         }
     }
 
