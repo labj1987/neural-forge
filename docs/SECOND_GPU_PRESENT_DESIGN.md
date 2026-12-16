@@ -92,7 +92,7 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
   over the last second (and, when the shown rate is clearly below the game's and the cause is measured, two or three words:
   "the viewer is slow", "waiting for the game's GPU" or "the second GPU is the limit"), or why not. The totals since the
   swapchain started go to the log line every 3600 shown frames. With a viewer: "sent to the viewer: game G fps, sent
-  S fps" and the same reasons.
+  S fps, M with the model" (the frames that carried its edit) and the same reasons.
 
 ## Tests (lavapipe)
 

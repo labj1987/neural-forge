@@ -15,6 +15,10 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
 
+/// The picture the `pan` example draws.
+#[path = "../../layer/examples/pan/picture.rs"]
+mod picture;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
@@ -45,7 +49,7 @@ fn uuid(bytes: &[u8]) -> String {
 }
 fn usage() {
     println!(
-        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
+        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]\n      [--stall-ms N] [--pan [--expect-model]]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\n    --stall-ms: holds one frame that long every second. --pan: the frames are the layer's `pan` example's (its\n    default picture); each is compared with the picture pan drew, and those with the model's edit and those\n    without are counted apart. --expect-model (with --frames): fails when none of them carries an edit.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
     );
 }
 pub fn main(args: &[String]) -> ExitCode {
@@ -1119,6 +1123,12 @@ struct SinkOptions {
     /// `--die-holding`: exit without cleanup while holding this frame's sequence.
     die_holding: u64,
     save: Option<std::path::PathBuf>,
+    /// `--stall-ms`: a frame held this long once a second, as a viewer that does other work in between holds it.
+    stall: Duration,
+    /// `--pan`: the frames are the `pan` example's, so an edit can be told from its picture.
+    pan: bool,
+    /// `--expect-model`: no edited frame among `frames` is a failure.
+    expect_model: bool,
     /// The self-test's consumer: no Vulkan at all, the descriptors are kept instead of imported.
     cpu: bool,
 }
@@ -1140,10 +1150,20 @@ fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
             "--delay-ms" => opts.delay = Duration::from_millis(value("--delay-ms", &mut i)?.parse()?),
             "--die-holding" => opts.die_holding = value("--die-holding", &mut i)?.parse()?,
             "--save" => opts.save = Some(std::path::PathBuf::from(value("--save", &mut i)?)),
+            "--stall-ms" => opts.stall = Duration::from_millis(value("--stall-ms", &mut i)?.parse()?),
+            "--pan" => {
+                opts.pan = true;
+                i += 1;
+            }
+            "--expect-model" => {
+                opts.expect_model = true;
+                i += 1;
+            }
             other => return Err(format!("unknown option {other} for --sink").into()),
         }
     }
-    Ok((path.ok_or("usage: --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]")?, opts))
+    require(!opts.expect_model || (opts.pan && opts.frames != 0), "--expect-model needs --pan and --frames")?;
+    Ok((path.ok_or("usage: --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR] [--stall-ms N] [--pan [--expect-model]]")?, opts))
 }
 
 /// One second of frames, for the line and for the summary.
@@ -1161,11 +1181,99 @@ struct Stats {
     last_source: Option<u64>,
     saved: u64,
     last_save: Option<Instant>,
+    last_stall: Option<Instant>,
+    /// With `--pan`.
+    edits: Option<Edits>,
+}
+
+/// `--pan`: the frames that carried the model's edit and those that were the picture pan drew, told by their pixels.
+struct Edits {
+    /// The picture's texture, and whether it is in BGRA order.
+    texture: Option<(Vec<u32>, bool)>,
+    drawn: Vec<u32>,
+    edited: u64,
+    unedited: u64,
+    /// No readable frame number in the picture.
+    unread: u64,
+    /// The edited frames' mean difference from the picture, summed (of 255, over the colour channels).
+    change: f64,
+}
+
+/// A frame whose colours differ from the picture by less than this on average counts as unedited. Without the model
+/// it is the same to the bit.
+const EDIT_MIN: f64 = 0.25;
+
+impl Edits {
+    fn new() -> Self {
+        Self { texture: None, drawn: Vec::new(), edited: 0, unedited: 0, unread: 0, change: 0.0 }
+    }
+
+    fn note(&mut self, bytes: &[u8], width: u32, height: u32, bgra: bool) {
+        let Some(frame) = stamped_frame(bytes, width, height) else {
+            self.unread += 1;
+            return;
+        };
+        if self.texture.as_ref().is_none_or(|(_, order)| *order != bgra) {
+            self.texture = Some((picture::build_texture(1.0, bgra), bgra));
+        }
+        let (texture, _) = self.texture.as_ref().expect("just built");
+        self.drawn.resize(width as usize * height as usize, 0);
+        picture::render_frame(&mut self.drawn, texture, width as usize, height as usize, frame, picture::PX_PER_FRAME, 0.0);
+        let off: u64 = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&self.drawn)
+            .map(|(got, drew)| {
+                let drew = drew.to_le_bytes();
+                (0..3).map(|c| u64::from(got[c].abs_diff(drew[c]))).sum::<u64>()
+            })
+            .sum();
+        let mean = off as f64 / (self.drawn.len() * 3) as f64;
+        if mean < EDIT_MIN {
+            self.unedited += 1;
+        } else {
+            self.edited += 1;
+            self.change += mean;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mean = if self.edited == 0 { String::new() } else { format!(" (by {:.1} of 255 on average)", self.change / self.edited as f64) };
+        let unread = if self.unread == 0 { String::new() } else { format!(", {} without a readable number", self.unread) };
+        format!("{} edited by the model{mean}, {} unedited{unread}", self.edited, self.unedited)
+    }
+}
+
+/// The number pan stamped into its picture's top-left corner (`cargo xtask agreement` reads the same).
+fn stamped_frame(bytes: &[u8], width: u32, height: u32) -> Option<u64> {
+    if width < picture::STAMP_WIDTH || height < 2 * picture::BLOCK {
+        return None;
+    }
+    let bit = |i: u32| {
+        let at = ((picture::BLOCK / 2 * width + i * picture::BLOCK + picture::BLOCK / 2) * 4) as usize;
+        bytes[at..at + 3].iter().map(|&b| u32::from(b)).sum::<u32>() > 382
+    };
+    let magic = picture::MAGIC.len() as u32;
+    if (0..magic).any(|i| bit(i) != picture::MAGIC[i as usize]) {
+        return None;
+    }
+    let number = (0..32).fold(0u32, |n, i| (n << 1) | u32::from(bit(magic + i)));
+    (bit(magic + 32) == (number.count_ones() % 2 == 1)).then_some(u64::from(number))
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { total: Sample::default(), second: Sample::default(), window: Instant::now(), last_source: None, saved: 0, last_save: None }
+        Self {
+            total: Sample::default(),
+            second: Sample::default(),
+            window: Instant::now(),
+            last_source: None,
+            saved: 0,
+            last_save: None,
+            last_stall: None,
+            edits: None,
+        }
     }
 }
 
@@ -1195,15 +1303,16 @@ impl Stats {
             self.second.received as f64 / elapsed,
             self.second.skipped,
             spread(&mut self.second.latencies.clone())
-        );
+        ) + &self.edits.as_ref().map(|e| format!("; so far {}", e.text())).unwrap_or_default();
         self.second = Sample::default();
         self.window = Instant::now();
         Some(text)
     }
 
     fn summary(&self) -> String {
+        let edits = self.edits.as_ref().map(|e| format!("; {}", e.text())).unwrap_or_default();
         format!(
-            "sink summary: {} frame(s), {} source number(s) skipped, {} frame(s) saved, copy done {}",
+            "sink summary: {} frame(s), {} source number(s) skipped, {} frame(s) saved, copy done {}{edits}",
             self.total.received,
             self.total.skipped,
             self.saved,
@@ -1237,7 +1346,7 @@ impl GpuSlot {
 
 fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
     let listener = listen_consumer(path)?;
-    let mut stats = Stats::default();
+    let mut stats = Stats { edits: opts.pan.then(Edits::new), ..Stats::default() };
     let mut slot = GpuSlot::Cpu;
     loop {
         let socket = match accept_consumer(&listener) {
@@ -1257,6 +1366,8 @@ fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
         }
     }
     println!("{}", stats.summary());
+    let edited = stats.edits.as_ref().map_or(0, |e| e.edited);
+    require(!opts.expect_model || edited != 0, "no frame carried the model's edit")?;
     Ok(())
 }
 
@@ -1352,12 +1463,19 @@ fn session(
                 if opts.delay > Duration::ZERO {
                     std::thread::sleep(opts.delay);
                 }
+                if opts.stall > Duration::ZERO && stats.last_stall.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+                    std::thread::sleep(opts.stall);
+                    stats.last_stall = Some(Instant::now());
+                }
                 let latency = match slot.gpu() {
                     Some(gpu) => {
                         copy_frame(gpu, l, &f)?;
                         gpu.finish()?;
                         let latency = start.elapsed().as_secs_f64() * 1e3;
                         save_frame(opts, stats, l, gpu)?;
+                        if let Some(edits) = &mut stats.edits {
+                            edits.note(&gpu.read(l.buffer.as_ref().ok_or("no host buffer")?)?, l.width, l.height, l.bgra);
+                        }
                         latency
                     }
                     None => 0.0,
@@ -1792,6 +1910,26 @@ fn sink_png() -> Result<()> {
     Ok(())
 }
 
+/// `--pan` tells a frame as pan drew it from an edited one, in both channel orders.
+fn pan_edits() -> Result<()> {
+    let (width, height) = (400u32, 64u32);
+    for bgra in [false, true] {
+        let mut drawn = vec![0u32; (width * height) as usize];
+        picture::render_frame(&mut drawn, &picture::build_texture(1.0, bgra), width as usize, height as usize, 1234, picture::PX_PER_FRAME, 0.0);
+        let plain: Vec<u8> = drawn.iter().flat_map(|p| p.to_le_bytes()).collect();
+        require(stamped_frame(&plain, width, height) == Some(1234), "the frame number was not read")?;
+        let mut edits = Edits::new();
+        edits.note(&plain, width, height, bgra);
+        require((edits.edited, edits.unedited, edits.unread) == (0, 1, 0), "pan's own picture counted as edited")?;
+        let edited: Vec<u8> = plain.iter().enumerate().map(|(i, &b)| if i % 4 == 3 { b } else { b.saturating_add(3) }).collect();
+        edits.note(&edited, width, height, bgra);
+        require((edits.edited, edits.unedited, edits.unread) == (1, 1, 0), "an edited picture counted as pan's own")?;
+        edits.note(&vec![0; plain.len()], width, height, bgra);
+        require(edits.unread == 1, "a black frame has no number")?;
+    }
+    Ok(())
+}
+
 fn self_test() -> Result<()> {
     let (a, b) = sockets()?;
     let file: OwnedFd = std::fs::File::open("/dev/null")?.into();
@@ -1833,9 +1971,10 @@ fn self_test() -> Result<()> {
     next_release(0, 1)?;
     next_release(1, 2)?;
     require(next_release(2, 2).is_err() && next_release(2, 1).is_err(), "a release value must rise")?;
+    pan_edits()?;
     sink_png()?;
     sink_round_trip()?;
-    println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles, skipped source numbers, PNG channel order, a full v1 session with a resize against the production handshake");
+    println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles, skipped source numbers, PNG channel order, pan's picture with and without an edit, a full v1 session with a resize against the production handshake");
     Ok(())
 }
 #[cfg(test)]

@@ -468,6 +468,14 @@ pub(crate) fn clear_trial_refusal(header: &neural_forge_protocol::ShmHeader) {
     }
 }
 
+/// Frames the second GPU delivered with the model's edit since the presenter's last line.
+static COMPOSITED: AtomicU64 = AtomicU64::new(0);
+
+/// One delivered frame carries the model's edit (`device`'s present hook).
+pub(crate) fn note_composited() {
+    COMPOSITED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The numbers behind the Status lines over the last second: what the game presented and the presenter showed
 /// between the last two lines (over `elapsed`), and the presenter's own time for them -- `work_us` from the upload
 /// to the present, with the model where it runs, `copy_us` over `copies` uploads, `wait_us` spent waiting without a finished frame to take, and
@@ -482,6 +490,8 @@ pub(crate) struct SecondStats {
     pub copies: u64,
     pub wait_us: u64,
     pub pool_full: u64,
+    /// Frames that carried the model's edit, of the `shown` ones.
+    pub edited: u64,
 }
 
 impl SecondStats {
@@ -540,7 +550,8 @@ pub(crate) fn showing_line(gpu: &str, s: &SecondStats) -> String {
 /// The Status line while a viewer receives the frames: the game's and the sent rates over the last second.
 pub(crate) fn viewer_line(s: &SecondStats) -> String {
     let why = s.reason().map(|w| format!(", {w}")).unwrap_or_default();
-    format!("sent to the viewer: game {:.0} fps, sent {:.0} fps{why}", s.game_fps(), s.shown_fps())
+    let edited = s.edited as f64 / s.elapsed.as_secs_f64().max(f64::EPSILON);
+    format!("sent to the viewer: game {:.0} fps, sent {:.0} fps, {edited:.0} with the model{why}", s.game_fps(), s.shown_fps())
 }
 
 /// The totals since the swapchain started, for the log line every 3600 shown frames (the Status line's rates cover
@@ -577,8 +588,9 @@ pub(crate) trait Shower: Send + Sync {
     /// `info` is a valid create info for the shower's device, `handle` is not in use by another thread.
     unsafe fn create_pool(&self, pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, handle: vk::SwapchainKHR, info: &vk::SwapchainCreateInfoKHR);
     /// # Safety
-    /// `queue` is the second device's present queue, used by this thread only; `info` is valid.
-    unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR) -> vk::Result;
+    /// `queue` is the second device's present queue, used by this thread only; `info` is valid, for one swapchain.
+    /// `steady`: the game renders steadily ([`Shared::game_present`]), so the model may work on this frame.
+    unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, steady: bool) -> vk::Result;
     /// # Safety
     /// Nothing of `swapchain` is in use.
     unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR);
@@ -1119,6 +1131,21 @@ pub(crate) struct Shared {
     /// Frames the sink's pool could not take, since the last line.
     pool_full: AtomicU64,
     hdr: Mutex<Option<Metadata>>,
+    /// The game's window, where a viewer gets the frames ([`Virtual::window_check_due`]).
+    window: Mutex<Window>,
+    /// The game's warm-up, timed at its presents ([`Shared::game_present`]), and its last answer.
+    warmup: Mutex<crate::swapchain::Warmup>,
+    steady: AtomicBool,
+    /// A test's time of the game's next present.
+    #[cfg(test)]
+    now: Mutex<Option<Instant>>,
+}
+
+/// The size of the game's window when it was last asked for, and as first seen.
+#[derive(Default)]
+struct Window {
+    asked: Option<Instant>,
+    first: Option<vk::Extent2D>,
 }
 
 struct Metadata(vk::HdrMetadataEXT<'static>);
@@ -1136,7 +1163,37 @@ impl Shared {
             wait_us: AtomicU64::new(0),
             pool_full: AtomicU64::new(0),
             hdr: Mutex::new(None),
+            window: Mutex::default(),
+            warmup: Mutex::default(),
+            steady: AtomicBool::new(false),
+            #[cfg(test)]
+            now: Mutex::new(None),
         }
+    }
+
+    /// The game's window is `extent` large now. Another size than at the swapchain's start is said as a driver says it
+    /// (`VK_SUBOPTIMAL_KHR`: the frames still go out), so the game makes a swapchain of the new size. A surface
+    /// without a size of its own (Wayland) or a minimised window says nothing.
+    fn note_window(&self, extent: vk::Extent2D) {
+        if extent.width == u32::MAX || extent.width == 0 || extent.height == 0 {
+            return;
+        }
+        let first = *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).first.get_or_insert(extent);
+        if first != extent {
+            self.note(vk::Result::SUBOPTIMAL_KHR);
+        }
+    }
+
+    /// One present of the game: whether it renders steadily (`swapchain::Warmup`) is judged here and not where the
+    /// second device presents. That one sees the frames a viewer had room for: a viewer that pauses (one that saves
+    /// a picture a second, say) would look like a game that loads, and the model would never start. The game's
+    /// presents never wait for the layer here, so none of its time is the layer's.
+    fn game_present(&self) {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self.now.lock().unwrap().unwrap_or(now);
+        let steady = self.warmup.lock().unwrap_or_else(std::sync::PoisonError::into_inner).on_present(now, Duration::ZERO);
+        self.steady.store(steady, Ordering::Release);
     }
 
     pub(crate) fn status(&self) -> vk::Result {
@@ -1778,6 +1835,24 @@ impl Virtual {
         }
     }
 
+    /// Whether to ask for the size of the game's window now, twice a second at most ([`Self::note_window`]). Only where
+    /// a viewer gets the frames: elsewhere a real swapchain on the window says when it no longer fits.
+    pub(crate) fn window_check_due(&self) -> bool {
+        if self.second.sink_session().is_none() {
+            return false;
+        }
+        let mut window = self.shared.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = window.asked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        if due {
+            window.asked = Some(Instant::now());
+        }
+        due
+    }
+
+    pub(crate) fn note_window(&self, extent: vk::Extent2D) {
+        self.shared.note_window(extent);
+    }
+
     /// The game's present of image `index` on `queue` (of `family`): the copy into a staging slot is submitted
     /// behind `waits`, and the call returns; with no slot (or a retired or stale swapchain) the frame is skipped
     /// and only the waits are consumed. `present_fence` (`VK_EXT_swapchain_maintenance1`) is signalled behind it.
@@ -1785,6 +1860,7 @@ impl Virtual {
     /// # Safety
     /// `queue` is the game's, externally synchronized by its present; `waits` are its present's semaphores.
     pub(crate) unsafe fn present(&self, queue: vk::Queue, family: Option<u32>, index: u32, waits: &[vk::Semaphore], present_fence: vk::Fence) -> vk::Result {
+        self.shared.game_present();
         let mut inner = self.lock();
         let d = &self.game;
         let Some(&(image, _)) = self.images.get(index as usize) else { return vk::Result::ERROR_VALIDATION_FAILED_EXT };
@@ -2082,6 +2158,7 @@ unsafe fn present_loop(
                 copies: n,
                 wait_us: shared.wait_us.swap(0, Ordering::Relaxed),
                 pool_full: shared.pool_full.swap(0, Ordering::Relaxed),
+                edited: COMPOSITED.swap(0, Ordering::Relaxed),
             };
             prev_ring = ring_now;
             let copy_ms = shared.last_copy_us.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -2283,7 +2360,7 @@ unsafe fn present_loop(
                     // The test's failure (`NEURAL_FORGE_OFFLOAD_TEST_FAIL`): the fall-back, seen in a game.
                     return Err(vk::Result::ERROR_UNKNOWN);
                 }
-                match second.shower.present(second.queue, &info) {
+                match second.shower.present(second.queue, &info, shared.steady.load(Ordering::Acquire)) {
                     vk::Result::SUCCESS => Ok(suboptimal),
                     vk::Result::SUBOPTIMAL_KHR => Ok(true),
                     e => Err(e),
@@ -2828,6 +2905,23 @@ mod tests {
         assert!(cannot_present("RTX 5080", &can_present(&gpus, a, |_| 1, |_, _| false)).contains("is the monitor plugged into it?"));
     }
 
+    /// A window that changed its size makes the swapchain suboptimal, which a failure is never replaced by; a surface
+    /// without a size and a minimised window do not.
+    #[test]
+    fn a_resized_window_is_said_to_the_game() {
+        let size = |width, height| vk::Extent2D { width, height };
+        let shared = Shared::new();
+        for quiet in [size(u32::MAX, u32::MAX), size(1280, 720), size(0, 0), size(1280, 720)] {
+            shared.note_window(quiet);
+            assert_eq!(shared.status(), vk::Result::SUCCESS, "{quiet:?}");
+        }
+        shared.note_window(size(1920, 1080));
+        assert_eq!(shared.status(), vk::Result::SUBOPTIMAL_KHR);
+        shared.note(vk::Result::ERROR_OUT_OF_DATE_KHR);
+        shared.note_window(size(800, 600));
+        assert_eq!(shared.status(), vk::Result::ERROR_OUT_OF_DATE_KHR);
+    }
+
     #[test]
     fn the_trials_refusal_never_hides_the_real_one() {
         let real = not_showing_line(&cannot_present("RTX 5080", &["RTX 4090".into()]));
@@ -2915,6 +3009,7 @@ mod tests {
                 copies: 1,
                 wait_us: u64::MAX,
                 pool_full: u64::MAX,
+                edited: 0,
             },
         );
         // The GPU name gives up the room the big numbers take, and the line still fits the channel uncut.
@@ -2940,6 +3035,7 @@ mod tests {
             copies: 26,
             wait_us: 26 * 2_100,
             pool_full: 0,
+            edited: 0,
         };
         assert_eq!(
             showing_line("RTX 5080", &base),
@@ -2978,10 +3074,14 @@ mod tests {
     #[test]
     fn the_viewer_line_gives_the_last_second_s_rates() {
         let base = SecondStats { elapsed: Duration::from_secs(1), presents: 55, shown: 50, ..SecondStats::default() };
-        assert_eq!(viewer_line(&base), "sent to the viewer: game 55 fps, sent 50 fps");
-        assert_eq!(viewer_line(&SecondStats { shown: 26, pool_full: 29, ..base }), "sent to the viewer: game 55 fps, sent 26 fps, the viewer is slow");
+        assert_eq!(viewer_line(&base), "sent to the viewer: game 55 fps, sent 50 fps, 0 with the model");
+        assert_eq!(viewer_line(&SecondStats { edited: 50, ..base }), "sent to the viewer: game 55 fps, sent 50 fps, 50 with the model");
+        assert_eq!(
+            viewer_line(&SecondStats { shown: 26, pool_full: 29, ..base }),
+            "sent to the viewer: game 55 fps, sent 26 fps, 0 with the model, the viewer is slow"
+        );
         let none = viewer_line(&SecondStats::default());
-        assert_eq!(none, "sent to the viewer: game 0 fps, sent 0 fps");
+        assert_eq!(none, "sent to the viewer: game 0 fps, sent 0 fps, 0 with the model");
         assert!(!none.contains("nan") && !none.contains("inf"), "{none}");
     }
 
@@ -3241,7 +3341,7 @@ mod tests {
             unsafe { self.fns.create_swapchain(&info, None) }
         }
 
-        unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR) -> vk::Result {
+        unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, _steady: bool) -> vk::Result {
             let _held = self.hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.fail.load(Ordering::Acquire) {
                 return vk::Result::ERROR_DEVICE_LOST;
@@ -3325,6 +3425,39 @@ mod tests {
         unsafe fn free_delivery_commands(&self, _device: &ash::Device) {}
     }
 
+    /// The sink rig's shower, which notes what the presenter says of the game with each frame it delivers.
+    struct Noting {
+        inner: Box<dyn Shower>,
+        steady: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Shower for Noting {
+        unsafe fn create_swapchain(&self, info: &vk::SwapchainCreateInfoKHR) -> ash::prelude::VkResult<vk::SwapchainKHR> {
+            unsafe { self.inner.create_swapchain(info) }
+        }
+
+        unsafe fn create_pool(&self, pool: &Arc<Mutex<crate::gpu2_sink::Pool>>, handle: vk::SwapchainKHR, info: &vk::SwapchainCreateInfoKHR) {
+            unsafe { self.inner.create_pool(pool, handle, info) }
+        }
+
+        unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, steady: bool) -> vk::Result {
+            self.steady.lock().unwrap().push(steady);
+            unsafe { self.inner.present(queue, info, steady) }
+        }
+
+        unsafe fn destroy_swapchain(&self, swapchain: vk::SwapchainKHR) {
+            unsafe { self.inner.destroy_swapchain(swapchain) }
+        }
+
+        unsafe fn set_hdr_metadata(&self, swapchain: vk::SwapchainKHR, metadata: &vk::HdrMetadataEXT) {
+            unsafe { self.inner.set_hdr_metadata(swapchain, metadata) }
+        }
+
+        unsafe fn free_delivery_commands(&self, device: &ash::Device) {
+            unsafe { self.inner.free_delivery_commands(device) }
+        }
+    }
+
     struct Rig {
         /// One rig's test at a time: they share statics. Given back after everything else of the rig.
         _turn: crate::gpu2_sink::Turn,
@@ -3340,6 +3473,8 @@ mod tests {
         surface: vk::SurfaceKHR,
         seen: Arc<Mutex<Vec<[u8; 4]>>>,
         ids: Arc<Mutex<Vec<u64>>>,
+        /// What each frame delivered to the sink said of the game ([`Noting`]).
+        steady: Arc<Mutex<Vec<bool>>>,
         hold: Arc<Mutex<()>>,
         fail: Arc<AtomicBool>,
         timeout: Arc<AtomicBool>,
@@ -3504,6 +3639,7 @@ mod tests {
                     surface,
                     seen,
                     ids,
+                    steady: Arc::default(),
                     hold,
                     fail,
                     timeout,
@@ -3565,7 +3701,7 @@ mod tests {
                     rig.other.0.get_device_queue(0, 0),
                     0,
                     rig.second.surface,
-                    record.into_shower(),
+                    Box::new(Noting { inner: record.into_shower(), steady: Arc::clone(&rig.steady) }),
                     rig.second.name.clone(),
                     false,
                     false,
@@ -4096,6 +4232,64 @@ mod tests {
         assert_eq!(rig.second.failed(), None, "no viewer's end is a GPU error");
         assert!(unsafe { destroy(Rig::handle(&second)) });
         rig.second.shutdown();
+    }
+
+    /// The model may work on the viewer's frames as soon as the game renders steadily, whatever the viewer does: one
+    /// that takes every frame, one that pauses for 130 ms every second, one that is closed and started again. Timed
+    /// where the frames are delivered, the second never let the model start (its gaps looked like a loading game)
+    /// and the third made it wait for another five seconds.
+    #[test]
+    fn a_viewer_that_pauses_or_restarts_does_not_keep_the_model_from_a_steady_game() {
+        const FRAME_MS: u64 = 16;
+        let steady_from = 5000 / FRAME_MS + 2;
+        for viewer in ["steady", "pausing", "restarted"] {
+            let Some(rig) = Rig::with_sink() else { return };
+            let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).expect("the swapchain");
+            Rig::ready_sink(&rig);
+            let pool = rig.sink();
+            let t0 = Instant::now();
+            let (mut late, mut delivered) = (0, 0);
+            let (pending, released) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+            for n in 0..steady_from + 130 {
+                *v.shared.now.lock().unwrap() = Some(t0 + Duration::from_millis(n * FRAME_MS));
+                match (viewer, n) {
+                    ("restarted", 200) => rig.second.sink_session().unwrap().lock().unwrap().force_closed(),
+                    ("restarted", 220) => Rig::ready_sink(&rig),
+                    _ => {}
+                }
+                assert_eq!(rig.frame(&v, 50), vk::Result::SUCCESS, "{viewer}: frame {n}");
+                rig.wait_for(&v, n + 1);
+                let told = std::mem::take(&mut *rig.steady.lock().unwrap());
+                delivered += told.len();
+                if n >= steady_from {
+                    late += told.len();
+                    assert!(told.iter().all(|&s| s), "{viewer}: the game was steady for five seconds at frame {n}, and the model was kept off");
+                } else if n * FRAME_MS < 5000 {
+                    assert!(!told.iter().any(|&s| s), "{viewer}: the model started at frame {n}, before the game was steady");
+                }
+                // The pausing viewer keeps its images for 8 frames of every 60: the pool is full for the last five or more.
+                if viewer != "pausing" || n % 60 >= 8 {
+                    if let Some(info) = pool.lock().unwrap().last() {
+                        pending.set(info.sequence);
+                    }
+                    if pending.get() > released.get() {
+                        rig.release(&pool, pending.get());
+                        released.set(pending.get());
+                    }
+                }
+            }
+            assert!(late > 60, "{viewer}: {late} frames delivered once the game was steady");
+            let all = (steady_from + 130) as usize;
+            assert!(if viewer == "steady" { delivered == all } else { delivered < all }, "{viewer}: {delivered} of {all} frames delivered");
+            assert_eq!(rig.second.failed(), None);
+            assert!(unsafe { destroy(Rig::handle(&v)) });
+            // The pool is given back once the viewer released everything.
+            let last = pool.lock().unwrap().last().map_or(0, |i| i.sequence);
+            if last > released.get() {
+                rig.release(&pool, last);
+            }
+            assert!(pool.lock().unwrap().reclaim(true).is_ok(), "{viewer}: every image was released");
+        }
     }
 
     /// The three images are held by the consumer: the frames that find the pool full are dropped without an upload and

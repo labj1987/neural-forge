@@ -1814,6 +1814,12 @@ impl Session {
         self.forced = true;
     }
 
+    /// The rig's consumer closed (until [`Self::force_ready`]): no frame goes out.
+    #[cfg(test)]
+    pub fn force_closed(&mut self) {
+        self.ready = false;
+    }
+
     /// How many packets are queued and not yet sent (the EAGAIN tests read it).
     #[cfg(test)]
     pub fn queued(&self) -> usize {

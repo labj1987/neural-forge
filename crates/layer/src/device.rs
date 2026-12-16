@@ -300,6 +300,10 @@ struct State {
     /// Per swapchain: when the layer may engage (see `swapchain::Warmup`), and how long the
     /// layer spent in that swapchain's previous present.
     warmup: HashMap<vk::SwapchainKHR, (swapchain::Warmup, std::time::Duration)>,
+    /// Per swapchain (or sink's pool) the second GPU's presenter delivers on: whether the game renders steadily, timed
+    /// at the game's own presents (`gpu2_present::Shared::game_present`). The presents seen here are the frames the
+    /// presenter delivered, and a viewer that pauses makes gaps in those that say nothing of the game.
+    game_steady: HashMap<vk::SwapchainKHR, bool>,
     shm: ShmClient,
     /// The Phase 2 non-blocking capture pipeline (`docs/ASYNC_CAPTURE_DESIGN.md`) `capture::run`
     /// uses for its captures.
@@ -419,6 +423,18 @@ fn post_slot_busy(state: &Mutex<State>, device: &ash::Device) -> bool {
 }
 
 impl State {
+    /// Whether the layer may work on this present of `sc`: the game renders steadily. The presenter of the second GPU
+    /// knows it from the game's own presents (`game_steady`); elsewhere the presents of `sc` are the game's.
+    fn renders_steadily(&mut self, sc: vk::SwapchainKHR, now: std::time::Instant) -> bool {
+        if let Some(&steady) = self.game_steady.get(&sc) {
+            return steady;
+        }
+        let (warmup, last) = self.warmup.entry(sc).or_default();
+        let ok = warmup.on_present(now, *last);
+        *last = std::time::Duration::ZERO;
+        ok
+    }
+
     /// Whether destroying `swapchain` must first drain the layer's own GPU work, and
     /// forgets it either way.
     fn take_drain_needed(&mut self, swapchain: vk::SwapchainKHR) -> bool {
@@ -2476,7 +2492,9 @@ impl crate::gpu2_present::Shower for HostShower {
         self.info.gpu2_register_pool(handle, &_pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).images(), info);
     }
 
-    unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR) -> vk::Result {
+    unsafe fn present(&self, queue: vk::Queue, info: &vk::PresentInfoKHR, steady: bool) -> vk::Result {
+        // SAFETY: the presenter's valid info for one swapchain.
+        self.info.note_game_steady(unsafe { *info.p_swapchains }, steady);
         match self.info.queue_present_khr(queue, info) {
             LayerResult::Handled(Ok(())) => vk::Result::SUCCESS,
             LayerResult::Handled(Err(e)) => e,
@@ -2546,10 +2564,17 @@ impl NeuralForgeDeviceInfo {
         crate::logging::flush();
     }
 
+    /// Whether the game renders steadily, as its own presents say, for the frames delivered on `swapchain` from now on.
+    fn note_game_steady(&self, swapchain: vk::SwapchainKHR, steady: bool) {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).game_steady.insert(swapchain, steady);
+    }
+
     /// Forgets the sink's pool admitted under `handle` (its images leave the tracker with it).
     fn gpu2_unregister_pool(&self, handle: vk::SwapchainKHR) {
         crate::gpu2_present::unregister_pool(handle);
         let mut layer_state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        layer_state.warmup.remove(&handle);
+        layer_state.game_steady.remove(&handle);
         if let Some(state) = layer_state.swapchains.remove(&handle) {
             self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).swapchain_images.retain(|i| !state.images.contains(i));
         }
@@ -3163,6 +3188,13 @@ impl NeuralForgeDeviceInfo {
         let mut worst = vk::Result::SUCCESS;
         for (k, (v, &index)) in virtuals.iter().zip(indices).enumerate() {
             let v = v.as_ref().expect("all are the layer's");
+            if let Some(query) = self.surface_caps.filter(|_| v.window_check_due()) {
+                let mut caps = vk::SurfaceCapabilitiesKHR::default();
+                // SAFETY: the next layer's query; the surface outlives the game's swapchain on it.
+                if unsafe { query(self.physical_device, v.surface, &mut caps) } == vk::Result::SUCCESS {
+                    v.note_window(caps.current_extent);
+                }
+            }
             // SAFETY: the game's present queue, synchronized by the game for this call; its waits go with the first copy.
             let r = unsafe { v.present(queue, family, index, if k == 0 { waits } else { &[] }, fences.get(k).copied().unwrap_or_default()) };
             if !present_info.p_results.is_null() {
@@ -4165,6 +4197,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                 crate::logging::flush();
             }
             state.warmup.remove(&swapchain);
+            state.game_steady.remove(&swapchain);
             state.hdr_metadata_seen.remove(&swapchain);
             if let Some(old) = state.swapchains.remove(&swapchain) {
                 {
@@ -5019,12 +5052,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                 // Stay completely out of the way (no relay, no capture, no compose) until the
                 // game has been rendering steadily; loading screens are where engaging froze it.
                 let layer_start = std::time::Instant::now();
-                let engaged = {
-                    let (warmup, last) = state.warmup.entry(sc).or_default();
-                    let ok = warmup.on_present(layer_start, *last);
-                    *last = std::time::Duration::ZERO;
-                    ok
-                };
+                let engaged = state.renders_steadily(sc, layer_start);
                 any_engaged = Some(engaged_so_far(any_engaged, engaged));
                 if !engaged {
                     // This swapchain is not rendering steadily; another one of the same present may be.
@@ -5587,7 +5615,12 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             }
         }
 
-        note_present_rate(wait_semaphore.is_some() || series_composed);
+        let composited = wait_semaphore.is_some() || series_composed;
+        note_present_rate(composited);
+        #[cfg(target_arch = "x86_64")]
+        if composited && crate::gpu2_present::any() {
+            crate::gpu2_present::note_composited();
+        }
         // The finished frame's measured choice between the second GPU and the game's (`offload_trial`, #63).
         #[cfg(target_arch = "x86_64")]
         // A present of another window or device (a launcher, a second swapchain) pauses nothing: only the primary
@@ -5949,6 +5982,27 @@ mod lock_structure_tests {
         let present = &source[source.find("fn queue_present_khr(").unwrap()..];
         let gate = &present[present.find("if !engaged {").unwrap()..];
         assert!(gate[..gate.find('}').unwrap()].contains("continue;"), "a swapchain not rendering steadily moves on to the next");
+    }
+}
+
+#[cfg(test)]
+mod steady_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    /// On a swapchain the second GPU's presenter delivers on, the game's own presents decide, however the delivered
+    /// frames are spaced; on any other, its presents do.
+    #[test]
+    fn the_games_presents_decide_where_the_second_gpu_delivers() {
+        let mut state = State::default();
+        let (pool, own) = (vk::SwapchainKHR::from_raw(1 << 63 | 1), vk::SwapchainKHR::from_raw(2));
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        state.game_steady.insert(pool, true);
+        assert!(state.renders_steadily(pool, at(0)) && state.renders_steadily(pool, at(900)), "a steady game, a viewer that pauses");
+        state.game_steady.insert(pool, false);
+        assert!(!(0..400).any(|i| state.renders_steadily(pool, at(1000 + i * 16))), "the game loads, whatever is delivered");
+        assert!((0..400).map(|i| state.renders_steadily(own, at(i * 16))).any(|b| b), "the game's own swapchain warms up by its presents");
     }
 }
 

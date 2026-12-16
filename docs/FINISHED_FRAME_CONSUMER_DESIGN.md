@@ -128,6 +128,11 @@ replace that probe sequence with counter-only polling and test ownership barrier
   and fresh timelines/images. Retain at most two pools total and ≤256 MiB of actual export allocations,
   including the retired one; otherwise the sink pauses (frames dropped) until a pool is freed or game restart.
   Status says waiting/delivered/dropped, never viewer-displayed.
+- The model's warm-up (`swapchain::Warmup`) is timed at the game's presents (`Shared::game_present`), never at the
+  delivered frames: those have gaps whenever the viewer pauses, which once looked like a loading game and kept the
+  model off.
+- The game's window: no driver swapchain presents to it, so the layer asks for its size twice a second and returns
+  `VK_SUBOPTIMAL_KHR` when it changed.
 - Resize: retire old generation, create an independent pool, await READY; game recreation never waits for
   RETIRED. Reclaim once the submitted fences are done and RETIRED has arrived (or the peer's connection is gone);
   the consumer's releases decide reuse of a live pool, not destruction of a retired one.

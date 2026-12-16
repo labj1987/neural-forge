@@ -627,7 +627,7 @@ a frame there, copy C ms, waiting W ms" over the last second: the game's frame r
 GPU's time per shown frame (the model's where it runs), the copy in it (one frame's way from the game's GPU into the second GPU), and the time the second GPU spent
 waiting for the game's frame. When what you see is clearly below the game's rate and the cause is known, two or
 three words say why ("the second GPU is the limit", "waiting for the game's GPU" or "the viewer is slow"). With a viewer
-program it says "sent to the viewer: game G fps, sent S fps", or "second GPU does not
+program it says "sent to the viewer: game G fps, sent S fps, M with the model", or "second GPU does not
 show the frames: <why>". When the second GPU cannot present to the game's window (the desktop draws the window on the other card: step
 1), does not offer the
 game's format, or anything fails while it runs, the game gets its usual swapchain and the frames come back to the
@@ -722,7 +722,7 @@ listen. Neural Forge ships one: `cargo xtask finished-frame-probe --sink /tmp/ne
 It takes the frames the game's GPU exports, copies each one to memory, tells the GPU it may reuse the frame,
 and prints one line a second (frames received, source numbers skipped, frames per second, and the median and
 p99 copy time). `--save DIR` also writes the first frame and one frame a second as PNG, so you can see the
-picture without a viewer window. Start it before the game, or after: it waits for a producer either way.
+picture without a viewer window (saving pauses it for a moment each time, so leave it out to measure). Start it before the game, or after: it waits for a producer either way.
 It uses the first GPU; where that is not the second GPU of the game, name the right one with `--gpu N`.
 
     mkdir -p /tmp/neural-forge-$(id -u) && chmod 700 /tmp/neural-forge-$(id -u)
@@ -731,7 +731,13 @@ It uses the first GPU; where that is not the second GPU of the game, name the ri
 With `NEURAL_FORGE_SECOND_GPU_SINK=/tmp/neural-forge-$(id -u)/viewer.sock` in the game's launch options (and
 the second-GPU settings above), the game's window stays black and the frames go to the probe instead. Stop the probe and the game drops the frames and carries on. `--delay-ms 30` holds every frame that
 long before letting the GPU reuse it (a slow viewer), `--frames N` stops after N frames and `--die-holding N`
-exits without cleanup while holding frame N, to see what the game does when a viewer disappears.
+exits without cleanup while holding frame N, to see what the game does when a viewer disappears. `--stall-ms 130` holds
+one frame that long every second, as a viewer does that has other work.
+
+Frames received do not show that the model worked on them. The Status line counts those that carry its edit ("M with
+the model"). With the layer's `pan` example as the game, the probe reads it from the pixels: `--pan` counts edited and
+unedited frames apart, and `--pan --expect-model --frames 2500` fails when none was edited. The model starts once the
+game has rendered steadily for five seconds, so the first frames are always unedited.
 
 ## CLI
 
