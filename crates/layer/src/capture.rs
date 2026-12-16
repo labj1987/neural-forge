@@ -2740,6 +2740,7 @@ pub unsafe fn run(
             let mut answer_dims = (width, height);
             // The answered request's frame dims/format and whether its proxy was encoded, for the same reason.
             let mut answered = (None, false);
+            let mut evaluated = false;
             if shm.has_pending_request(slot) && shm.poll_async_request(slot) == Some(true) {
                 // The answer comes back at whatever resolution *this outstanding
                 // request* was actually sent at (`inflight[slot.index()].proxy_dims`), not
@@ -2749,6 +2750,8 @@ pub unsafe fn run(
                 // possibility before `working_scale` existed.
                 answer_dims = inflight[slot.index()].proxy_dims.unwrap_or((width, height));
                 answered = (inflight[slot.index()].dims, inflight[slot.index()].encoded);
+                // Before this present's own request is posted.
+                evaluated = shm.answer_evaluated(slot);
                 let (aw, ah) = answer_dims;
                 let answer_bytes = (u64::from(aw) * u64::from(ah) * bytes_per_pixel) as usize;
                 answer_scratch.resize(answer_bytes, 0);
@@ -2839,7 +2842,7 @@ pub unsafe fn run(
                 last_answer.extend_from_slice(answer_scratch);
                 // (Only slot 0 says whether the model ran.)
                 if slot == Slot::Primary {
-                    inflight[slot.index()].last_evaluated = shm.answer_evaluated(slot);
+                    inflight[slot.index()].last_evaluated = evaluated;
                 }
                 *last_answer_dims = answer_dims;
                 *last_answer_encoded = answered.1;

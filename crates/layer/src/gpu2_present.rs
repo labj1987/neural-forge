@@ -3866,6 +3866,18 @@ mod tests {
             }
         }
 
+        /// Why the presenter stopped, once it says so: it counts the frame (`wait_for`) a moment before.
+        fn stopped(&self) -> String {
+            let t = Instant::now();
+            loop {
+                if let Some(why) = self.second.failed() {
+                    return why;
+                }
+                assert!(t.elapsed() < Duration::from_secs(20), "the presenter did not stop");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         /// The present ids the presenter's presents carried, in order.
         fn ids(&self) -> Vec<u64> {
             self.ids.lock().unwrap().clone()
@@ -4376,7 +4388,7 @@ mod tests {
         pool.lock().unwrap().set_fail_step(Some(4));
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
         rig.wait_for(&v, 1);
-        assert!(rig.second.failed().expect("the presenter stopped").contains("the sink's pool did not hand out an image"));
+        assert!(rig.stopped().contains("the sink's pool did not hand out an image"));
         pool.lock().unwrap().set_fail_step(None);
         assert!(unsafe { destroy(Rig::handle(&v)) });
         assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the retired pool is given back");
@@ -4390,7 +4402,7 @@ mod tests {
         rig.second.fail_upload.store(true, Ordering::Release);
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
         rig.wait_for(&v, 1);
-        assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
+        assert!(rig.stopped().contains("showing a frame failed"));
         assert!(pool.lock().unwrap().last().is_none(), "no frame was delivered");
         assert!(unsafe { destroy(Rig::handle(&v)) });
         // The frame that never finished gave its image back where it failed, so nothing holds the pool.
@@ -4405,7 +4417,7 @@ mod tests {
         pool.lock().unwrap().set_fail_step(Some(3));
         assert_eq!(rig.frame(&v, 10), vk::Result::SUCCESS);
         rig.wait_for(&v, 1);
-        assert!(rig.second.failed().expect("the presenter stopped").contains("showing a frame failed"));
+        assert!(rig.stopped().contains("showing a frame failed"));
         assert!(pool.lock().unwrap().last().is_none(), "nothing was submitted, so the sequence never rose");
         assert!(unsafe { destroy(Rig::handle(&v)) });
         // The failed delivery gave the image back too, so the retired pool is free.
