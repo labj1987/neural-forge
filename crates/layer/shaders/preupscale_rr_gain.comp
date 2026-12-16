@@ -7,9 +7,12 @@
 // Gain history adapted with the author's written permission from SpatialHub Neural v0.5.29, commit 784c28d:
 // shaders/nr_blend.comp (gainNow, gainBefore, kGain* and main), shaders/nr_post.comp (guidedGain).
 // Permission: https://github.com/labj1987/neural-forge/issues/63#issuecomment-7682832344
-// Two dispatches: stage 0 sums linear-light answer and actual encoded proxy in a 5x5, bounds the previous GAIN
-// to now +/- max(2.5 standard errors of the 25 bounded ratios, 2% of now), and keeps p.keep of it (90% with
-// vectors, 60% in place). Stage 1 multiplies RR's noisy colour by the gain, leaving alpha untouched.
+// Three dispatches: stage 2 writes each pixel's two linear-light luminances (the answer's and the encoded proxy's,
+// an f32 pair) once, so the 5x5 below converts no pixel 25 times; stage 0 sums those 25 pairs, bounds the previous
+// GAIN to now +/- max(2.5 standard errors of the 25 bounded ratios, 2% of now), and keeps p.keep of it (90% with
+// vectors, 60% in place). Stage 1 multiplies RR's noisy colour by the gain, leaving alpha untouched. The split is
+// bit for bit the fused stage 0 it replaced (preupscale_rr_gain_old.comp): the same linear light per tap, stored as
+// f32, summed in the same order.
 // Reprojection, jitter, cuts and unusable-exposure handling are shared with the hold. Histories hold gains.
 // With an unusable exposure stage 0 writes gain 1 and NaN history, and stage 1 leaves the colour untouched.
 //
@@ -28,6 +31,9 @@ layout(set = 0, binding = 3, rgba16f) uniform readonly image2D u_answer;
 layout(set = 1, binding = 0, std430) buffer HistoryA { float v[]; } u_history_a;
 layout(set = 1, binding = 1, std430) buffer HistoryB { float v[]; } u_history_b;
 layout(set = 1, binding = 2, std430) buffer Gain { float g[]; } u_gain;
+// Two f32 per pixel (the answer's luminance, then the encoded proxy's, both linear light), written by stage 2 and
+// read by stage 0's 5x5.
+layout(set = 1, binding = 5, std430) buffer Luma { float l[]; } u_luma;
 // The native pass's motion field at the colour input's extent (native_composite.comp's binding 2): f32 x and y per
 // texel, or packed half2 (`p.motion` 2), in the units `p.mv_scale` turns into pixels.
 layout(set = 1, binding = 3, std430) readonly buffer Motion { uint mv[]; } u_motion;
@@ -39,7 +45,7 @@ layout(push_constant) uniform Params {
   uvec2 padded;      // the proxy's extent (even)
   float paper_white;
   uint flags;        // preupscale_decode.comp's
-  uint stage;        // 0: gains and history; 1: apply
+  uint stage;        // 2: luminances; 0: gains and history; 1: apply
   uint flip;         // 0: read A, write B; 1: read B, write A
   float keep;        // how much of the history is kept (0: none)
   uint unused;
@@ -85,8 +91,13 @@ void main() {
   if (any(greaterThanEqual(xy, p.size))) {
     return;
   }
-  float e = unpackHalf2x16(u_exposure.bits).x;
   uint at = xy.y * p.size.x + xy.x;
+  if (p.stage == 2u) {
+    u_luma.l[2u * at] = luminance(linear_light(imageLoad(u_answer, ivec2(xy)).rgb));
+    u_luma.l[2u * at + 1u] = luminance(linear_light(imageLoad(u_encoded, ivec2(xy)).rgb));
+    return;
+  }
+  float e = unpackHalf2x16(u_exposure.bits).x;
   if (!exposure_ok(e)) {
     if (p.stage == 0u) {
       u_gain.g[at] = 1.0;
@@ -110,8 +121,9 @@ void main() {
   for (int dy = -2; dy <= 2; dy++) {
     for (int dx = -2; dx <= 2; dx++) {
       ivec2 q = clamp(ivec2(xy) + ivec2(dx, dy), ivec2(0), last);
-      float a = luminance(linear_light(imageLoad(u_answer, q).rgb));
-      float proxy = luminance(linear_light(imageLoad(u_encoded, q).rgb));
+      uint lq = uint(q.y) * p.size.x + uint(q.x);
+      float a = u_luma.l[2u * lq];
+      float proxy = u_luma.l[2u * lq + 1u];
       answers += a;
       proxies += proxy;
       float ratio = clamp(a / max(proxy, DARK), 0.25, 4.0);

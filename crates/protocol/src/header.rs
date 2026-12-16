@@ -1892,6 +1892,14 @@ impl ShmHeader {
         self.read_settings(Self::global_tuning_now)
     }
 
+    /// Whether the last answer on slot 0 came from the model. While its network loads, or when a frame could not run,
+    /// the model server answers with the frame itself (`seq_eval` then stays at an older request): composed like any
+    /// answer, it is no frame with the model.
+    pub fn last_answer_from_model(&self) -> bool {
+        let answered = self.seq_resp.load(Ordering::Acquire);
+        answered != 0 && self.seq_eval.load(Ordering::Acquire) == answered
+    }
+
     /// The pass count ([`Self::resolved_passes`]) and each pass's settings, read as one unit under
     /// `tuning_seq` for the game's threads: never waits for a writer ([`Self::read_settings_for_frame`]).
     pub fn pass_tunings(&self) -> PassTunings {
@@ -2742,6 +2750,21 @@ fn load_seq_guarded<const W: usize>(seq: &AtomicU32, words: &[AtomicU32; W]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's echo of a frame (an answer `seq_eval` does not name) is no answer of the model's.
+    #[test]
+    fn an_echoed_frame_is_no_answer_of_the_model() {
+        let h = ShmHeader::default();
+        let answers = |answered: u32, evaluated: u32| {
+            h.seq_resp.store(answered, Ordering::Relaxed);
+            h.seq_eval.store(evaluated, Ordering::Relaxed);
+            h.last_answer_from_model()
+        };
+        assert!(!answers(0, 0), "nothing answered yet");
+        assert!(!answers(40, 0), "the network never ran: every answer so far is an echo");
+        assert!(!answers(40, 12), "it ran once, and the last answers are echoes again");
+        assert!(answers(40, 40));
+    }
 
     #[test]
     fn seqlock_is_odd_only_while_writing_and_readers_never_see_a_torn_string() {

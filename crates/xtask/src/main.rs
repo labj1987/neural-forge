@@ -18,6 +18,7 @@ mod check_stalls;
 mod deploy_rig;
 mod fetch;
 mod fetch_native_tools;
+mod finished_frame_probe;
 mod game_reg;
 mod game_sweep;
 mod gen_model_shape;
@@ -56,6 +57,7 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("check-stalls", check_stalls::main, "a layer log's fence-wait timeouts, breadcrumb dumps and presented frame rate"),
     ("deploy-rig", deploy_rig::main, "the working tree's AppImage, built, installed on a rig over ssh and verified there"),
     ("fetch-native-tools", fetch_native_tools::main, "the pinned glslang, Vulkan-Headers and volk into tools/native"),
+    ("finished-frame-probe", finished_frame_probe::main, "two-process Vulkan image and semaphore FD sharing probe (--help)"),
     ("game-reg", game_reg::main, "one run of a Steam game with the layer: launch, controller steps, measure, quit"),
     ("game-sweep", game_sweep::main, "the pre-release game sweep (--help)"),
     ("gen-model-shape", gen_model_shape::main, "crates/supervisor/src/model_shape.rs from a weights listing"),

@@ -516,6 +516,7 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_OFFLOAD_MOTION=float` | layer | With `NEURAL_FORGE_OFFLOAD_GPU` and the model before or after DLSS: the motion vectors cross to the other GPU as two floats a texel (twice the bytes). Unset, they cross as two halves a texel, which is what DLSS's vectors are. |
 | `NEURAL_FORGE_OFFLOAD_TRIAL=off\|on` | layer | With `NEURAL_FORGE_OFFLOAD_GPU`: `off` (or `0`, `false`) never tries the game's GPU (before or after DLSS when the game waits for the second GPU, on the finished frame once it runs there) (see [The model on a second GPU](#the-model-on-a-second-gpu)); `on` tries it with `same` too (tests; unset, `same` is not tried). `NEURAL_FORGE_OFFLOAD_TRIAL_VERDICT=offload` (tests only) sends the model back to the other GPU whatever the trial measured. |
 | `NEURAL_FORGE_OFFLOAD_TEST_FAIL=N` | layer | Tests only, with `NEURAL_FORGE_OFFLOAD_GPU` and the model before or after DLSS: the `N`th frame fails on the other GPU, so the model goes back to the game's GPU. Where the second GPU shows the frames itself, its `N`th present fails, so the game gets its own swapchain back. |
+| `NEURAL_FORGE_SECOND_GPU_SINK=/path/to/viewer.sock` | layer | With `second_gpu_present=1`, `NEURAL_FORGE_OFFLOAD_GPU` on another device and Placement on Finished frame: the finished frame goes to that Unix socket instead of a screen. The viewer listens on that socket and Neural Forge connects to it, again and again until it is there. The socket's folder must be private to your user (0700), the viewer must run as your user and on the second GPU. 8-bit SDR frames only (BGRA8 or RGBA8 in sRGB nonlinear); an HDR, 10 bit or sRGB-encoded swapchain is refused and the layer logs why. The game's own window stays black (the frames go to the viewer, not to the window), while the game keeps keyboard and mouse. With no viewer connected the frames are dropped and the game carries on; nothing falls back to the window. See [Trying the sink](#trying-the-sink). |
 | `NEURAL_FORGE_TEST_REBUILD_AT=N:S` | layer | Tests only: from the `N`th DLSS launch nothing is held for `S` seconds, then the hold's resources are built again as for a change of DLSS's render size. |
 | `NEURAL_FORGE_OFFLOAD_STANDIN=1` | layer | Tests only, with `NEURAL_FORGE_OFFLOAD_GPU`: a copy in and back out of the other GPU runs in place of the network (for a GPU that cannot run it), so every frame comes back unchanged. |
 | `NEURAL_FORGE_POST_MOTION=zero\|flow\|none`, `NEURAL_FORGE_POST_HISTORY_REJECT=0.12` | layer | After the upscaler (the finished frame), the model's history: its previous output at the same pixel (`zero`, the default), where the GPU's optical flow says the pixel was (`flow`, on GPUs with `VK_NV_optical_flow`; it adds that extension and one optical-flow queue to the game's devices, which hung GTA V Enhanced), or none (`none`: every frame on its own, which flickers in large soft patches on grainy or noisy frames). The history is not used where a pixel changed by more than the threshold (0 to 1, default 0.12) since the previous frame, and is dropped on a scene cut. |
@@ -621,9 +622,13 @@ others are skipped: the game keeps its frame rate, and what you see has the seco
 later than on one GPU, by the copy and the model's time. The game's V-Sync no longer limits the game (the second
 GPU's swapchain has the game's present mode, but the game is not held to it): use the game's frame limiter. Reflex's
 sleep and latency statistics do nothing in this mode, and Frame Generation's frames are handed over like any other.
-The Status tab's **Second GPU's present** row says "second GPU shows the frames: <GPU>; N shown, M skipped (P%), copy
-X ms" (the copy is one frame's way from the game's GPU into the second GPU), or "second GPU does not show the frames:
-<why>". When the second GPU cannot present to the game's window (the desktop draws the window on the other card: step
+The Status tab's **Second GPU's present** row says "second GPU shows the frames: <GPU>; game G fps, shown S fps, T ms
+a frame there, copy C ms, waiting W ms" over the last second: the game's frame rate and the rate you see, the second
+GPU's time per shown frame (the model's where it runs), the copy in it (one frame's way from the game's GPU into the second GPU), and the time the second GPU spent
+waiting for the game's frame. When what you see is clearly below the game's rate and the cause is known, two or
+three words say why ("the second GPU is the limit", "waiting for the game's GPU" or "the viewer is slow"). With a viewer
+program it says "sent to the viewer: game G fps, sent S fps, M with the model", or "second GPU does not
+show the frames: <why>". When the second GPU cannot present to the game's window (the desktop draws the window on the other card: step
 1), does not offer the
 game's format, or anything fails while it runs, the game gets its usual swapchain and the frames come back to the
 game's GPU as described below; after a failure while it ran, the mode stays off until the game restarts.
@@ -681,11 +686,18 @@ wait (2 ms a frame or more, and a tenth of its frame time) needs two windows of 
 frame rate (so 1800 frames after the start at the earliest, the first window being skipped: about 50 seconds at 36 fps). Then the model is tried once on the game's GPU: a few seconds of frames there (the network is built there first, about a
 second without the model) decide. A game's GPU whose frames come at least 10% faster keeps the model until the game
 restarts; otherwise, or when the game's GPU cannot run the model (it is not built within 15 seconds of frames, or 30
-frames in a row miss it), it goes back to the second GPU, and nothing is tried again. A change of what is held during
-the trial (another size, another number of passes) sends the model back and lets a later window try again. The Status
+frames in a row miss it), it goes back to the second GPU, and nothing is tried again. Each stage is measured on its
+own — the hold before DLSS and the hold after DLSS keep their own verdict for the game — so a stage that was measured
+before is not tried again, and a stage the game moves to (Placement changed, DLSS turned on) gets its own trial. The
+same stage at a size within a quarter, up or down, of the size it was measured at is still that measurement (dynamic
+resolution does not start a new trial); a bigger change, or another stage, is a new one. A change during a trial ends
+it cleanly: the frames go where the new stage says, the game's GPU's side ends as after a lost trial, and the new stage
+is tried in its own turn. At most four trials for the game across all stages and sizes; then each stage keeps its
+verdict. The Status
 tab says "the game waits for it: measuring whether the game's GPU is faster" after the second GPU's line while the game
 waits for it and the trial has not started yet, "second GPU: trying the game's GPU for a few seconds" during the trial
-and "second GPU: not used: the game's GPU is faster (18.6 ms vs 22.8 ms a frame)" once it kept the model there; the log's `[offload]` lines give both frame times,
+and "second GPU: not used: the game's GPU is faster for the hold after DLSS (18.6 ms vs 22.8 ms a frame)" once it kept
+the model there; the log's `[offload]` lines give both frame times,
 and the summaries every 600 frames say how long the game waited a frame. Where the frames cross system
 memory slowly (a second GPU in a slot with fewer PCIe lanes, or behind the chipset), the copies alone can take longer
 than the network: Cyberpunk 2077 with Ray Reconstruction at 2048x1536 moved 72 MB a frame and took 28.6 ms a frame on
@@ -702,6 +714,30 @@ The Status tab's Model placement line and `doctor` say which GPU runs the model,
 frames the log has an `[offload]` line with the time per frame on the second GPU, the time from sending a frame to
 its answer, how many frames were shown with the model and without, and the time saved on the game's GPU; before
 and after DLSS it counts the frames sent, those answered in time, and the frames that carried the edit of the frame before them.
+
+## Trying the sink
+
+The sink sends the finished frame to a program that listens on a Unix socket, so you need something to
+listen. Neural Forge ships one: `cargo xtask finished-frame-probe --sink /tmp/neural-forge-$(id -u)/viewer.sock`.
+It takes the frames the game's GPU exports, copies each one to memory, tells the GPU it may reuse the frame,
+and prints one line a second (frames received, source numbers skipped, frames per second, and the median and
+p99 copy time). `--save DIR` also writes the first frame and one frame a second as PNG, so you can see the
+picture without a viewer window (saving pauses it for a moment each time, so leave it out to measure). Start it before the game, or after: it waits for a producer either way.
+It uses the first GPU; where that is not the second GPU of the game, name the right one with `--gpu N`.
+
+    mkdir -p /tmp/neural-forge-$(id -u) && chmod 700 /tmp/neural-forge-$(id -u)
+    cargo xtask finished-frame-probe --sink /tmp/neural-forge-$(id -u)/viewer.sock --save /tmp/nf-frames
+
+With `NEURAL_FORGE_SECOND_GPU_SINK=/tmp/neural-forge-$(id -u)/viewer.sock` in the game's launch options (and
+the second-GPU settings above), the game's window stays black and the frames go to the probe instead. Stop the probe and the game drops the frames and carries on. `--delay-ms 30` holds every frame that
+long before letting the GPU reuse it (a slow viewer), `--frames N` stops after N frames and `--die-holding N`
+exits without cleanup while holding frame N, to see what the game does when a viewer disappears. `--stall-ms 130` holds
+one frame that long every second, as a viewer does that has other work.
+
+Frames received do not show that the model worked on them. The Status line counts those that carry its edit ("M with
+the model"). With the layer's `pan` example as the game, the probe reads it from the pixels: `--pan` counts edited and
+unedited frames apart, and `--pan --expect-model --frames 2500` fails when none was edited. The model starts once the
+game has rendered steadily for five seconds, so the first frames are always unedited.
 
 ## CLI
 

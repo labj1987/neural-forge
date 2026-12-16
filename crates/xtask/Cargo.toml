@@ -9,6 +9,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ash = "0.38.0"
+# The finished-frame consumer speaks the layer's own wire (`--sink`): one copy of the packet
+# types, the handshake and the listener checks, not a second one here.
+neural-forge-protocol = { path = "../protocol" }
+rustix = { version = "1.1.6", features = ["net", "event"] }
 libc = "0.2"
 png = "0.18"
 roxmltree = "0.21"

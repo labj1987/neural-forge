@@ -1997,9 +1997,17 @@ model here until the game restarts; otherwise the next hold builds its side agai
 counts as released). The game's GPU that cannot run the model (not built within 15 s of holds that keep coming, or 30
 misses in a row once it ran) or cannot be measured (30 frame times over 250 ms, or 1860 holds that ran without a
 window; an interval counts only between two holds that both ran the model) sends the frames back; a hold of another key aborts (a later pair of windows may try
-again, three times at most). The Status line is the native line's (`native::running_line`'s `trial`): "second GPU:
-trying the game's GPU for a few seconds: the faster one keeps the model", then "second GPU: not used: the game's GPU is
-faster (18.6 ms vs 22.8 ms a frame)". `NEURAL_FORGE_OFFLOAD_TRIAL=off` (`0`, `false`) never tries; with `same` it is off
+again, three times at most). The verdict is per stage — the hold before DLSS, the hold after DLSS, the finished frame
+(`placement::active_stage`): a stage a verdict was measured for uses it at once and is never tried again
+(`stage_window`); a stage no verdict is for leaves the other stages' verdicts and starts as the game's start does. The
+same stage with an extent within [`SIZE_MIN`]..=`[`SIZE_MAX`] of the pixels measured for it (dynamic resolution inside
+the band) is the same measurement; a stage change, or a size beyond the band, is a new one, and ends a running trial
+cleanly: the frames go where the new stage says, the game's GPU's server ends by the give-back path (`take_back`), as
+after a lost trial, and the aborted trial is no verdict. At most [`MAX_TRIALS`] trials over all stages and sizes for the
+process; then each stage's verdict (or the other GPU) stays. A second GPU given up for the session or stalled stays so
+across stage changes (`offload_pre` notes `State::Off` only from `State::Active`). The Status line is the native line's
+(`native::running_line`'s `trial`): "second GPU: trying the game's GPU for a few seconds: the faster one keeps the
+model", then "second GPU: not used: the game's GPU is faster for the hold after DLSS (18.6 ms vs 22.8 ms a frame)". `NEURAL_FORGE_OFFLOAD_TRIAL=off` (`0`, `false`) never tries; with `same` it is off
 unless `on`; `NEURAL_FORGE_OFFLOAD_TRIAL_VERDICT=offload` (tests) forces the way back. The #63 reporter's numbers (RTX
 4090 with an RTX 5080, the frames crossing system memory at about 3.5 GB/s): Cyberpunk 2077 with Ray Reconstruction
 after DLSS at 2048x1536, 72 MB a frame, 28.6 ms a frame on the 5080 and 27-36 fps, against its 75 fps cap with the

@@ -805,6 +805,11 @@ impl ShmClient {
         slot == Slot::Primary && req != 0 && hdr.seq_eval.load(Ordering::Acquire) == req
     }
 
+    /// [`neural_forge_protocol::ShmHeader::last_answer_from_model`]; `false` with no channel.
+    pub fn last_answer_from_model(&self) -> bool {
+        self.header().is_some_and(|hdr| hdr.last_answer_from_model())
+    }
+
     /// The channel's path once it is open (empty before).
     pub fn channel_path(&self) -> &str {
         &self.path

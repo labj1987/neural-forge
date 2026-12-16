@@ -296,6 +296,19 @@ pub(crate) fn active_count() -> usize {
     count_of(&placements(), group)
 }
 
+/// The stage the plan in force's holds run at ([`active_count`]'s group): the After DLSS group's holds run after
+/// DLSS (with or without Ray Reconstruction), the Passes group's before it. The second GPU's trial keys its verdicts
+/// on it (`offload_trial`), so a change of stage does not carry a verdict measured for another.
+pub(crate) fn active_stage() -> Stage {
+    let header = HEADER.load(Ordering::Acquire);
+    let group = if header.is_null() { settings_group::NONE } else { unsafe { (*header).settings_group.load(Ordering::Relaxed) } };
+    if group == settings_group::AFTER {
+        Stage::Upscaled
+    } else {
+        Stage::Before
+    }
+}
+
 /// [`active_count`] for the placements `p` and the settings group `group` of the plan in force ([`group_of`]).
 pub(crate) fn count_of(p: &Placements, group: u32) -> usize {
     if group == settings_group::AFTER {
