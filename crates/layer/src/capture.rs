@@ -519,9 +519,11 @@ pub struct Inflight {
     /// The CPU delayed present's two pairs ([`delayed_present_cpu`]), and the answer it reads (kept between presents).
     kept_cpu: [KeptCpu; 2],
     answer_cpu: Vec<u8>,
-    /// The last accepted answer came from the model ([`showed_model`]), set when it was accepted: once the next frame is
-    /// posted the channel may speak of that one.
+    /// The delayed present's last accepted answer came from the model ([`showed_model`]), set when it was accepted: once
+    /// the next frame is posted the channel may speak of that one.
     evaluated: bool,
+    /// The same of the answer `last_answer` holds, which a carried present composes again.
+    last_evaluated: bool,
 }
 
 impl Inflight {}
@@ -2435,9 +2437,10 @@ thread_local! {
 }
 
 /// Whether the last [`run`] on this thread composed an answer the model gave. Not a frame shown as it was for want of
-/// its answer, and not the server's echo of the frame while its network loads, which is composed like any answer.
+/// its answer, and not the server's echo of the frame while its network loads, which is composed like any answer. Cleared
+/// by the read.
 pub(crate) fn showed_model() -> bool {
-    MODEL_SHOWN.with(std::cell::Cell::get)
+    MODEL_SHOWN.with(|m| m.replace(false))
 }
 
 /// Whether the last [`run`] on this thread showed the previous present's frame ([`PREVIOUS_FRAME`]); cleared by the read.
@@ -2750,10 +2753,6 @@ pub unsafe fn run(
                 let answer_bytes = (u64::from(aw) * u64::from(ah) * bytes_per_pixel) as usize;
                 answer_scratch.resize(answer_bytes, 0);
                 shm.read_answer(slot, answer_scratch);
-                // (Only slot 0 says whether the model ran.)
-                if slot == Slot::Primary {
-                    inflight[slot.index()].evaluated = shm.answer_evaluated(slot);
-                }
                 // Preserve the exact game frame supplied to the model before the next
                 // request replaces `inflight[slot.index()].original`; the temporal GPU path
                 // uses it to carry only the model's enhancement delta onto current
@@ -2838,6 +2837,10 @@ pub unsafe fn run(
                 // against the model's answer, not merely muting it.
                 last_answer.clear();
                 last_answer.extend_from_slice(answer_scratch);
+                // (Only slot 0 says whether the model ran.)
+                if slot == Slot::Primary {
+                    inflight[slot.index()].last_evaluated = shm.answer_evaluated(slot);
+                }
                 *last_answer_dims = answer_dims;
                 *last_answer_encoded = answered.1;
                 *raw_answer_generation = raw_answer_generation.wrapping_add(1).max(1);
@@ -3169,7 +3172,7 @@ pub unsafe fn run(
                             shm.publish_frame_timing(pipeline_start.elapsed(), false);
                             return untouched(reason::NO_ANSWER);
                         }
-                        inflight[SLOT.index()].evaluated = shm.answer_evaluated(SLOT);
+                        inflight[SLOT.index()].last_evaluated = shm.answer_evaluated(SLOT);
                         // Published before the answer, so it is this answer's.
                         break shm.server_stage_ms();
                     }
@@ -3344,7 +3347,7 @@ pub unsafe fn run(
                 }
             }
             shm.publish_frame_timing(pipeline_start.elapsed(), true);
-            MODEL_SHOWN.with(|m| m.set(inflight[Slot::Primary.index()].evaluated));
+            MODEL_SHOWN.with(|m| m.set(inflight[Slot::Primary.index()].last_evaluated));
             return Some(sem);
         }
     }
