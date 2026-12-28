@@ -58,7 +58,7 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("fetch-native-tools", fetch_native_tools::main, "the pinned glslang, Vulkan-Headers and volk into tools/native"),
     ("game-reg", game_reg::main, "one run of a Steam game with the layer: launch, controller steps, measure, quit"),
     ("game-sweep", game_sweep::main, "the pre-release game sweep (--help)"),
-    ("gen-model-shape", gen_model_shape::main, "crates/supervisor/src/model_shape.rs from a weights listing"),
+    ("gen-model-shape", gen_model_shape::main, "crates/model/src/model_shape.rs from a weights listing"),
     ("gen-third-party-crates", gen_third_party_crates::main, "THIRD_PARTY_CRATES.md and the licence texts"),
     ("gta-bench", gta_bench::main, "the unattended GTA V Enhanced benchmark (on this machine, or --host)"),
     ("hdr-encode", hdr_encode::main, "the HDR encode's reference"),

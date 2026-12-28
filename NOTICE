@@ -1,0 +1,14 @@
+Neural Forge is licensed under AGPL-3.0-or-later (LICENSE).
+
+The Rust network source is reused from peng-nrport commit
+33463871a163d6d53eb818ddc096ff6c3dc62b2e, derived from Neural Forge
+0ac89023d4800cf179a4d0c1850f2336573658af and OpenDLSS-NR by maan,
+9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1.
+
+OpenDLSS-NR's MIT copyright and permission notice remain in
+crates/network/LICENSE-MIT, crates/ptx/LICENSE and third_party/opendlss-nr/LICENSE.
+Its original NOTICE is retained beside each. Its authors retain their credit
+and rights. Neural Forge's model preparation and frame adaptation remain AGPL.
+See ATTRIBUTION.md for the other incorporated works and their licence notices.
+
+No NVIDIA software or model weights are included.

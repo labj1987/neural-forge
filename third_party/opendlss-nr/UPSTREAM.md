@@ -18,7 +18,7 @@ both are generated at build time and embedded into the library.
 - Edit the files here directly. This directory stays MIT, changes included: keep `LICENSE` and `NOTICE`.
 - Record notable changes in `CHANGELOG.md`. Anything ported from a later upstream commit is credited by that
   commit.
-- A new network needs `nr::Topology` in `src/nr_graph.*` extended, and `crates/supervisor/src/model_shape.rs`
+- A new network needs `nr::Topology` in `src/nr_graph.*` extended, and `crates/model/src/model_shape.rs`
   regenerated with `scripts/gen_model_shape.py`.
 
 ## Included
@@ -28,9 +28,9 @@ both are generated at build time and embedded into the library.
   read and checked by `crates/native/src/model_file.rs`, and `nr::Model` takes the tensor records it read.
 - `shaders/`: every GLSL compute shader (`*.comp`) and include (`*.glsl`).
 - `scripts/ptx/`: the PTX generators (`ptxgen.py`, `swin.py`, the `*_e4m3.py` kernels, `test_fast_divmod.py`).
-  Since then ported to Rust: `ptx/` (the `opendlss-nr-ptx` crate), one module per script (`ptxgen.rs`, `swin.rs`,
+  Since then ported to Rust: `../../crates/ptx/` (the `neural-forge-ptx` crate), one module per script (`ptxgen.rs`, `swin.rs`,
   the `*_e4m3.rs` kernels; `tests/fast_divmod.rs`), with output byte-identical to the Python's for every kernel
-  the build generates. Building no longer needs Python. `cargo run -p opendlss-nr-ptx --example write_ptx DIR`
+  the build generates. Building no longer needs Python. `cargo run -p neural-forge-ptx --example write_ptx DIR`
   writes every kernel, to diff the PTX before and after a change.
 - `NOTICE`, `LICENSE`.
 
@@ -40,7 +40,7 @@ both are generated at build time and embedded into the library.
   (`runVerify`). `src/reference.*` stays: `ref::siluTable()` feeds `Kernels::setSiluTable`.
 - `demo/`, `ports/`, `docs/`, `third_party/` (Filament patch), and the PowerShell/Node build scripts
   (`scripts/*.ps1`, `scripts/*.mjs`, `scripts/*.py` outside `scripts/ptx/`). `build.rs` (with
-  `kernels()` in `ptx/src/lib.rs`) reproduces `scripts/build_shaders.ps1`: the same glslang flags and the same PTX
+  `kernels()` in `../../crates/ptx/src/lib.rs`) reproduces `scripts/build_shaders.ps1`: the same glslang flags and the same PTX
   generator invocations, except that the
   128-channel FFN kernels (`ffn_e4m3_C128_R4`, `_proj`) are generated with a 64-register cap (`kernels()` says why), and the two 256-channel FFN kernels at 3 row tiles are left out.
 

@@ -1,4 +1,4 @@
-//! Writes crates/supervisor/src/model_shape.rs: the tensor names and byte lengths the graph implements.
+//! Writes crates/model/src/model_shape.rs: the tensor names and byte lengths the graph implements.
 //!
 //! Usage: cargo xtask gen-model-shape FULL_MANIFEST SMALL_MANIFEST BUILD
 //!
@@ -81,7 +81,7 @@ pub fn main(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = crate::root().join("crates/supervisor/src/model_shape.rs");
+    let out = crate::root().join("crates/model/src/model_shape.rs");
     if let Err(e) = std::fs::write(&out, render(&full, &small, &args[2])) {
         eprintln!("{}: {e}", out.display());
         return ExitCode::FAILURE;

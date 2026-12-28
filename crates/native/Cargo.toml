@@ -19,8 +19,8 @@ crate-type = ["rlib"]
 
 [build-dependencies]
 cc = { version = "1.2", features = ["parallel"] }
-# The PTX kernel generators (third_party/opendlss-nr/ptx).
-opendlss-nr-ptx = { path = "../../third_party/opendlss-nr/ptx" }
+# The unchanged accepted Rust PTX generators, with OpenDLSS-NR's MIT notice.
+neural-forge-ptx = { path = "../ptx" }
 
 [dependencies]
 # The same ash as the layer (its handles cross this crate's API).

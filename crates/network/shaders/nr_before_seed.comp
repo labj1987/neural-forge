@@ -1,0 +1,22 @@
+#version 450
+// Neural Forge's NativePass::restart_seed / frame counter on the recording queue.
+// The layer reads its completed hold's scene-cut/exposure report before counting
+// the next seed. Here frames stay in the title's queue: perform that same restart
+// there, before preprocess, without reading an unfinished GPU frame on the CPU.
+// exposureJumped is native_preprocess.comp's rule, unchanged.
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) buffer Params { uint words[]; } u_params;
+layout(set=0,binding=1,std430) buffer State { uint ok[2]; uint cut; uint last; uint changing; uint exposure[2]; } u_state;
+layout(set=0,binding=2,std430) readonly buffer Exposure {uint bits;} u_exposure;
+bool exposure_ok(float e) { return e > 1e-6 && e < 65504.0; }
+void main() {
+    uint parity=u_params.words[7];
+    float factor=uintBitsToFloat(u_params.words[19]);
+    float now=unpackHalf2x16(u_exposure.bits).x;
+    float before=unpackHalf2x16(u_state.exposure[1u-parity]).x;
+    bool jumped=factor>0.0 && exposure_ok(now) && exposure_ok(before) && max(now,before)>min(now,before)*factor;
+    bool restart=u_params.words[5]==0u || u_params.words[6]==0u || u_state.cut!=0u || jumped;
+    uint seed=restart?0u:u_state.last+1u;
+    u_state.last=seed;
+    u_params.words[5]=seed;
+}

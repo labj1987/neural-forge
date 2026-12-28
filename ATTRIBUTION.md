@@ -15,6 +15,14 @@ adapted, or taken from DLSS5VKLayer's real source, not just its documented behav
 
 ## What's taken, and how
 
+The Rust model and network source in `crates/model`, `crates/network` and
+`crates/ptx` is reused from the accepted PengVIn port, commit
+`33463871a163d6d53eb818ddc096ff6c3dc62b2e`. That port derives from this project's
+`0ac89023` and OpenDLSS-NR by maan (`9d08f41`). OpenDLSS-NR's MIT copyright,
+permission text and original notice remain with the graph and generators.
+Model preparation and frame adaptation remain AGPL-3.0-or-later. The application
+still calls the C++ backend while the borrowed-device Rust adaptation is completed.
+
 | Source | What's taken |
 |---|---|
 | [DLSS5VKLayer](https://github.com/bmitch87/DLSS5VKLayer) (bmitch87), AGPL-3.0 — specifically `layer_linux/src/composition.cpp`, `composition.h`, and `dlssnr/dlssnr.hlsl` read directly | **The composition strategy**: no temporal accumulator/held-answer carried forward and blended against newer frames. DLSS5VKLayer's own source comment (`dlssnr.hlsl`, in the resolve function) states this directly: a reprojected-history accumulator was built, measured as a dead end twice ("the model re-decides its detail with the framing, so an old answer does not belong to a new frame and reprojecting it only moves where the disagreement lands"), and removed — replaced with re-anchoring the composition to the model's cached answer against the *current* frame, fresh, every single present, with no motion-based suppression of the edit at all. Neural Forge's own `carry_delta`/motion-mask compositor (`compose.comp`, `crates/layer/src/composition/gpu.rs::record_temporal_delta_into_image`, added v0.1.49–v0.1.65) was independently arrived at and is architecturally the same kind of reprojection-with-suppression technique DLSS5VKLayer's own source documents trying and rejecting — this is why it kept ghosting/flickering no matter how the suppression threshold was tuned. Replaced per this finding; see `CHANGELOG.md` for the version this landed in. |

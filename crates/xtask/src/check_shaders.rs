@@ -169,7 +169,7 @@ fn verify(shaders: &Path) -> u8 {
 }
 
 /// The folders of shaders, each with its own `shaders.sha256`.
-const DIRS: &[&str] = &["crates/layer/shaders"];
+const DIRS: &[&str] = &["crates/layer/shaders", "crates/network/shaders"];
 
 pub fn main(args: &[String]) -> ExitCode {
     let mut status = 0;

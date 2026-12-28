@@ -1,0 +1,25 @@
+# Rust network source
+
+Imported from `/home/alex/scratch/peng-nrport`, commit
+`33463871a163d6d53eb818ddc096ff6c3dc62b2e`.
+The accepted port derives from Neural Forge
+`0ac89023d4800cf179a4d0c1850f2336573658af` and OpenDLSS-NR by maan,
+`9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1`.
+
+The graph, scheduler, activation lifetimes, arena planner, tensor transformations,
+launch records and frame arithmetic are reused. The Vulkan ownership border is
+adapted for the game's borrowed device, next-loader function tables, loader
+callbacks, shared queues and bounded waits. NVIDIA's driver imports PTX through
+`VK_NV_cuda_kernel_launch`; the reference uses setup-compiled NVX modules on NVK.
+The frame shaders are preserved as source and committed SPIR-V, checked by
+`cargo xtask check-shaders`. Normal crate builds generate PTX in Rust and need no
+C++ or GLSL compiler.
+
+OpenDLSS-NR's MIT licence is retained in `LICENSE-MIT` and its original notice in
+`NOTICE`. Neural Forge model preparation and frame adaptation remain
+AGPL-3.0-or-later. The combined crate is AGPL-3.0-or-later.
+
+This worktree's application still calls the C++ backend in `crates/native`.
+This crate has not yet replaced that API. The PengVIn acceptance evidence does
+not prove this Vulkan adaptation on NVIDIA's driver. Current Neural Forge work
+and proof status are recorded in `.tracker/NFRUST-REPORT.md`.

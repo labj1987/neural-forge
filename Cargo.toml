@@ -7,8 +7,10 @@ members = [
     "crates/gui",
     "crates/cli",
     "crates/native",
+    "crates/model",
+    "crates/network",
     "crates/cache-replay",
-    "third_party/opendlss-nr/ptx",
+    "crates/ptx",
     "crates/xtask",
 ]
 # The layer framework (crates/layer's vulkan-layer dependency) is its own workspace, tested with its
@@ -36,9 +38,9 @@ unused_dependencies = "warn"
 [profile.dev]
 panic = "abort"
 
-# The fast_divmod test (third_party/opendlss-nr/ptx) interprets the emitted PTX for every n < 2^24 and 32 divisors:
+# The fast_divmod test (crates/ptx) interprets the emitted PTX for every n < 2^24 and 32 divisors:
 # unoptimised that is minutes of CPU time.
-[profile.dev.package.opendlss-nr-ptx]
+[profile.dev.package.neural-forge-ptx]
 opt-level = 3
 
 # The development tasks (crates/xtask) decode and measure full-size frames: unoptimised, `cargo xtask agreement` and

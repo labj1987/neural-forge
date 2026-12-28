@@ -14,7 +14,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 /// The longest tensor record taken: 16 times the longest tensor either network has (4,196,352 bytes, the
-/// widest layers' FP8 weights, `crates/supervisor/src/model_shape.rs`). The graph checks each tensor's exact
+/// widest layers' FP8 weights, `crates/model/src/model_shape.rs`). The graph checks each tensor's exact
 /// length against its topology anyway; this bound is what keeps every length computed from a record on the C side
 /// (a copy padded to 4 bytes, an offset plus a length) far from 32-bit overflow, whatever the manifest says.
 pub const MAX_TENSOR_BYTES: u32 = 64 << 20;

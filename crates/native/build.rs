@@ -1,5 +1,5 @@
 //! Builds the native backend: compiles OpenDLSS-NR's GLSL kernels (glslang) and generates its PTX kernels
-//! (its generators: the `opendlss-nr-ptx` crate, `third_party/opendlss-nr/ptx`), embeds both into a generated C++ source, and compiles that with the
+//! (its generators: the `neural-forge-ptx` crate, `crates/ptx`), embeds both into a generated C++ source, and compiles that with the
 //! OpenDLSS-NR host code, volk (as C++, in namespace volk) and `cpp/*.cpp` into a static library. libstdc++ is linked statically so the
 //! layer does not depend on the C++ runtime of whatever container a game runs in.
 //!
@@ -152,7 +152,7 @@ fn main() {
         jobs.push((format!("glslang {name}.comp"), cmd));
         assets.push(("spv", name, spv));
     }
-    for kernel in opendlss_nr_ptx::kernels() {
+    for kernel in neural_forge_ptx::kernels() {
         let ptx = ptx_dir.join(format!("{}.ptx", kernel.stem));
         fs::write(&ptx, kernel.generate()).unwrap_or_else(|e| panic!("writing {}: {e}", ptx.display()));
         assets.push(("ptx", kernel.stem, ptx));

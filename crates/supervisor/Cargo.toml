@@ -12,6 +12,7 @@ description = "Shared config, paths, model extraction and install for neural-for
 workspace = true
 
 [dependencies]
+neural-forge-model = { path = "../model" }
 neural-forge-protocol = { path = "../protocol" }
 # install.rs's file-integrity digest, recorded in installation.json: worth a real, audited
 # implementation rather than a hand-rolled one, unlike config.ini's own small flat-format parser.

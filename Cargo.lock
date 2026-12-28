@@ -3838,15 +3838,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "neural-forge-model"
+version = "4.7.1"
+dependencies = [
+ "neural-forge-protocol",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "neural-forge-native"
 version = "4.7.1"
 dependencies = [
  "ash",
  "cc",
  "neural-forge-protocol",
- "opendlss-nr-ptx",
+ "neural-forge-ptx",
  "serde_json",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "neural-forge-network"
+version = "4.7.1"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "half",
+ "neural-forge-model",
+ "neural-forge-protocol",
+ "neural-forge-ptx",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
@@ -3857,11 +3881,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "neural-forge-ptx"
+version = "0.0.0"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "neural-forge-supervisor"
 version = "4.7.1"
 dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
+ "neural-forge-model",
  "neural-forge-protocol",
  "serde_json",
  "sha2 0.11.3",
@@ -4497,13 +4529,6 @@ checksum = "8d8c8b8e725ad26404d6896eb2f064294a0a7b4f1d9120210d85544684c4ca95"
 dependencies = [
  "is-wsl",
  "libc",
-]
-
-[[package]]
-name = "opendlss-nr-ptx"
-version = "0.0.0"
-dependencies = [
- "sha2 0.11.3",
 ]
 
 [[package]]
