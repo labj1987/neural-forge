@@ -1227,3 +1227,113 @@ fn invalid_sizes_keep_the_current_build() {
         g.instance.destroy_instance(None);
     }
 }
+
+/// Explicit offscreen port check. Run under the GPU lock with an explicit
+/// NEURAL_FORGE_NATIVE_MODEL directory; no installed model or XDG state is used.
+/// Each backend closes before the other opens, so even large fields fit on the
+/// same card. This checks raw heads; the layer's frame/temporal tests are separate.
+#[test]
+#[ignore = "RTX 5070 offscreen, explicit model directory, and exclusive gpu.lock required"]
+fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
+    use neural_forge_network::{device, graph_owner};
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("set an explicit scratch model directory");
+    let cache = std::env::temp_dir().join(format!("neural-forge-port-{}", std::process::id()));
+    struct CacheDirectory(PathBuf);
+    impl Drop for CacheDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // An exclusive directory: never clean up a directory this test did not make.
+    std::fs::create_dir(&cache).expect("create private transformed-weight cache");
+    let _cache = CacheDirectory(cache.clone());
+    let g = gpu();
+    let d = &g.device;
+    struct Drain<'a>(&'a ash::Device);
+    impl Drop for Drain<'_> {
+        fn drop(&mut self) {
+            // SAFETY: device outlives this guard. This also covers unwinding
+            // after an external run_head fence wait fails, before graph drop.
+            let _ = unsafe { self.0.device_wait_idle() };
+        }
+    }
+    // SAFETY: matching loader/device/families. The rig's queues are exclusive,
+    // and each run_head waits for completion before resources are released.
+    let ctx = unsafe {
+        device::Context::borrow(&device::Open {
+            gipa: g._entry.static_fn().get_instance_proc_addr,
+            instance: g.instance.handle(),
+            physical: g.physical,
+            device: d.handle(),
+            queue_family: g.compute,
+            queue_index: 0,
+            frame_family: g.family,
+            fence_timeout_ms: 5000,
+            init_dispatchable: None,
+            init_user: std::ptr::null_mut(),
+            queue_lock: None,
+            queue_user: std::ptr::null_mut(),
+            buffer_device_address_ext: false,
+        })
+    }
+    .expect("borrow rig device");
+    let sizes = [[640, 360], [960, 540], [1280, 720], [1486, 836], [1708, 960], [1920, 1080], [2228, 1253], [2560, 1440], [3840, 2160]];
+    // SAFETY: live device; command pool is reset only after each submit completes.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for [width, height] in sizes {
+            let (expected, features) = {
+                let mut net = open_network(&g, &model, false);
+                let frame = net.build(width, height).expect("C++ build");
+                let features = pattern(frame.features_bytes);
+                let expected = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[net.graph_commands()]));
+                (expected, features)
+            };
+            {
+                let graph = graph_owner::Graph::new(&ctx, &model, &cache, [width, height]).expect("Rust graph build");
+                let _drain = Drain(d);
+                let f = graph.frame;
+                let frame = Frame {
+                    field_width: f.field_width,
+                    field_height: f.field_height,
+                    features: f.features,
+                    features_bytes: f.features_bytes,
+                    head: f.head,
+                    head_bytes: f.head_bytes,
+                    blend_scale: f.blend_scale,
+                    chained: 0,
+                };
+                for inline in [false, true] {
+                    let got = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                        if inline {
+                            graph.record(cmd, true).expect("Rust inline recording");
+                        } else {
+                            d.cmd_execute_commands(cmd, &[graph.commands(false)]);
+                        }
+                    });
+                    let n = differing(&got, &expected);
+                    assert_eq!(n, 0, "Rust/C++ {width}x{height}, inline={inline}: differing bytes");
+                }
+            }
+            let allocations = ctx.allocation_stats();
+            assert_eq!(allocations.live_bytes, 0, "Rust {width}x{height} leaked device memory");
+            assert_eq!(allocations.allocated, allocations.freed, "Rust {width}x{height} leaked allocations");
+            eprintln!("Rust/C++ {width}x{height}: raw heads identical, inline and secondary; zero live Rust allocations");
+        }
+        d.destroy_command_pool(pool, None);
+    }
+    drop(ctx);
+    // SAFETY: each run_head and graph warm-up completed; all network owners died.
+    unsafe {
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}

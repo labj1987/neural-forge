@@ -7,6 +7,7 @@ pub mod activations;
 pub mod arena;
 pub mod auxiliary;
 pub mod barriers;
+pub mod build_plan;
 pub mod device;
 pub mod execution;
 pub mod execution_plan;

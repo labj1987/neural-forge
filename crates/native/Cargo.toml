@@ -30,5 +30,7 @@ serde_json = "1.0.157"
 sha2 = "0.11"
 
 [dev-dependencies]
+# Offscreen comparison of the accepted Rust graph against the current backend.
+neural-forge-network = { path = "../network" }
 # The rig's memory test reads the measured VRAM table it checks.
 neural-forge-protocol = { path = "../protocol" }
