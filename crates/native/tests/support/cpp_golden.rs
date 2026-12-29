@@ -56,6 +56,9 @@ functions! {
     nf_golden_graph_commands(n: *const c_void) -> vk::CommandBuffer;
     nf_golden_record_graph(n: *mut c_void, cmd: vk::CommandBuffer, err: *mut c_char, len: usize) -> u32;
     nf_golden_chain_timeouts(n: *const c_void, at: *mut c_char, len: usize) -> u32;
+    nf_golden_set_captures(n: *mut c_void, boundaries: u32, intermediates: u32) -> ();
+    nf_golden_captures(n: *const c_void, slot: u32, out: *mut c_char, len: usize) -> ();
+    nf_golden_capture(n: *mut c_void, slot: u32, name: *const c_char, out: *mut c_void, bytes: usize, err: *mut c_char, len: usize) -> u32;
     nf_golden_close(n: *mut c_void) -> ();
 }
 
@@ -70,6 +73,40 @@ pub struct Network<'a> {
     device: &'a ash::Device,
 }
 impl<'a> Network<'a> {
+    pub fn set_captures(&mut self, boundaries: bool, intermediates: bool) {
+        // SAFETY: live frozen owner; changes only its next-build options.
+        unsafe { nf_golden_set_captures(self.raw, u32::from(boundaries), u32::from(intermediates)) };
+    }
+    pub fn captures(&self, slot: u32) -> Vec<neural_forge_native::Capture> {
+        let mut out = vec![0; 1 << 20];
+        // SAFETY: live owner and the whole writable buffer.
+        unsafe { nf_golden_captures(self.raw, slot, out.as_mut_ptr(), out.len()) };
+        message(&out)
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\t');
+                neural_forge_native::Capture {
+                    name: fields.next().unwrap().to_owned(),
+                    bytes: fields.next().unwrap().parse().unwrap(),
+                    buffer_bytes: fields.next().unwrap().parse().unwrap(),
+                }
+            })
+            .collect()
+    }
+    /// # Safety
+    /// All executions using this build have completed on every queue.
+    pub unsafe fn capture(&mut self, slot: u32, name: &str) -> Result<Vec<u8>, String> {
+        let bytes = self.captures(slot).into_iter().find(|c| c.name == name).ok_or("missing C++ capture")?.bytes;
+        let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        let mut out = vec![0; bytes as usize];
+        let mut err = [0; 512];
+        // SAFETY: completed producer, live name and appropriately sized output.
+        if unsafe { nf_golden_capture(self.raw, slot, name.as_ptr(), out.as_mut_ptr().cast(), out.len(), err.as_mut_ptr(), err.len()) } == 1 {
+            Ok(out)
+        } else {
+            Err(message(&err))
+        }
+    }
     /// # Safety
     /// The original native OpenInfo contract applies, and device is exactly
     /// info.device. This guard drains outstanding work before destroying C++.

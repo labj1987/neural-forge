@@ -49,3 +49,24 @@ pub fn recording(launch_range: std::ops::Range<usize>, secondary: bool) -> Vec<E
     }
     events
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn counter_reset_waits_for_previous_compute_and_transfer_writes() {
+        for secondary in [false, true] {
+            let events = recording(0..2, secondary);
+            let fill = events.iter().position(|e| matches!(e, Event::Fill { .. })).unwrap();
+            assert_eq!(events[fill - 1], Event::Barrier(Barrier::BeforeTransferWrite.masks()));
+            let Event::Barrier([src_stage, src_access, dst_stage, dst_access]) = events[fill - 1] else { unreachable!() };
+            assert_eq!(src_stage, (vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER).as_raw());
+            assert_eq!(src_access, (vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE).as_raw());
+            assert_eq!(dst_stage, vk::PipelineStageFlags2::TRANSFER.as_raw());
+            assert_eq!(dst_access, vk::AccessFlags2::TRANSFER_WRITE.as_raw());
+            assert_eq!(events[fill + 1], Event::Barrier(Barrier::Transfer.masks()));
+            assert_eq!(events[fill + 2], Event::Launch(0));
+            assert!(!events[..fill].iter().any(|e| matches!(e, Event::Launch(_))));
+        }
+    }
+}

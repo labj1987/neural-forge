@@ -110,6 +110,20 @@ impl Weights {
     pub fn buffer_bytes(&self) -> u64 {
         self.model.values().map(|b| b.allocated_bytes).sum()
     }
+    /// Logical sizes of the uploaded auxiliary records and transformed matrices.
+    /// Original matrix source tensors are never uploaded by this Rust owner.
+    pub fn weight_bytes(&self) -> (u64, u64) {
+        self.model.iter().fold(
+            (0, 0),
+            |(raw, matrices), (name, buffer)| {
+                if self.auxiliary.contains_key(name) {
+                    (raw + buffer.bytes, matrices)
+                } else {
+                    (raw, matrices + buffer.bytes)
+                }
+            },
+        )
+    }
     pub fn kernel_count(&self) -> usize {
         self.kernels.len()
     }
@@ -123,6 +137,16 @@ struct Slot {
     // Input/head and unused dummy activations are independent of the shared
     // scratch arena. The external buffers must survive another slot's work.
     owned: HashMap<usize, Buffer>,
+    captures: Vec<Capture>,
+    profile_labels: Vec<String>,
+}
+
+struct Capture {
+    name: String,
+    after: usize,
+    source: vk::Buffer,
+    bytes: u64,
+    buffer: Buffer,
 }
 
 /// All sizes execute serially. The weights, arena, split-K scratch and counters
@@ -173,10 +197,25 @@ impl Graph {
     /// # Safety
     /// As new_sizes; chaining changes synchronization and arena epochs together.
     pub unsafe fn new_sizes_with_options(ctx: &Arc<Context>, weights: Arc<Weights>, extents: &[[u32; 2]], shared: bool, chained: bool) -> Result<Self, String> {
+        // SAFETY: same borrowed-device and completed-work contract.
+        unsafe { Self::new_sizes_with_captures(ctx, weights, extents, shared, chained, false) }
+    }
+
+    /// # Safety
+    /// As new_sizes_with_options. Diagnostic copies order transfers before
+    /// another launch reuses the arena; the counter schedule remains intact.
+    pub unsafe fn new_sizes_with_captures(
+        ctx: &Arc<Context>,
+        weights: Arc<Weights>,
+        extents: &[[u32; 2]],
+        shared: bool,
+        chained: bool,
+        captures: bool,
+    ) -> Result<Self, String> {
         if !Arc::ptr_eq(ctx, &weights.ctx) {
             return Err("weights belong to another network device".into());
         }
-        let build = super::build_plan::Plan::with_chaining(extents, weights.blocks, ctx.sm_count, chained, |bytes| ctx.requirements(bytes, USAGE))?;
+        let build = super::build_plan::Plan::with_captures(extents, weights.blocks, ctx.sm_count, chained, captures, |bytes| ctx.requirements(bytes, USAGE))?;
         let arena = if shared { ctx.arena(build.arena.bytes, build.arena.memory_types, USAGE, &build.placements()?)? } else { ctx.arena(0, 0, USAGE, &[])? };
         let model_addresses = weights.model.iter().map(|(key, buffer)| (key.clone(), buffer.address)).collect();
         let dummy = local(ctx, 256)?;
@@ -224,8 +263,52 @@ impl Graph {
                 error: error.address,
                 dummy: dummy.address,
             };
-            let plan = execution_plan::with_chaining(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands, chained)?;
+            let mut plan = execution_plan::with_chaining(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands, chained)?;
+            let mut copies = Vec::new();
+            if captures {
+                for capture in &slot.activations.captures {
+                    if capture.materialize {
+                        let super::launch_args::Arguments::ExpertFfn(args) = &mut plan.launches[capture.after].arguments else {
+                            return Err("deferred capture does not follow an expert FFN".into());
+                        };
+                        args.store_state = 1;
+                    }
+                    let id = capture.source.0;
+                    let source = owned
+                        .get(&id)
+                        .or_else(|| arena.buffers.iter().find(|(key, _)| *key == slot.base + id).map(|(_, buffer)| buffer))
+                        .ok_or("missing capture source")?;
+                    let tensor = &slot.activations.tensors[id];
+                    let element = match tensor.format {
+                        super::activations::Format::E4 => 1,
+                        super::activations::Format::F16 => 2,
+                        super::activations::Format::F32 => 4,
+                    };
+                    let bytes = u64::from(tensor.rows) * u64::from(tensor.channels) * element;
+                    let buffer = local(ctx, tensor.bytes())?;
+                    copies.push(Capture { name: capture.name.clone(), after: capture.after, source: source.raw, bytes, buffer });
+                }
+            }
             let resources = super::resources::plan(&slot.geometry, weights.blocks, &plan.launches, &weights.auxiliary)?;
+            let mut stage = String::from("pre");
+            let profile_labels = resources
+                .iter()
+                .zip(&plan.launches)
+                .map(|(binding, launch)| {
+                    if let Some(block) = binding.addresses.iter().find_map(|(_, resource)| {
+                        let name = match resource {
+                            super::resources::Resource::Weight { key, .. } => key,
+                            super::resources::Resource::Auxiliary(name) => name,
+                        };
+                        name.strip_prefix("block")?.split_once('.').map(|(block, _)| block)
+                    }) {
+                        stage = format!("block {block}");
+                    } else if matches!(launch.arguments, super::launch_args::Arguments::Ops(_)) {
+                        stage = format!("transition after {}", stage.trim_start_matches("block "));
+                    }
+                    format!("{stage} | {}", launch.entry)
+                })
+                .collect();
             let info = |buffer: &Buffer, offset: u64| -> Result<vk::DescriptorBufferInfo, String> {
                 let bytes = buffer.bytes.checked_sub(offset).filter(|&bytes| bytes != 0).ok_or("shader buffer offset outside allocation")?;
                 Ok(vk::DescriptorBufferInfo::default().buffer(buffer.raw).offset(offset).range(bytes))
@@ -259,7 +342,7 @@ impl Graph {
                 head_bytes: pixels * 16,
                 blend_scale: weights.blend_scale,
             };
-            slots.push(Slot { commands: Vec::new(), shaders, plan, frame, owned });
+            slots.push(Slot { commands: Vec::new(), shaders, plan, frame, owned, captures: copies, profile_labels });
         }
         let frame = slots[0].frame;
         let mut graph = Self { slots, ctx: ctx.clone(), weights, arena, scratch, counters, error, dummy, arena_plan: build.arena, frame };
@@ -331,11 +414,31 @@ impl Graph {
         slot: usize,
         cmd: vk::CommandBuffer,
         secondary: bool,
-        after_dispatch: Option<&mut dyn FnMut(usize)>,
+        mut after_dispatch: Option<&mut dyn FnMut(usize)>,
     ) -> Result<(), String> {
         let slot = self.slots.get(slot).ok_or("the network is not built for that size")?;
         // SAFETY: retained operands and kernels; caller supplies command lifetime
         // and external feature/head synchronization.
+        let mut observe = |index| {
+            for copy in slot.captures.iter().filter(|copy| copy.after == index) {
+                let [ss, sa, ds, da] = super::barriers::Barrier::Transfer.masks();
+                let barriers = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::from_raw(ss))
+                    .src_access_mask(vk::AccessFlags2::from_raw(sa))
+                    .dst_stage_mask(vk::PipelineStageFlags2::from_raw(ds))
+                    .dst_access_mask(vk::AccessFlags2::from_raw(da))];
+                // SAFETY: every source/copy belongs to this slot and survives
+                // the command's completion. Transfer uses extend arena epochs.
+                unsafe {
+                    self.ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&barriers));
+                    self.ctx.device.cmd_copy_buffer(cmd, copy.source, copy.buffer.raw, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: copy.bytes }]);
+                    self.ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&barriers));
+                }
+            }
+            if let Some(observer) = &mut after_dispatch {
+                observer(index);
+            }
+        };
         unsafe {
             execution::record(
                 &self.ctx.device,
@@ -347,7 +450,7 @@ impl Graph {
                 secondary,
                 &slot.shaders,
                 &slot.plan.barriers,
-                after_dispatch,
+                Some(&mut observe),
             )
         }
     }
@@ -364,8 +467,8 @@ impl Graph {
         secondary: bool,
         max_dispatches: u32,
     ) -> Result<super::profiler::Profile, String> {
-        let slot_plan = &self.slots.get(slot).ok_or("the network is not built for that size")?.plan;
-        let labels = slot_plan.launches.iter().take(max_dispatches as usize).map(|launch| launch.entry.clone()).collect();
+        let labels =
+            self.slots.get(slot).ok_or("the network is not built for that size")?.profile_labels.iter().take(max_dispatches as usize).cloned().collect();
         let profile = super::profiler::Profile::new(&self.ctx, labels)?;
         // SAFETY: the profile is retained and cmd is open under this contract.
         unsafe {
@@ -383,10 +486,39 @@ impl Graph {
         self.arena.bytes
             + self.weights.buffer_bytes()
             + self.slots.iter().flat_map(|s| s.owned.values()).map(|b| b.allocated_bytes).sum::<u64>()
+            + self.slots.iter().flat_map(|s| &s.captures).map(|c| c.buffer.allocated_bytes).sum::<u64>()
             + self.scratch.allocated_bytes
             + self.counters.allocated_bytes
             + self.error.allocated_bytes
             + self.dummy.allocated_bytes
+    }
+    pub fn captures(&self, slot: usize) -> Vec<(String, u64, u64)> {
+        self.slots.get(slot).map_or_else(Vec::new, |s| s.captures.iter().map(|c| (c.name.clone(), c.bytes, c.buffer.bytes)).collect())
+    }
+    /// # Safety
+    /// Every execution using this graph has completed on every queue family.
+    pub unsafe fn capture(&self, slot: usize, name: &str) -> Result<Vec<u8>, String> {
+        if self.ctx.stalled() {
+            return Err("the network's queue stalled earlier".into());
+        }
+        let copy = self.slots.get(slot).and_then(|s| s.captures.iter().find(|c| c.name == name)).ok_or_else(|| format!("no capture named {name}"))?;
+        let staging =
+            self.ctx.buffer(copy.bytes, vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        // SAFETY: completed producer, private readback retained through submit.
+        unsafe {
+            self.ctx.submit(|cmd| {
+                self.ctx.device.cmd_copy_buffer(cmd, copy.buffer.raw, staging.raw, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: copy.bytes }]);
+                let barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                self.ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&barrier));
+                Ok(())
+            })
+        }?;
+        // SAFETY: coherent mapped allocation covers exactly bytes; fence waited.
+        Ok(unsafe { std::slice::from_raw_parts(staging.mapped, copy.bytes as usize) }.to_vec())
     }
     pub fn kernel_count(&self) -> usize {
         self.weights.kernel_count()

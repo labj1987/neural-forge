@@ -1,5 +1,12 @@
 # Native model backend (3.0)
 
+Current implementation: `crates/native` is a Rust facade over `crates/network`
+and no longer compiles or links the C++ host, volk or libstdc++. The Rust port
+retains OpenDLSS-NR's MIT source notices. The final native API proof and unfused
+diagnostic recording are still in progress; `.tracker/NFRUST-REPORT.md` records
+their status. The uncompiled C++ reference sources remain until that proof is
+complete. The phase and attempt logs below retain their original evidence.
+
 The plan: run the neural rendering network inside the layer, on the game's own device, with
 [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (MIT), and retire the Windows helper, the
 Wine/Proton runner, the shared-memory hand-off, the NGX DLL at run time and the caller-identity spoof.

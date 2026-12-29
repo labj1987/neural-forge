@@ -30,8 +30,9 @@ The Rust device negotiation's two newer feature structures in
 option. Its layout is checked against those headers during the transfer.
 The generated device-chain size table queries the existing ash 0.38.0 types;
 loader-private node layouts are reused from the layer framework.
-Model preparation and frame adaptation remain AGPL-3.0-or-later. The application
-still calls the C++ backend while the borrowed-device Rust adaptation is completed.
+Model preparation, frame adaptation and the native facade remain AGPL-3.0-or-later.
+The application calls the Rust backend. The uncompiled C++ sources are retained
+until the final API comparison and diagnostic transfer are proven.
 
 | Source | What's taken |
 |---|---|
@@ -213,19 +214,20 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## C/C++ linked into the layer
+## Native host implementation
 
-`crates/native` compiles C++ into the layer library (`libneural_forge_layer.so`). Besides the
-OpenDLSS-NR host code (above), that is the list below. The licence and notice texts of each (volk's
-copyright and permission notice, the Vulkan-Headers' Apache-2.0 and MIT texts) and of every linked
-Rust crate ship in the AppImage as `usr/share/doc/neural-forge/THIRD_PARTY_LICENSES.txt`, collected
-from their sources at build time (`cargo xtask gen-third-party-crates --licences`).
+`crates/native` calls `crates/network` in Rust. Neither the C++ backend, volk nor
+libstdc++ is linked by it. The former host sources and tools listed below remain
+only for the transfer's comparison and development checks. OpenDLSS-NR's MIT
+notice, the notice for the transcribed Khronos declarations, and every linked
+Rust crate's licence text ship as `usr/share/doc/neural-forge/THIRD_PARTY_LICENSES.txt`,
+collected from the Rust sources at build time (`cargo xtask gen-third-party-crates --licences`).
 
 | Component | Version | License | Use |
 |---|---|---|---|
-| [volk](https://github.com/zeux/volk) | vulkan-sdk-1.4.370.0 | MIT | Vulkan function loader, compiled into the native backend. Fetched at build time by `cargo xtask fetch-native-tools` (SHA-256 pinned). |
-| [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | vulkan-sdk-1.4.370.0 | Apache-2.0 / MIT | The Vulkan declarations the C++ is compiled against. Fetched the same way. |
-| libstdc++ (GCC) | the build compiler's | GPL-3.0 with the GCC Runtime Library Exception | Linked statically into the layer so it does not depend on the host's C++ runtime. The exception permits distributing the result under this project's license. |
+| [volk](https://github.com/zeux/volk) | vulkan-sdk-1.4.370.0 | MIT | Retained reference loader; not used by the Rust backend. |
+| [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | vulkan-sdk-1.4.370.0 | Apache-2.0 / MIT | Migration layout checks and shader development; not a normal build input. |
+| libstdc++ (GCC) | reference build compiler's | GPL-3.0 with the GCC Runtime Library Exception | Used by the frozen external C++ oracle only. |
 
-glslang (BSD-3-Clause and others) compiles the shaders at build time and is not part of any shipped binary.
+glslang (BSD-3-Clause and others) rebuilds committed shader assets during development and is not part of any shipped binary.
 

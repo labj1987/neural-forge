@@ -48,6 +48,16 @@ pub struct Plan {
     pub launches: Vec<Bindings>,
     pub input: Id,
     pub head: Id,
+    /// Diagnostic copies at the dispatch that publishes each tensor. Deferred
+    /// projections are materialized by the following expert FFN when enabled.
+    pub captures: Vec<Boundary>,
+}
+#[derive(Clone, Debug)]
+pub struct Boundary {
+    pub name: String,
+    pub source: Id,
+    pub after: usize,
+    pub materialize: bool,
 }
 #[derive(Clone, Copy)]
 struct Temps {
@@ -67,8 +77,22 @@ struct Builder<'a> {
     plan: Plan,
     schedule: &'a [super::launch_args::Launch],
     pending: Option<(Id, Id)>,
+    deferred_capture: Option<usize>,
 }
 impl Builder<'_> {
+    fn capture(&mut self, name: impl Into<String>, source: Id) {
+        let deferred = self.pending.is_some();
+        let name = name.into();
+        // C++ exposes a map: its fixed pooled-4-5 name occurs twice in the
+        // small graph and the later publication replaces the earlier one.
+        if let Some(previous) = self.plan.captures.iter().position(|c| c.name == name) {
+            self.plan.captures.remove(previous);
+        }
+        self.plan.captures.push(Boundary { name, source, after: self.plan.launches.len() - 1, materialize: deferred });
+        if deferred {
+            self.deferred_capture = Some(self.plan.captures.len() - 1);
+        }
+    }
     fn allocate(&mut self, label: impl Into<String>, rows: u32, channels: u32, format: Format) -> Id {
         let label = label.into();
         assert!(!self.plan.tensors.iter().any(|t| t.label == label), "duplicate activation {label}");
@@ -161,6 +185,9 @@ impl Builder<'_> {
             let mut fields = vec![("pA", state), ("pOut", publication), ("pStateOut", state)];
             let mut uses = vec![state, publication];
             if let Some((attended, previous)) = self.pending.take() {
+                if let Some(capture) = self.deferred_capture.take() {
+                    self.plan.captures[capture].after = self.plan.launches.len();
+                }
                 fields.extend([("pAtt", attended), ("pFfnPrev", previous)]);
                 uses.extend([attended, previous]);
             } else {
@@ -199,7 +226,12 @@ impl Builder<'_> {
 pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     let topology = Topology::new(blocks)?;
     let schedule = super::schedule::launches(g, blocks, sm)?;
-    let mut b = Builder { plan: Plan { tensors: Vec::new(), launches: Vec::new(), input: Id(0), head: Id(0) }, schedule: &schedule, pending: None };
+    let mut b = Builder {
+        plan: Plan { tensors: Vec::new(), launches: Vec::new(), input: Id(0), head: Id(0), captures: Vec::new() },
+        schedule: &schedule,
+        pending: None,
+        deferred_capture: None,
+    };
     let rows = |s: [u32; 2]| s[0] * s[1];
     let full = rows(g.full);
     let input = b.allocate("input features", full, 16, Format::F32);
@@ -207,6 +239,8 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     let resized = b.allocate("block0 downsample", rows(g.levels[0]), 32, Format::E4);
     b.allocate("raw FP16 block0", full, 32, Format::F16);
     b.block32(input, None, Some(adapter), Some(resized), true);
+    b.capture("block-0", adapter);
+    b.capture("transition-0-1", resized);
     let mut state = resized;
     let mut scratch = b.allocate("encoder 32 state", rows(g.levels[0]), 32, Format::E4);
     b.allocate("raw FP16 block4", rows(g.levels[0]), 32, Format::F16);
@@ -214,10 +248,13 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     for block in 1..=topology.enc32_last {
         b.block32(state, None, Some(scratch), (block == topology.enc32_last).then_some(down32), false);
         std::mem::swap(&mut state, &mut scratch);
+        b.capture(format!("block-{block}"), state);
     }
     let skip32 = state;
+    b.capture("pooled-4-5", down32);
     let mut stage = b.allocate("encoder 64 input", rows(g.levels[1]), 64, Format::E4);
     b.gemm(down32, stage, None, None);
+    b.capture(format!("transition-{}-{}", topology.enc32_last, topology.enc32_last + 1), stage);
     let mut skips = Vec::new();
     for (level, c) in [64, 128, 256].into_iter().enumerate() {
         let label = format!("encoder {c}");
@@ -231,13 +268,16 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
             let last = block == *range.end();
             b.fused(temps, state, scratch, block, last.then_some(raw), temps.alternate.is_some() && !last);
             std::mem::swap(&mut state, &mut scratch);
+            b.capture(format!("block-{block}"), state);
         }
         skips.push(state);
         let next = rows(g.levels[level + 2]);
         let pooled = b.allocate(format!("{label} downsample"), next, c, Format::E4);
         b.down(raw, pooled);
+        b.capture(format!("pooled-{}-{}", range.end(), range.end() + 1), pooled);
         stage = b.allocate(format!("{label} next stage"), next, c * 2, Format::E4);
         b.gemm(pooled, stage, None, None);
+        b.capture(format!("transition-{}-{}", range.end(), range.end() + 1), stage);
     }
     let count = rows(g.levels[4]);
     let mut state = stage;
@@ -247,6 +287,7 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     for block in topology.enc512.clone() {
         b.split(temps, state, scratch, (block == *topology.enc512.end()).then_some(raw));
         std::mem::swap(&mut state, &mut scratch);
+        b.capture(format!("block-{block}"), state);
     }
     let skip512 = state;
     let tokens = g.vit_tokens();
@@ -259,7 +300,7 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     let qkv = b.allocate("ViT QKV", tokens, 3072, Format::F16);
     let normalized = b.allocate("ViT normalized QKV", g.padded_vit_tokens(), 3072, Format::E4);
     let attended = b.allocate("ViT attended", tokens, 1024, Format::E4);
-    for _ in topology.vit.clone() {
+    for block in topology.vit.clone() {
         b.gemm(vit, expanded, None, None);
         b.gemm(expanded, residual, Some(vit), None);
         b.gemm(residual, qkv, None, None);
@@ -273,17 +314,20 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
             b.emit(vec![("pQkv", qkv), ("pOut", attended)], vec![qkv, attended]);
         }
         b.gemm(attended, vit, Some(residual), None);
+        b.capture(format!("block-{block}"), vit);
     }
     let projected = b.allocate("decoder 512 projection", tokens, 512, Format::F16);
     b.gemm(vit, projected, None, None);
     let merged = b.allocate("decoder 512 skip merge", count, 512, Format::E4);
     b.up(projected, skip512, merged);
+    b.capture(format!("block-{}", topology.dec512_transition), merged);
     let mut state = merged;
     let mut scratch = b.allocate("decoder 512 state", count, 512, Format::E4);
     let temps = b.split_temps("decoder 512", count);
-    for _ in topology.dec512.clone() {
+    for block in topology.dec512.clone() {
         b.split(temps, state, scratch, None);
         std::mem::swap(&mut state, &mut scratch);
+        b.capture(format!("block-{block}"), state);
     }
     stage = state;
     for (index, c) in [256, 128, 64, 32].into_iter().enumerate() {
@@ -313,6 +357,7 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
                 b.block32(state, None, Some(scratch), None, false);
             }
             std::mem::swap(&mut state, &mut scratch);
+            b.capture(format!("block-{block}"), state);
         }
         stage = state;
     }

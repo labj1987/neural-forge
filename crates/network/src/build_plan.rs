@@ -32,6 +32,17 @@ impl Plan {
         blocks: u32,
         sm: u32,
         chained: bool,
+        requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
+    ) -> Result<Self, String> {
+        Self::with_captures(extents, blocks, sm, chained, false, requirements)
+    }
+
+    pub fn with_captures(
+        extents: &[[u32; 2]],
+        blocks: u32,
+        sm: u32,
+        chained: bool,
+        captures: bool,
         mut requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
     ) -> Result<Self, String> {
         if extents.is_empty() {
@@ -45,6 +56,12 @@ impl Plan {
         let mut base = 0usize;
         for geometry in geometry {
             let mut activations = activations::plan(&geometry, blocks, sm)?;
+            if captures {
+                for capture in &activations.captures {
+                    let epoch = capture.after as u32 + 2;
+                    activations.tensors[capture.source.0].lifetime.get_or_insert(arena::Lifetime { first: epoch, last: epoch }).touch(epoch);
+                }
+            }
             if chained {
                 let mut launches = super::schedule::launches(&geometry, blocks, sm)?;
                 let barriers = super::chaining::apply(&geometry, blocks, sm, 0, &mut launches)?;
@@ -121,6 +138,31 @@ mod tests {
         for sizes in [vec![], vec![[64, 64], [0, 64]], vec![[64, 64], [u32::MAX, 64]]] {
             let plan = Plan::new(&sizes, 31, 48, |_| panic!("invalid size queried the device"));
             assert!(plan.is_err());
+        }
+    }
+    #[test]
+    fn diagnostic_copies_follow_publication_and_keep_their_sources_live() {
+        use super::super::launch_args::Arguments;
+        for blocks in [31, 71] {
+            let plan = Plan::with_captures(&[[640, 360], [960, 540]], blocks, 48, false, true, requirements).unwrap();
+            for slot in &plan.slots {
+                let launches = super::super::schedule::launches(&slot.geometry, blocks, 48).unwrap();
+                let names: std::collections::HashSet<_> = slot.activations.captures.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names.len(), slot.activations.captures.len(), "duplicate capture");
+                for block in 0..blocks - 1 {
+                    assert!(names.contains(format!("block-{block}").as_str()), "block {block} is missing");
+                }
+                for capture in &slot.activations.captures {
+                    let tensor = &slot.activations.tensors[capture.source.0];
+                    let epoch = capture.after as u32 + 2;
+                    let life = tensor.lifetime.unwrap();
+                    assert!(life.first <= epoch && epoch <= life.last, "{} is read after its lifetime", capture.name);
+                    if capture.materialize {
+                        assert!(matches!(launches[capture.after].arguments, Arguments::ExpertFfn(_)));
+                        assert!(slot.activations.launches[capture.after].fields.contains(&("pStateOut", capture.source)));
+                    }
+                }
+            }
         }
     }
 }

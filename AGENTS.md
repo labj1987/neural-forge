@@ -37,16 +37,17 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 
 ## Build and test
 
-- Run `cargo xtask fetch-native-tools` once before building: it fetches the pinned glslang,
-  Vulkan-Headers and volk that `crates/native` builds with into `tools/native/`; the build is offline
-  after that. The C++ backend and its GLSL are this project's own, in
-  `third_party/opendlss-nr`: edit them there directly. The Rust graph and frame owners being adapted
-  from the accepted PengVIn port are in `crates/network`; the application still calls C++ until that
-  integration is complete. The OpenDLSS-NR directory stays MIT (keep its `LICENSE` and
-  `NOTICE`); record notable changes in CHANGELOG.md, and credit anything ported from a later upstream
-  OpenDLSS-NR commit by that commit. `UPSTREAM.md` there says where it came from. Its PTX generators are Rust (the
-  `neural-forge-ptx` crate in `crates/ptx`, a build-dependency of `crates/native`; `kernels()` lists
-  every kernel the backend embeds): after a kernel change, diff the generated PTX against the previous code's
+- Normal builds embed committed SPIR-V and Rust-generated PTX without a C++ compiler,
+  volk or Vulkan headers. The application's `crates/native` facade calls the Rust graph and device owners
+  in `crates/network`, transferred from the accepted PengVIn port. Run `cargo xtask fetch-native-tools`
+  for shader development and migration ABI checks: the task still fetches the pinned glslang,
+  Vulkan-Headers and volk into `tools/native/`. The uncompiled C++ sources remain in
+  `third_party/opendlss-nr` and `crates/native/cpp` until the final native API comparison is proven;
+  `.tracker/NFRUST-REPORT.md` records the remaining transfer work. OpenDLSS-NR's Rust source and shaders
+  stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`, and `crates/ptx/LICENSE` and `NOTICE`).
+  Record notable changes in CHANGELOG.md and credit later upstream OpenDLSS-NR ports by commit.
+  Its PTX generators are Rust (`crates/ptx` and `crates/network/ptx`): after a kernel change,
+  diff the generated PTX against the previous code's
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
 - The Rust graph's counter edges and activation lifetimes change together: launches between actual
   barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4

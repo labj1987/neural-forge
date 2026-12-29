@@ -170,6 +170,7 @@ impl std::ops::DerefMut for Drained<'_> {
 
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
+    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
     let open = OpenInfo {
         gipa: network_loader(g),
         instance: g.instance.handle(),
@@ -179,6 +180,7 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
         queue_index: 0,
         frame_family: g.family,
         model_dir: model,
+        cache_dir: &cache,
         chain,
         fence_timeout_ms: 5000,
         init_dispatchable: None,
@@ -192,6 +194,7 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
 
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_cpp_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> cpp_golden::Network<'a> {
+    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
     let open = OpenInfo {
         gipa: network_loader(g),
         instance: g.instance.handle(),
@@ -201,6 +204,7 @@ fn open_cpp_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> cpp_golden::Ne
         queue_index: 0,
         frame_family: g.family,
         model_dir: model,
+        cache_dir: &cache,
         chain,
         fence_timeout_ms: 5000,
         init_dispatchable: None,
@@ -646,7 +650,8 @@ fn the_heads_at_the_layers_sizes_match_a_saved_run() {
 
 /// `device_extend` only reads the application's create info: its own feature structure keeps its flags,
 /// the copy the extended chain carries has the network's set, and the device is created with it. An
-/// application enabling VK_EXT_buffer_device_address gets no additions.
+/// application enabling VK_EXT_buffer_device_address gets its extension feature
+/// instead of the incompatible core/KHR buffer-address feature.
 #[test]
 fn device_extend_copies_the_applications_chain() {
     if std::env::var_os("NEURAL_FORGE_NATIVE_RIG").is_none() {
@@ -661,16 +666,24 @@ fn device_extend_copies_the_applications_chain() {
     let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
     let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).push_next(&mut v12).push_next(&mut v11);
+    // SAFETY: info retains the application's live feature nodes. Observe them
+    // through its shared chain while the extension borrows that create info.
+    let original11 = unsafe { &*info.p_next.cast::<vk::PhysicalDeviceVulkan11Features>() };
+    let original12 = unsafe { &*original11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>() };
     // SAFETY: valid create info, outliving the extension.
     let extension = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &info) }.expect("extend");
-    assert_eq!((v12.buffer_device_address, v12.shader_float16, v11.storage_buffer16_bit_access), (0, 0, 0), "the application's structures are untouched");
-    assert!(std::ptr::eq(v11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>(), &v12), "and so is their chain");
+    assert_eq!(
+        (original12.buffer_device_address, original12.shader_float16, original11.storage_buffer16_bit_access),
+        (0, 0, 0),
+        "the application's structures are untouched"
+    );
+    assert!(std::ptr::eq(original11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>(), original12), "and so is their chain");
     // SAFETY: the extended chain is valid while `extension` lives; every node starts with sType and pNext.
     let (mut copied12, mut copied11) = (None, None);
     unsafe {
         let mut node = extension.info.p_next.cast::<vk::BaseInStructure>();
         while !node.is_null() {
-            assert_ne!(node.cast::<vk::PhysicalDeviceVulkan12Features>(), std::ptr::addr_of!(v12), "not the application's own");
+            assert_ne!(node.cast::<vk::PhysicalDeviceVulkan12Features>(), std::ptr::from_ref(original12), "not the application's own");
             match (*node).s_type {
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => copied12 = Some(*node.cast::<vk::PhysicalDeviceVulkan12Features>()),
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => copied11 = Some(*node.cast::<vk::PhysicalDeviceVulkan11Features>()),
@@ -687,11 +700,30 @@ fn device_extend_copies_the_applications_chain() {
     let ext = [c"VK_EXT_buffer_device_address".as_ptr()];
     let with_ext = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext);
     // SAFETY: valid create info.
-    let refused = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &with_ext) };
-    assert!(refused.is_err_and(|e| e.contains("VK_EXT_buffer_device_address")));
+    let extended = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &with_ext) }.expect("the EXT buffer-address route");
+    // SAFETY: every node is retained by extended through device creation.
+    let ext_device = unsafe {
+        let mut node = extended.info.p_next.cast::<vk::BaseInStructure>();
+        let mut enabled = false;
+        while !node.is_null() {
+            match (*node).s_type {
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT => {
+                    enabled = (*node.cast::<vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT>()).buffer_device_address == vk::TRUE;
+                }
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
+                    assert_eq!((*node.cast::<vk::PhysicalDeviceBufferDeviceAddressFeatures>()).buffer_device_address, vk::FALSE);
+                }
+                _ => {}
+            }
+            node = (*node).p_next;
+        }
+        assert!(enabled);
+        g.instance.create_device(g.physical, &extended.info, None).expect("vkCreateDevice with EXT buffer-address features")
+    };
     // SAFETY: nothing of either device is in use.
     unsafe {
         device.destroy_device(None);
+        ext_device.destroy_device(None);
         g.device.destroy_device(None);
         g.instance.destroy_instance(None);
     }
@@ -1618,4 +1650,134 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
         g.instance.destroy_instance(None);
     }
     assert!(slower.is_empty(), "Rust exceeds the 2% paired timing limit: {slower:?}");
+}
+
+/// Final public native facade proof, separate from the graph/runtime migration
+/// probe. Run once per model under exclusive gpu.lock with the external ABI-7
+/// oracle and scratch model/cache paths. It never starts a game or installs.
+#[test]
+#[ignore = "RTX 5070/NVIDIA driver, explicit model/oracle paths, and exclusive gpu.lock required"]
+fn the_native_rust_facade_matches_the_frozen_cpp_api() {
+    let _one = one_at_a_time();
+    let _fallback = ForgetFallBack;
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path required");
+    let g = gpu();
+    let d = &g.device;
+    // SAFETY: the private rig device and each queue survive all drained owners;
+    // run_head and paired_graph_times wait for every submission they make.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for (width, height) in [(640, 360), (960, 540), (1280, 720), (1486, 836), (1708, 960), (1920, 1080), (2228, 1253), (2560, 1440), (3840, 2160)] {
+            for shared in [false, true] {
+                let _shared = SharedActivations::set(shared);
+                for chained in [false, true] {
+                    let baseline = device_local_usage(&g);
+                    let mut reference = open_cpp_network(&g, &model, chained);
+                    let reference_frame = reference.build(width, height).unwrap();
+                    let features = pattern(reference_frame.features_bytes);
+                    let expected = run_head(&g, queue, cmd, &reference_frame, &features, |cmd| d.cmd_execute_commands(cmd, &[reference.graph_commands()]));
+                    let mut native = open_network(&g, &model, chained);
+                    let probe = native.memory_probe();
+                    let frame = native.build(width, height).unwrap();
+                    assert_eq!(frame.chained, u32::from(chained));
+                    for inline in [false, true] {
+                        let head = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                            if inline {
+                                native.record_graph_at(0, HOLD_SLOTS - 1, cmd).unwrap();
+                            } else {
+                                d.cmd_execute_commands(cmd, &[native.graph_commands()]);
+                            }
+                        });
+                        assert!(head == expected, "native facade {width}x{height}, shared={shared}, chained={chained}, inline={inline}");
+                        assert_eq!(native.chain_timeout_count(), 0);
+                    }
+                    let head_before_invalid = frame.head;
+                    assert!(native.build_sizes(&[(width, height), (0, height)]).is_err());
+                    assert_eq!(native.frame().unwrap().head, head_before_invalid);
+                    assert!(native.record_graph_at(0, HOLD_SLOTS, cmd).is_err());
+                    let [cpp_ms, rust_ms] = paired_graph_times(&g, queue, cmd, [reference.graph_commands(), native.graph_commands()]);
+                    assert!(rust_ms <= cpp_ms * 1.02, "native facade {width}x{height}, shared={shared}, chained={chained}: {rust_ms} ms vs C++ {cpp_ms} ms");
+                    eprintln!(
+                        "native facade {width}x{height} shared={shared} chain={chained}: exact; 20 timing pairs, C++ {cpp_ms:.6} ms, Rust {rust_ms:.6} ms"
+                    );
+                    drop(native);
+                    assert_eq!(probe.live_bytes(), 0, "native facade retained tracked GPU allocations");
+                    drop(reference);
+                    assert_eq!(device_local_usage(&g), baseline, "native/oracle pair retained device-local heap");
+                }
+            }
+        }
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}
+
+#[test]
+#[ignore = "RTX 5070/NVIDIA driver, explicit model/oracle paths, and exclusive gpu.lock required"]
+fn rust_boundary_captures_match_the_frozen_cpp_graph() {
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path required");
+    let g = gpu();
+    let d = &g.device;
+    // SAFETY: private device and drained submissions throughout the test.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for (width, height) in [(640, 360), (960, 540)] {
+            let mut expected = std::collections::BTreeMap::new();
+            let baseline = device_local_usage(&g);
+            let mut cpp = open_cpp_network(&g, &model, false);
+            cpp.set_captures(true, false);
+            let frame = cpp.build(width, height).unwrap();
+            let features = pattern(frame.features_bytes);
+            let head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[cpp.graph_commands()]));
+            for c in cpp.captures(0) {
+                expected.insert(c.name.clone(), cpp.capture(0, &c.name).unwrap());
+            }
+            drop(cpp);
+            assert_eq!(device_local_usage(&g), baseline);
+            for shared in [false, true] {
+                for chained in [false, true] {
+                    let _shared = SharedActivations::set(shared);
+                    let mut rust = open_network(&g, &model, chained);
+                    let probe = rust.memory_probe();
+                    rust.set_captures(true, false);
+                    let frame = rust.build(width, height).unwrap();
+                    assert_eq!(frame.chained, u32::from(chained));
+                    let got_head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[rust.graph_commands()]));
+                    assert!(got_head == head, "boundary head {width}x{height}, shared={shared}");
+                    let mut got = std::collections::BTreeMap::new();
+                    for c in rust.captures(0) {
+                        assert!(c.buffer_bytes >= c.bytes);
+                        got.insert(c.name.clone(), rust.capture(0, &c.name).unwrap());
+                    }
+                    assert_eq!(got.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>(), "capture names {width}x{height}");
+                    for (name, bytes) in &expected {
+                        assert!(got[name] == *bytes, "boundary {name} at {width}x{height}, shared={shared}");
+                    }
+                    eprintln!("boundary {width}x{height}, shared={shared}, chained={chained}: {} captures and head exact", got.len());
+                    drop(rust);
+                    assert_eq!(probe.live_bytes(), 0);
+                    assert_eq!(device_local_usage(&g), baseline);
+                }
+            }
+        }
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
 }

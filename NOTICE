@@ -21,3 +21,9 @@ OpenDLSS-NR tree. Native counter scheduling follows its MIT graph/kernel code;
 the per-device runtime and profiling adapter remain AGPL-3.0-or-later.
 
 No NVIDIA software or model weights are included.
+
+The native application facade now uses the Rust network and per-device loader
+tables; the former C++ sources remain uncompiled pending final comparison.
+Boundary-capture scheduling and deferred state publication are adapted from
+OpenDLSS-NR's MIT graph; the application's capture readback/ownership adapter
+remains AGPL-3.0-or-later.

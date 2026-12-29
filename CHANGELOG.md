@@ -1,5 +1,9 @@
 # Neural Forge changelog
 
+Development work (not released): the network now runs through the Rust native
+backend. Final comparison and diagnostic transfer are still in progress; this
+does not record a release or claim open-driver support.
+
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
 first shipped them; their phase is kept as a subheading.

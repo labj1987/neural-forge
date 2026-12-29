@@ -181,3 +181,143 @@ impl ModelFile {
             .collect()
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A scratch model directory under the system's temporary directory, removed at drop.
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(test: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("model-file-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("model")).unwrap();
+        Dir(dir)
+    }
+
+    /// Two stages and three records, as `extract-model` lays them out.
+    fn manifest(stage0: &[u8], stage1: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "network": "full",
+            "totals": { "blockCount": 2 },
+            "stages": [
+                { "id": "s0", "file": "s0.bin", "packedByteLength": stage0.len(), "sha256": sha256_hex(stage0) },
+                { "id": "s1", "file": "s1.bin", "packedByteLength": stage1.len(), "sha256": sha256_hex(stage1).to_lowercase() },
+            ],
+            "tensors": [
+                { "name": "block0.layer0.layer", "block": 0, "layer": 0, "parameter": "layer", "stage": "s0", "stageOffset": 0, "byteLength": 6 },
+                { "name": "block0.layer1.bias", "block": 0, "layer": 1, "parameter": "bias", "stage": "s0", "stageOffset": 6, "byteLength": 2 },
+                { "name": "block1.layer0.blend_scale", "block": 1, "layer": 0, "parameter": "blend_scale", "stage": "s1", "stageOffset": 1, "byteLength": 3 },
+            ],
+        })
+    }
+
+    fn write(dir: &Dir, manifest: &serde_json::Value, stage0: &[u8], stage1: &[u8]) {
+        std::fs::write(dir.0.join("manifest.json"), serde_json::to_string_pretty(manifest).unwrap()).unwrap();
+        std::fs::write(dir.0.join("model/s0.bin"), stage0).unwrap();
+        std::fs::write(dir.0.join("model/s1.bin"), stage1).unwrap();
+    }
+
+    const STAGE0: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8];
+    const STAGE1: &[u8] = &[9, 10, 11, 12];
+
+    fn load_with(test: &str, edit: impl FnOnce(&mut serde_json::Value)) -> Result<ModelFile, String> {
+        let dir = scratch(test);
+        let mut m = manifest(STAGE0, STAGE1);
+        edit(&mut m);
+        write(&dir, &m, STAGE0, STAGE1);
+        ModelFile::load(&dir.0)
+    }
+
+    #[test]
+    fn a_good_directory_keeps_ranges_valid_across_a_move() {
+        let model = load_with("good", |_| {}).unwrap();
+        assert_eq!(model.block_count(), 2);
+        assert_eq!(model.tensor_bytes("block0.layer0.layer").unwrap(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(model.tensor_bytes("block0.layer1.bias").unwrap(), &[7, 8]);
+        assert_eq!(model.tensor_bytes("block1.layer0.blend_scale").unwrap(), &[10, 11, 12]);
+        let moved = std::thread::spawn(move || model).join().unwrap();
+        assert_eq!(moved.tensor_bytes("block0.layer0.layer").unwrap()[5], 6);
+        assert!(moved.tensor_bytes("missing").is_err());
+    }
+
+    #[test]
+    fn the_sha256_is_the_standard_one() {
+        assert_eq!(sha256_hex(b""), "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
+        assert_eq!(sha256_hex(&[b'a'; 64]), "FFE054FE7AE0CB6DC65C3AF9B61D5209F439851DB43D0BA5997337DF154668EB");
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_manifest_is_refused() {
+        let dir = scratch("nomanifest");
+        assert!(ModelFile::load(&dir.0).unwrap_err().starts_with("cannot read "));
+        std::fs::create_dir(dir.0.join("manifest.json")).unwrap();
+        assert!(ModelFile::load(&dir.0).unwrap_err().ends_with("manifest.json (not a file)"));
+        std::fs::remove_dir(dir.0.join("manifest.json")).unwrap();
+        std::fs::write(dir.0.join("manifest.json"), "{\"totals\": tru}").unwrap();
+        assert!(ModelFile::load(&dir.0).unwrap_err().contains("manifest.json: "));
+    }
+
+    #[test]
+    fn a_stage_of_the_wrong_length_or_digest_is_refused() {
+        let dir = scratch("stagecheck");
+        let m = manifest(STAGE0, STAGE1);
+        write(&dir, &m, STAGE0, &STAGE1[..3]);
+        assert!(ModelFile::load(&dir.0).unwrap_err().contains("is 3 bytes, the manifest says 4"));
+        write(&dir, &m, STAGE0, &[9, 10, 11, 13]);
+        assert!(ModelFile::load(&dir.0).unwrap_err().starts_with("stage s1: the SHA-256 of "));
+        write(&dir, &m, STAGE0, STAGE1);
+        std::fs::remove_file(dir.0.join("model/s1.bin")).unwrap();
+        std::fs::create_dir(dir.0.join("model/s1.bin")).unwrap();
+        assert!(ModelFile::load(&dir.0).unwrap_err().ends_with("s1.bin (not a file)"));
+    }
+
+    #[test]
+    fn a_stage_file_outside_the_model_directory_is_refused() {
+        for file in ["../s0.bin", ".s0.bin", "", "a/b"] {
+            let why = load_with("outside", |m| m["stages"][0]["file"] = file.into()).unwrap_err();
+            assert!(why.contains("names an unexpected file"), "{file}: {why}");
+        }
+    }
+
+    /// A change to the good manifest.
+    type Edit = fn(&mut serde_json::Value);
+
+    #[test]
+    fn bad_records_are_refused() {
+        let cases: [(&str, Edit, &str); 11] = [
+            ("toolong", |m| m["tensors"][1]["byteLength"] = (MAX_TENSOR_BYTES + 1).into(), "is longer than any tensor the network has"),
+            // The length that wrapped the C side's padded copy to nothing.
+            ("u32max", |m| m["tensors"][1]["byteLength"] = u32::MAX.into(), "is longer than any tensor the network has"),
+            ("unknownstage", |m| m["tensors"][1]["stage"] = "s9".into(), "is in stage s9, which the manifest does not list"),
+            ("pastend", |m| m["tensors"][1]["byteLength"] = 3.into(), "runs past the end of stage s0 (8 bytes)"),
+            ("offsetwrap", |m| m["tensors"][2]["stageOffset"] = u32::MAX.into(), "runs past the end of stage s1"),
+            ("duptensor", |m| m["tensors"][1]["name"] = "block0.layer0.layer".into(), "lists tensor block0.layer0.layer twice"),
+            ("dupstage", |m| m["stages"][1]["id"] = "s0".into(), "lists stage s0 twice"),
+            ("negative", |m| m["tensors"][0]["stageOffset"] = (-1).into(), "\"stageOffset\" is not a 32-bit unsigned integer"),
+            ("fraction", |m| m["tensors"][0]["byteLength"] = 1.5.into(), "\"byteLength\" is not a 32-bit unsigned integer"),
+            ("missing", |m| drop(m["tensors"][0].as_object_mut().unwrap().remove("layer")), "tensor block0.layer0.layer has no \"layer\""),
+            ("totals", |m| m["totals"]["blockCount"] = "2".into(), "\"blockCount\" is not a 32-bit unsigned integer"),
+        ];
+        for (test, edit, expected) in cases {
+            let why = load_with(test, edit).err().unwrap_or_else(|| panic!("{test}: loaded"));
+            assert!(why.contains(expected), "{test}: {why}");
+        }
+    }
+    #[test]
+    fn an_empty_record_at_the_end_of_a_stage_loads() {
+        let model = load_with("emptyend", |m| {
+            m["tensors"][1]["stageOffset"] = 8.into();
+            m["tensors"][1]["byteLength"] = 0.into();
+        })
+        .unwrap();
+        assert!(model.tensor_bytes("block0.layer1.bias").unwrap().is_empty());
+    }
+}

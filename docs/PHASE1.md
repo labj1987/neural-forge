@@ -36,7 +36,8 @@ External `nvngx_dlssnr.dll`, other NVIDIA DLL names, exported NGX functions,
 
 ## Installation
 
-Build with `bash build-appimage.sh` (after `cargo xtask fetch-native-tools` once). The
+Build with `bash build-appimage.sh`; committed shaders and Rust-generated PTX
+need no C++ compiler or native-tool fetch. The
 AppImage launches the GUI directly and, each time it starts, installs its layer into persistent
 user storage, since Steam games launched later cannot see inside an AppImage mount. It installs from
 `APPDIR` only when the running GUI is inside it: the installed GUI started from another AppImage

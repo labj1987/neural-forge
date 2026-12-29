@@ -1062,6 +1062,7 @@ impl Loader {
             );
         }
         let dir = network_dir(running);
+        let cache = crate::dump::captures_dir().with_file_name("cache").join("network");
         let open = nn::OpenInfo {
             gipa: setup.gipa,
             instance: setup.instance,
@@ -1071,6 +1072,7 @@ impl Loader {
             queue_index: setup.index,
             frame_family: setup.frame_family,
             model_dir: &dir,
+            cache_dir: &cache,
             chain: chain_wanted() && chain,
             // On a shared queue the network's work runs behind the application's own there, which may wait on the
             // application (a pause, a loading screen): a longer bound before the network is given up for good.

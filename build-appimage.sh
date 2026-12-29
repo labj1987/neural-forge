@@ -26,13 +26,13 @@ APPDIR="$BUILD_DIR/AppDir"
 # ── Build dependencies ────────────────────────────────────────────────
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]]; then SUDO="sudo"; fi
-# Every tool the build runs (here, in cargo xtask fetch-native-tools and the crates' build scripts), so a missing
+# Every tool the build runs (here and in the crates' build scripts), so a missing
 # one is installed before the long release build, not found after it.
 missing_deps() {
     local tool
     # x86_64-w64-mingw32-gcc: the NGX wrapper's linker (cargo xtask build-ngx-wrapper); its package also brings the
     # mingw-w64 runtime notices copied into the AppImage below.
-    for tool in g++ curl patch pkg-config desktop-file-validate zsyncmake x86_64-w64-mingw32-gcc; do
+    for tool in curl pkg-config desktop-file-validate zsyncmake x86_64-w64-mingw32-gcc; do
         command -v "$tool" >/dev/null 2>&1 || { echo "$tool"; return 0; }
     done
     # The GUI's toolkit (GPUI) links libxcb, libxkbcommon and libxkbcommon-x11, and one of its crates probes
@@ -43,13 +43,13 @@ missing_deps() {
 if [ "${1:-}" = "--self-test" ]; then
     stubs="$(mktemp -d)"
     trap 'rm -rf "$stubs"' EXIT
-    for tool in g++ curl patch pkg-config desktop-file-validate zsyncmake; do
+    for tool in curl pkg-config desktop-file-validate zsyncmake; do
         printf '#!/bin/sh\nexit 0\n' > "$stubs/$tool"
         chmod +x "$stubs/$tool"
     done
     got="$(PATH="$stubs" missing_deps)" || { echo "self-test: nothing reported missing without the mingw-w64 linker"; exit 1; }
     [ "$got" = "x86_64-w64-mingw32-gcc" ] || { echo "self-test: reported $got missing, not the mingw-w64 linker"; exit 1; }
-    cp "$stubs/g++" "$stubs/x86_64-w64-mingw32-gcc"
+    cp "$stubs/curl" "$stubs/x86_64-w64-mingw32-gcc"
     if got="$(PATH="$stubs" missing_deps)"; then echo "self-test: $got reported missing with every tool present"; exit 1; fi
     echo "build-appimage.sh self-test: ok"
     exit 0
@@ -61,11 +61,10 @@ if missing="$(missing_deps)"; then
     # for that repo and still refreshes everything else; only `apt-get install`
     # failing on a package we actually need should be fatal.
     $SUDO apt-get update -qq || true
-    # g++ brings the static libstdc++ that crates/native links; curl and patch are what cargo xtask fetch-native-tools
-    # runs; the -dev packages are the GUI toolkit's.
+    # curl fetches rustup and packaging tools; the -dev packages are the GUI toolkit's.
     # gcc-mingw-w64-x86-64 links the NGX wrapper (a Windows DLL) and brings mingw-w64-common and gcc-mingw-w64-base,
     # whose copyright files ship as its runtime notices.
-    $SUDO apt-get install -y -qq g++ curl patch pkg-config desktop-file-utils zsync \
+    $SUDO apt-get install -y -qq curl pkg-config desktop-file-utils zsync \
         libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev gcc-mingw-w64-x86-64
     if missing="$(missing_deps)"; then
         echo "error: $missing is still missing after installing the build dependencies" >&2
@@ -85,9 +84,8 @@ rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1 || rustup toolchain inst
 # The NGX wrapper's target: an explicit `toolchain install` does not read rust-toolchain.toml's `targets`, and a
 # toolchain installed before has only what it was installed with. Nothing is fetched when it is there.
 rustup target add --toolchain "$TOOLCHAIN" x86_64-pc-windows-gnu
-# The pinned glslang, Vulkan-Headers and volk that crates/native builds with (SHA-256-checked,
-# skipped when already in tools/native/).
-cargo xtask fetch-native-tools
+# Shaders are committed SPIR-V; Rust generates PTX. Packaging needs no native
+# shader compiler, volk or Vulkan headers and fetches none of them.
 # ── Release build ─────────────────────────────────────────────────────
 echo "==> cargo build --release (protocol/layer/native/gui/cli)"
 cargo build --release --locked --workspace --exclude xtask
@@ -124,19 +122,19 @@ cp data/io.github.labj1987.NeuralForge.appdata.xml       "$APPDIR/usr/share/meta
 
 # Licence notices that must ship with any build: this project's own AGPL text, the GPL-3.0 text
 # and RenoDX MIT notice for the OptiScaler-derived shader lineage (third_party/optiscaler), the
-# network's MIT licence, notice and origin from OpenDLSS-NR (third_party/opendlss-nr) and the layer
+# Rust network's MIT licence, notice and origin from OpenDLSS-NR (crates/network and crates/ptx) and the layer
 # framework's Apache-2.0 licence and origin (third_party/vk-layer-for-rust), both without their
 # source, the statically linked crates' listing (regenerated here so it cannot drift from
-# Cargo.lock), and the full licence and notice texts of every linked crate and of the network, volk
-# and the Vulkan-Headers compiled into the layer, collected from their sources.
+# Cargo.lock), and the full licence and notice texts of every linked crate and incorporated network work.
 DOCDIR="$APPDIR/usr/share/doc/$NAME"
 mkdir -p "$DOCDIR"
 cargo xtask gen-third-party-crates
 cargo xtask gen-third-party-crates --licences "$DOCDIR/THIRD_PARTY_LICENSES.txt"
 cp LICENSE ATTRIBUTION.md THIRD_PARTY_CRATES.md "$DOCDIR/"
-mkdir -p "$DOCDIR/third_party/opendlss-nr" "$DOCDIR/third_party/vk-layer-for-rust"
+mkdir -p "$DOCDIR/network" "$DOCDIR/ptx" "$DOCDIR/third_party/vk-layer-for-rust"
 cp -r third_party/optiscaler "$DOCDIR/third_party/"
-cp third_party/opendlss-nr/{LICENSE,NOTICE,UPSTREAM.md} "$DOCDIR/third_party/opendlss-nr/"
+cp crates/network/{LICENSE,LICENSE-MIT,NOTICE,UPSTREAM.md} "$DOCDIR/network/"
+cp crates/ptx/{LICENSE,NOTICE,UPSTREAM.md} "$DOCDIR/ptx/"
 cp third_party/vk-layer-for-rust/{LICENSE,UPSTREAM.md} "$DOCDIR/third_party/vk-layer-for-rust/"
 # The NGX wrapper links the mingw-w64 runtime and libgcc (GCC Runtime Library Exception) statically: their
 # notices from the build machine's packages.

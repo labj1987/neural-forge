@@ -3949,7 +3949,6 @@ name = "neural-forge-native"
 version = "4.7.1"
 dependencies = [
  "ash",
- "cc",
  "libloading",
  "neural-forge-network",
  "neural-forge-protocol",

@@ -26,6 +26,7 @@ pub struct Runtime {
     chain_requested: bool,
     fake_timeouts: u32,
     fake_warm_up: bool,
+    captures: (bool, bool),
 }
 impl Runtime {
     /// # Safety
@@ -34,7 +35,15 @@ impl Runtime {
     pub unsafe fn open(ctx: &Arc<Context>, model: &Path, cache: &Path, chain: bool) -> Result<Self, String> {
         // SAFETY: the caller retains the context and drains work on every exit.
         let weights = unsafe { Weights::load(ctx, model, cache) }?;
-        Ok(Self { graph: None, weights, ctx: ctx.clone(), chain_requested: chain && !FELL_BACK.load(Ordering::Acquire), fake_timeouts: 0, fake_warm_up: false })
+        Ok(Self {
+            graph: None,
+            weights,
+            ctx: ctx.clone(),
+            chain_requested: chain && !FELL_BACK.load(Ordering::Acquire),
+            fake_timeouts: 0,
+            fake_warm_up: false,
+            captures: (false, false),
+        })
     }
     /// The built graph, if any. Its returned recordings inherit open's lifetime
     /// and completion obligations; they may never overlap another execution.
@@ -47,6 +56,12 @@ impl Runtime {
     pub fn stalled(&self) -> bool {
         self.ctx.stalled()
     }
+    pub fn weight_bytes(&self) -> (u64, u64) {
+        self.weights.weight_bytes()
+    }
+    pub fn set_captures(&mut self, boundaries: bool, intermediates: bool) {
+        self.captures = (boundaries, intermediates);
+    }
     /// # Safety
     /// Nothing recorded with the previous build may still be pending, including
     /// inline recordings in the application's command buffers.
@@ -55,6 +70,9 @@ impl Runtime {
             return Err("the network's queue stalled earlier; it takes no more work".into());
         }
         validate_sizes(sizes)?;
+        if self.captures.1 {
+            return Err("unfused intermediate diagnostic recording has not been transferred to Rust".into());
+        }
         // SAFETY: the caller drained every prior graph execution before build.
         if unsafe { self.chain_timeouts() }.0 != 0 {
             if self.chain_requested {
@@ -70,7 +88,7 @@ impl Runtime {
         let chained = self.chain_requested;
         // SAFETY: old recordings were drained and released, weights are on this
         // exact context, and new_sizes completes every warm-up before return.
-        let mut graph = unsafe { Graph::new_sizes_with_options(&self.ctx, self.weights.clone(), sizes, shared, chained) };
+        let mut graph = unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, chained, self.captures.0) };
         // Native watchdog tests inject a completed warm-up's status, never a
         // real GPU hang. Consume the injection only after a successful warm-up.
         if graph.is_ok() && self.fake_warm_up {
@@ -85,7 +103,7 @@ impl Runtime {
                 FELL_BACK.store(true, Ordering::Release);
                 self.chain_requested = false;
                 self.fake_timeouts = 0;
-                unsafe { Graph::new_sizes_with_options(&self.ctx, self.weights.clone(), sizes, shared, false) }?
+                unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, false, self.captures.0) }?
             }
             other => other?,
         };
