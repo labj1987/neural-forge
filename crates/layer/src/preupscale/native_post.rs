@@ -46,13 +46,15 @@ const COMPOSITE_SPV: &[u8] = include_bytes!("../../shaders/native_post_composite
 const FEEDBACK_SPV: &[u8] = include_bytes!("../../shaders/native_post_feedback.spv");
 const HUD_SPV: &[u8] = include_bytes!("../../shaders/native_post_hud.spv");
 const HDR_SPV: &[u8] = include_bytes!("../../shaders/native_post_hdr.spv");
+const SUMMARY_SPV: &[u8] = include_bytes!("../../shaders/native_post_summary.spv");
 
 /// The model server's smallest frame (`ngx::MIN_FEATURE_DIM`): smaller ones are echoed.
 const MIN_DIM: u32 = 64;
 
 /// The descriptor sets: each pass's preprocess and composite (2k, 2k + 1), then pass feedback's from the
 /// frame and from the scratch.
-const SETS: usize = 2 * neural_forge_protocol::MAX_PASSES + 2;
+const SETS: usize = 2 * neural_forge_protocol::MAX_PASSES + 3;
+const SUMMARY_SET: usize = SETS - 1;
 
 /// The set layout's bindings (the shaders': 0 input, 1 features or head, 2 answer, 3 the pass's history,
 /// 4 the reprojected history, 5 the frame's proxy, 6 the previous frame's, 7 the optical flow, 8 the look-up
@@ -224,7 +226,9 @@ impl PostServer {
             let off = match super::offload::take_for_finished(game_device) {
                 Some(Ok(off)) => {
                     crate::log!("[offload] {}", off.plan);
-                    crate::log!("[offload] the present shows each frame's answer one frame later: the game's GPU renders the next frame while the other GPU runs this one");
+                    crate::log!(
+                        "[offload] the present shows each frame's answer one frame later: the game's GPU renders the next frame while the other GPU runs this one"
+                    );
                     crate::logging::flush();
                     off
                 }
@@ -535,6 +539,11 @@ struct Gpu {
     /// The HDR10 conversion's pipeline and its one set (`native_post_hdr.comp`), built the first time an HDR10
     /// frame comes (`None` inside after a failed build: HDR10 frames are echoed then, logged once).
     hdr: Option<Option<HdrConvert>>,
+    summary_pipeline: Option<vk::Pipeline>,
+    timer: Option<crate::gpu_timer::GpuTimer>,
+    gpu_ms: f32,
+    white: Option<f32>,
+    resident_reply: Option<(ShmView, Slot, u32, u32, u32)>,
     command_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -674,6 +683,12 @@ impl SlotBuffers {
         unsafe {
             self.proxy.destroy(device);
             self.answer.destroy(device);
+            if let Some(summary) = self.summary {
+                summary.destroy(device);
+            }
+            if let Some(previous) = self.summary_previous {
+                previous.destroy(device);
+            }
             if let Some(s) = self.sdr {
                 s.destroy(device);
             }
@@ -712,6 +727,10 @@ struct SlotBuffers {
     height: u32,
     proxy: HostBuffer,
     answer: HostBuffer,
+    /// Reduced HUD/meter statistics, never a host-visible frame.
+    summary: Option<HostBuffer>,
+    summary_previous: Option<OwnBuffer>,
+    summary_valid: bool,
     /// An HDR10 frame's SDR picture (`native_post_hdr.comp`'s output, host-visible for the thumbnail), which every
     /// pass reads in place of the proxy; made on the first HDR10 frame, freed on the next frame that is not one.
     sdr: Option<HostBuffer>,
@@ -812,7 +831,7 @@ impl Gpu {
             step(10)?;
             g.gpu.fence = device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
         }
-        let motion = post_history::motion();
+        let motion = if setup.amd { Motion::None } else { post_history::motion() };
         g.gpu.motion = motion;
         g.gpu.reject = post_history::reject();
         g.gpu.flow = if motion == Motion::Flow { FlowState::Pending } else { FlowState::Off };
@@ -850,6 +869,11 @@ impl Gpu {
             lut: None,
             hud: None,
             hdr: None,
+            summary_pipeline: None,
+            timer: None,
+            gpu_ms: 0.,
+            white: None,
+            resident_reply: None,
             command_pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -883,6 +907,12 @@ impl Gpu {
         }
         // SAFETY: forwarded.
         unsafe {
+            if let Some(pipeline) = self.summary_pipeline.take() {
+                device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(timer) = self.timer.take() {
+                timer.destroy(device);
+            }
             if let Some(e) = self.export.take() {
                 device.destroy_semaphore(e.done, None);
             }
@@ -1079,6 +1109,7 @@ fn process(
 ) {
     let hdr = view.header();
     let t = Instant::now();
+    let cpu = thread_cpu_time();
     let width = hdr.width_slot(slot).load(Ordering::Relaxed);
     let height = hdr.height_slot(slot).load(Ordering::Relaxed);
     let format = hdr.proxy_format_slot(slot).load(Ordering::Relaxed);
@@ -1113,6 +1144,7 @@ fn process(
     let standin = gpu.standin.is_some();
     // The build the frame ran with (the stand-in has none: 1).
     let mut generation = 1;
+    let mut ran_network = None;
     let evaluated = if standin {
         // The stand-in on another GPU (`NEURAL_FORGE_OFFLOAD_STANDIN`): the frame copied in and back out there. An HDR10
         // frame's copy would be its raw words, no SDR answer: echoed below as on any failure.
@@ -1136,8 +1168,10 @@ fn process(
             // was waited for (`evaluate` waits for each) and the other path is kept off by the claim.
             let ok = loader.ready(width, height, hdr.network_choice()).is_some_and(|built| {
                 generation = built.generation;
+                ran_network = Some(built.network);
                 // The frame's submission is published for this request (`Gpu::export`).
                 gpu.publish_for = Some((slot.index(), seq, width, height));
+                gpu.resident_reply = crate::resident_frame::active(device.handle()).then_some((view, slot, seq, width, height));
                 // SAFETY: the regions are mapped for the process's life; this thread owns the slot's request now.
                 unsafe {
                     evaluate(
@@ -1170,6 +1204,7 @@ fn process(
             ok
         }
     };
+    loader.note_post_result(ran_network.filter(|_| evaluated));
     if evaluated && hdr.settings_group.load(Ordering::Relaxed) != neural_forge_protocol::enums::settings_group::AFTER {
         // For the Status tab: this frame used the After DLSS group.
         hdr.settings_group.store(neural_forge_protocol::enums::settings_group::AFTER, Ordering::Relaxed);
@@ -1205,7 +1240,7 @@ fn process(
         return;
     }
     let (proxy, answer) = view.regions(slot);
-    if !evaluated && bytes > 0 {
+    if !evaluated && bytes > 0 && !crate::resident_frame::active(device.handle()) {
         // Fail open, as the model server does: the frame itself comes back. For an HDR10 frame these are its raw
         // words, no SDR answer: the layer composes only an answer `seq_eval` names (`ShmClient::answer_evaluated`).
         // SAFETY: both regions hold at least `bytes` (`frame_dims_valid` bounds the frame by the region size).
@@ -1222,7 +1257,16 @@ fn process(
         let ms = |v: f32| v.to_bits();
         hdr.server_upload_ms_bits.store(ms(0.0), Ordering::Relaxed);
         hdr.server_eval_ms_bits.store(ms(t.elapsed().as_secs_f32() * 1000.0), Ordering::Relaxed);
+        hdr.server_gpu_ms_bits.store(ms(gpu.gpu_ms), Ordering::Relaxed);
+        hdr.server_cpu_ms_bits.store(ms(thread_cpu_time().saturating_sub(cpu).as_secs_f32() * 1000.0), Ordering::Relaxed);
         hdr.server_readback_ms_bits.store(ms(0.0), Ordering::Relaxed);
+        if crate::resident_frame::active(device.handle()) && (*frames).is_multiple_of(8) {
+            if let Some(white) = gpu.white {
+                let prev = f32::from_bits(hdr.layer_measured_white_bits.load(Ordering::Relaxed));
+                let next = if prev.is_finite() && prev > 1e-4 { prev + (white - prev) * 0.3 } else { white };
+                hdr.layer_measured_white_bits.store(next.to_bits(), Ordering::Relaxed);
+            }
+        }
     }
     if slot == Slot::Primary {
         if evaluated {
@@ -1235,6 +1279,16 @@ fn process(
     hdr.seq_resp_slot(slot).store(seq, Ordering::Release);
     *frames += 1;
     neural_forge_protocol::store64(&hdr.server_frames_lo, &hdr.server_frames_hi, *frames);
+}
+
+fn thread_cpu_time() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid output; this clock measures only the current worker thread.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0 {
+        Duration::new(t.tv_sec.max(0) as u64, t.tv_nsec.max(0) as u32)
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// Puts `lut` in [`Gpu::lut`] when it is another table than the one there (a new buffer for another size: the
@@ -1279,6 +1333,129 @@ fn applied_lut<'a>(uploaded: Option<&'a PostLut>, now: Option<&Arc<super::colour
     uploaded.filter(|g| g.lut.generation == now.generation).map(|g| &*g.lut)
 }
 
+/// Setup only, with the previous recording retired. These resources and sets
+/// are reused by every frame of this extent.
+unsafe fn prepare_summary(
+    device: &ash::Device,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    gpu: &mut Gpu,
+    slot: usize,
+    width: u32,
+    height: u32,
+) -> Option<()> {
+    let tiles = super::scene_cut::samples(width, height);
+    let words = tiles as usize + 4097;
+    if gpu.summary_pipeline.is_none() {
+        gpu.summary_pipeline = super::hdr::compute_pipeline(device, gpu.layouts[0], SUMMARY_SPV);
+    }
+    gpu.summary_pipeline?;
+    let b = gpu.slots[slot].as_mut()?;
+    if b.summary.is_none() {
+        b.summary = super::own_host_buffer_with(
+            device,
+            instance,
+            physical,
+            words as u64 * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+        );
+    }
+    if b.summary_previous.is_none() {
+        b.summary_previous = unsafe {
+            OwnBuffer::new(device, instance, physical, u64::from(tiles) * 4, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+        };
+    }
+    let summary = b.summary.as_ref()?;
+    let infos = [
+        [vk::DescriptorBufferInfo::default().buffer(b.frame()).range(vk::WHOLE_SIZE)],
+        [vk::DescriptorBufferInfo::default().buffer(summary.buffer).range(vk::WHOLE_SIZE)],
+        [vk::DescriptorBufferInfo::default().buffer(b.summary_previous.as_ref()?.buffer).range(vk::WHOLE_SIZE)],
+    ];
+    let writes = [0, 1, 2].map(|i| {
+        vk::WriteDescriptorSet::default()
+            .dst_set(gpu.sets[SUMMARY_SET])
+            .dst_binding(i as u32)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&infos[i])
+    });
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    Some(())
+}
+
+unsafe fn record_summary(device: &ash::Device, gpu: &Gpu, slot: usize, cmd: vk::CommandBuffer, width: u32, height: u32, bgra: bool) {
+    let tiles = super::scene_cut::samples(width, height);
+    let b = gpu.slots[slot].as_ref().unwrap();
+    let summary = b.summary.as_ref().unwrap();
+    let previous = b.summary_previous.as_ref().unwrap();
+    let push = [width, height, u32::from(bgra), tiles, 0, u32::from(b.summary_valid)];
+    unsafe {
+        if !b.summary_valid {
+            device.cmd_fill_buffer(cmd, previous.buffer, 0, vk::WHOLE_SIZE, 0);
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                &[],
+                &[],
+            );
+        }
+        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.summary_pipeline.unwrap());
+        device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layouts[0], 0, &[gpu.sets[SUMMARY_SET]], &[]);
+        device.cmd_push_constants(cmd, gpu.layouts[0], vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(push.as_ptr().cast(), 24));
+        device.cmd_dispatch(cmd, tiles.max(4096).div_ceil(64), 1, 1);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)],
+            &[],
+            &[],
+        );
+        let push = [width, height, u32::from(bgra), tiles, 1, u32::from(b.summary_valid)];
+        device.cmd_push_constants(cmd, gpu.layouts[0], vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(push.as_ptr().cast(), 24));
+        device.cmd_dispatch(cmd, 1, 1, 1);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_READ)],
+            &[],
+            &[],
+        );
+        device.cmd_copy_buffer(cmd, summary.buffer, previous.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: u64::from(tiles) * 4 }]);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)],
+            &[],
+            &[],
+        );
+    }
+}
+
+unsafe fn read_summary(gpu: &Gpu, slot: usize, width: u32, height: u32) -> (Vec<u8>, Option<f32>) {
+    let tiles = super::scene_cut::samples(width, height) as usize;
+    let summary = gpu.slots[slot].as_ref().unwrap().summary.as_ref().unwrap();
+    // SAFETY: the summary's coherent write was waited for; it contains exactly
+    // these words. This reads no frame or neural tensor allocation.
+    let data = unsafe { std::slice::from_raw_parts(summary.ptr.cast::<u32>(), tiles + 4097) };
+    let thumb = data[..tiles].iter().map(|&v| v as u8).collect();
+    let mut peaks: Vec<f32> = data[tiles..tiles + 4096].iter().map(|&v| f32::from_bits(v)).collect();
+    let top = peaks.iter().copied().fold(0., f32::max);
+    let lit = peaks.iter().filter(|&&p| p > top * 0.1).count();
+    peaks.sort_by(f32::total_cmp);
+    let white = peaks[(peaks.len() - 1) * 9 / 10];
+    (thumb, (width >= 64 && height >= 64 && top > 1e-6 && lit * 5 >= peaks.len() && white > 1e-4).then_some(white))
+}
+
 /// One frame through the network, once per entry of `passes` (each pass's settings, at least one). `false`
 /// (and the caller echoes) on anything short of a written answer. `regions` are the slot's proxy and answer
 /// regions and their size; `loader` (`None` in tests) is told about counter-chain timeouts.
@@ -1318,7 +1495,13 @@ unsafe fn evaluate(
     let s = slot.index();
     let bytes = u64::from(width) * u64::from(height) * 4;
     let (proxy_region, answer_region, capacity) = regions;
-    if gpu.slots[s].as_ref().is_none_or(|b| (b.width, b.height) != (width, height)) {
+    if gpu.timer.is_none() {
+        gpu.timer = crate::gpu_timer::GpuTimer::new(device, instance, physical, gpu.setup.family);
+    }
+    let resident = crate::resident_frame::active(device.handle());
+    gpu.gpu_ms = 0.;
+    gpu.white = None;
+    if gpu.slots[s].as_ref().is_none_or(|b| (b.width, b.height) != (width, height) || b.proxy.resident.is_some() != resident) {
         if let Some(old) = gpu.slots[s].take() {
             // SAFETY: nothing pending (every request waits for its own work).
             unsafe { old.destroy(device, gpu.flow.device()) };
@@ -1326,7 +1509,7 @@ unsafe fn evaluate(
         }
         // SAFETY: the regions are mapped for the process's life with room for `bytes`.
         let buffers = unsafe {
-            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
             (
                 region_buffer(device, instance, physical, import, proxy_region, capacity, bytes, storage),
                 region_buffer(device, instance, physical, import, answer_region, capacity, bytes, storage),
@@ -1344,7 +1527,19 @@ unsafe fn evaluate(
                 return false;
             }
         };
-        gpu.slots[s] = Some(SlotBuffers { width, height, proxy, answer, sdr: None, scratch: None, hist: None, hud: None });
+        gpu.slots[s] = Some(SlotBuffers {
+            width,
+            height,
+            proxy,
+            answer,
+            summary: None,
+            summary_previous: None,
+            summary_valid: false,
+            sdr: None,
+            scratch: None,
+            hist: None,
+            hud: None,
+        });
     }
     // An HDR10 frame's SDR picture: made on the first one, freed on a frame that is not one (the sets name it).
     if pq10.is_some() != gpu.slots[s].as_ref().is_some_and(|b| b.sdr.is_some()) {
@@ -1354,7 +1549,7 @@ unsafe fn evaluate(
                 Some(old) => unsafe { old.destroy(device) },
                 None => {
                     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
-                    let Some(sdr) = super::own_host_buffer_with(device, instance, physical, bytes, usage) else { return false };
+                    let Some(sdr) = super::own_buffer_with(device, instance, physical, bytes, usage, !resident) else { return false };
                     b.sdr = Some(sdr);
                 }
             }
@@ -1371,13 +1566,18 @@ unsafe fn evaluate(
     }
     if let Some(p) = pq10 {
         // SAFETY: the proxy region holds the frame; nothing of `gpu`'s is pending (contract).
-        if !unsafe { convert_hdr10(device, gpu, s, proxy_region, width, height, p) } {
+        let ok = if resident {
+            unsafe { prepare_hdr10(device, gpu, s, width, height, p) }.is_some()
+        } else {
+            unsafe { convert_hdr10(device, gpu, s, proxy_region, width, height, p) }
+        };
+        if !ok {
             return false;
         }
     }
     let more = passes.len() > 1;
     if more && gpu.slots[s].as_ref().is_some_and(|b| b.scratch.is_none()) {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
         // SAFETY: `device` is live.
         let Some(scratch) = (unsafe { OwnBuffer::new(device, instance, physical, bytes, usage) }) else { return false };
         if let Some(b) = gpu.slots[s].as_mut() {
@@ -1426,9 +1626,16 @@ unsafe fn evaluate(
     let frame_ptr: *const u8 = gpu.slots[s].as_ref().and_then(|b| b.sdr.as_ref()).map_or(proxy_region.cast_const(), |sdr| sdr.ptr.cast_const());
     // SAFETY: either holds the frame's `bytes`: the proxy region was written before the request was posted, the
     // picture by the conversion, which completed.
-    let thumb = (detect || history).then(|| post_history::thumbnail(unsafe { std::slice::from_raw_parts(frame_ptr, bytes as usize) }, width, height));
+    let thumb = if resident {
+        if unsafe { prepare_summary(device, instance, physical, gpu, s, width, height) }.is_none() {
+            return false;
+        }
+        None
+    } else {
+        (detect || history).then(|| post_history::thumbnail(unsafe { std::slice::from_raw_parts(frame_ptr, bytes as usize) }, width, height))
+    };
     let hud_moving = match gpu.slots[s].as_mut().and_then(|b| b.hud.as_mut()) {
-        Some(h) if detect => {
+        Some(h) if detect && !resident => {
             let thumb = thumb.as_ref().expect("made for the detection");
             // The previous proxy is the history's while it keeps one, else the HUD's own: a switch has none yet.
             let moving = h.from_history == history && h.thumb.as_deref().is_some_and(|last| Hud::moving(last, thumb));
@@ -1551,7 +1758,7 @@ unsafe fn evaluate(
         }
         if scratch.is_some() {
             // Pass feedback: from the frame (pass 2) and from the scratch in place (after), into the scratch.
-            let (from_frame, from_scratch) = (gpu.sets[SETS - 2], gpu.sets[SETS - 1]);
+            let (from_frame, from_scratch) = (gpu.sets[SETS - 3], gpu.sets[SETS - 2]);
             writes.extend([w(from_frame, 0, &proxy_i), w(from_frame, 1, &ans_i), w(from_frame, 2, &scratch_i)]);
             writes.extend([w(from_scratch, 0, &scratch_i), w(from_scratch, 1, &ans_i), w(from_scratch, 2, &scratch_i)]);
         }
@@ -1575,7 +1782,15 @@ unsafe fn evaluate(
         (Some(h), Some(pipe)) => {
             let info = |buffer| [vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE }];
             let previous = hist.map_or(h.previous.buffer, |x| x.previous.buffer);
-            let infos = [info(b.frame()), info(previous), info(h.confidence.buffer), info(h.scale.buffer), info(h.regions.buffer), info(h.near.buffer)];
+            let infos = [
+                info(b.frame()),
+                info(previous),
+                info(h.confidence.buffer),
+                info(h.scale.buffer),
+                info(h.regions.buffer),
+                info(h.near.buffer),
+                info(b.summary.as_ref().map_or(h.near.buffer, |s| s.buffer)),
+            ];
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
                 .enumerate()
@@ -1587,7 +1802,7 @@ unsafe fn evaluate(
             unsafe { device.update_descriptor_sets(&writes, &[]) };
             let push = HudPush {
                 dims: [width, height, 0, hud.regions.len() as u32],
-                flags: [u32::from(hud.detect), u32::from(bgra), 0, 0],
+                flags: [u32::from(hud.detect), u32::from(bgra), u32::from(resident), super::scene_cut::samples(width, height) + 4096],
                 detect: [Hud::STILL, Hud::SHARP, Hud::RISE, Hud::FALL],
                 shape: [Hud::THRESHOLD, 0.0, Hud::region_feather(height), 0.0],
             };
@@ -1635,6 +1850,21 @@ unsafe fn evaluate(
                 &[],
                 &[],
             );
+            if let Some(timer) = &gpu.timer {
+                timer.record_start(device, cmd);
+            }
+            if resident {
+                if let Some(p) = pq10 {
+                    let push = HdrConvertPush {
+                        size: [width, height],
+                        b_low: u32::from(p.b_low),
+                        reference_nits: p.transfer.reference_nits(),
+                        transfer: p.transfer.code(),
+                    };
+                    record_hdr10(device, gpu.hdr.as_ref().and_then(Option::as_ref).unwrap(), cmd, push);
+                }
+                record_summary(device, gpu, s, cmd, width, height, bgra);
+            }
             if let Some((layout, pipeline, set, push, fresh, confidence, _)) = hud_rec {
                 // The HUD's scale of the edit, before every pass (the preprocess and the last composite read it).
                 if fresh {
@@ -1662,7 +1892,7 @@ unsafe fn evaluate(
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
                 let groups = (width.div_ceil(8), height.div_ceil(8));
-                if hud_moving {
+                if hud_moving || (resident && detect) {
                     device.cmd_push_constants(
                         cmd,
                         layout,
@@ -1726,7 +1956,9 @@ unsafe fn evaluate(
             }
             for (k, c) in passes.iter().enumerate() {
                 let (pre, post) = push(c, decision.passes[k]);
-                let post = post.with_colour(super::colour::PassColour::of(colour, k, k + 1 == runs, lut, true), hud_rec.is_some() && k + 1 == runs);
+                let mut post = post.with_colour(super::colour::PassColour::of(colour, k, k + 1 == runs, lut, true), hud_rec.is_some() && k + 1 == runs);
+                let amd = loader.is_some_and(|l| l.setup().amd);
+                post.frame[0] = u32::from(amd);
                 // Every pass after the first reads the previous one's answer: copied into `scratch`, after the
                 // composite wrote it and before this pass's shaders read it (and the next composite rewrites it).
                 if k > 0 {
@@ -1753,7 +1985,7 @@ unsafe fn evaluate(
                                 vk::PipelineBindPoint::COMPUTE,
                                 layout,
                                 0,
-                                &[if k == 1 { gpu.sets[SETS - 2] } else { gpu.sets[SETS - 1] }],
+                                &[if k == 1 { gpu.sets[SETS - 3] } else { gpu.sets[SETS - 2] }],
                                 &[],
                             );
                             device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 8));
@@ -1799,35 +2031,43 @@ unsafe fn evaluate(
                     }
                 }
                 let (pre_set, post_set) = (gpu.sets[2 * k], gpu.sets[2 * k + 1]);
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.pipelines[0]);
-                device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layouts[0], 0, &[pre_set], &[]);
-                device.cmd_push_constants(
-                    cmd,
-                    gpu.layouts[0],
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    std::slice::from_raw_parts(std::ptr::from_ref(&pre).cast::<u8>(), std::mem::size_of::<PreprocessPush>()),
-                );
-                device.cmd_dispatch(cmd, f.field_width.div_ceil(8), f.field_height.div_ceil(8), 1);
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
-                    &[],
-                    &[],
-                );
-                device.cmd_execute_commands(cmd, &[built.graph_own]);
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
-                    &[],
-                    &[],
-                );
+                if amd {
+                    let input = if k == 0 { b.frame() } else { scratch.ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)? };
+                    loader.ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?.record_amd_post(cmd, input, bgra, c).map_err(|why| {
+                        crate::log!("[native] AMD finished frame refused: {why}");
+                        vk::Result::ERROR_INITIALIZATION_FAILED
+                    })?;
+                } else {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.pipelines[0]);
+                    device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layouts[0], 0, &[pre_set], &[]);
+                    device.cmd_push_constants(
+                        cmd,
+                        gpu.layouts[0],
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        std::slice::from_raw_parts(std::ptr::from_ref(&pre).cast::<u8>(), std::mem::size_of::<PreprocessPush>()),
+                    );
+                    device.cmd_dispatch(cmd, f.field_width.div_ceil(8), f.field_height.div_ceil(8), 1);
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
+                        &[],
+                        &[],
+                    );
+                    device.cmd_execute_commands(cmd, &[built.graph_own]);
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ),
+                        &[],
+                        &[],
+                    );
+                }
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.pipelines[1]);
                 device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layouts[1], 0, &[post_set], &[]);
                 device.cmd_push_constants(
@@ -1877,10 +2117,17 @@ unsafe fn evaluate(
                 &[],
                 &[],
             );
+            if let Some(timer) = &gpu.timer {
+                timer.record_end(device, cmd);
+            }
             device.end_command_buffer(cmd)
         })()
     };
     if recorded.is_err() {
+        // No submit: release the recording before the loader can rebuild its resources.
+        unsafe {
+            let _ = device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty());
+        }
         return false;
     }
     // The flow's two submits before the frame's: the proxy into the session, then the flow.
@@ -1896,16 +2143,18 @@ unsafe fn evaluate(
     } else {
         None
     };
-    let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+    let resident_waits = [b.proxy.resident.as_ref(), b.answer.resident.as_ref()].into_iter().flatten().filter_map(|b| b.take_ready());
+    let all_waits: Vec<_> = waits.into_iter().chain(resident_waits).collect();
+    let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; all_waits.len()];
     let mut submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
-    if let Some(sem) = waits.as_ref() {
-        submit = submit.wait_semaphores(std::slice::from_ref(sem)).wait_dst_stage_mask(&wait_stages);
+    if !all_waits.is_empty() {
+        submit = submit.wait_semaphores(&all_waits).wait_dst_stage_mask(&wait_stages);
     }
     // On another GPU: this submission, the frame's last, writes the answer region itself (imported; not when it is
     // staged and copied after) and signals the exportable semaphore, whose sync fd goes to the game's present.
     let publish = gpu.publish_for.take().filter(|_| !b.answer.staged && gpu.export.is_some());
-    let signals = [gpu.export.as_ref().map_or(vk::Semaphore::null(), |e| e.done)];
-    if publish.is_some() {
+    let signals: Vec<_> = publish.iter().filter_map(|_| gpu.export.as_ref().map(|e| e.done)).chain(b.answer.resident.as_ref().map(|b| b.semaphore())).collect();
+    if !signals.is_empty() {
         submit = submit.signal_semaphores(&signals);
     }
     // SAFETY: the fence is the layer's own and idle; the queue is this thread's alone.
@@ -1917,11 +2166,38 @@ unsafe fn evaluate(
         })
     };
     if crate::note_vk(device.handle(), submitted).is_err() {
+        for buffer in [b.proxy.resident.as_ref(), b.answer.resident.as_ref()].into_iter().flatten() {
+            if all_waits.contains(&buffer.semaphore()) {
+                buffer.signalled();
+            }
+        }
+        if loader.is_some_and(|l| l.setup().amd) {
+            // No successful submission names the recording. Retire it before
+            // releasing the finished-frame claim, including this error path.
+            if unsafe { device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }.is_err() {
+                gpu.stalled = true;
+            }
+        }
         if waits.is_some() {
             // The flow ran (or runs) with nothing waiting for it: its queue drains, and the flow is not used again.
             gpu.flow.give_up(device, gpu.queue, gpu.shared, "the frame's submit after the flow failed");
         }
         return false;
+    }
+    if let Some(timer) = gpu.timer.as_mut() {
+        timer.mark_submitted();
+    }
+    if let Some(buffer) = &b.answer.resident {
+        buffer.signalled();
+    }
+    if let Some((view, slot, seq, w, h)) = gpu.resident_reply.take().filter(|_| resident) {
+        // The output's signal is already submitted. The game can compose and
+        // present behind it now, while this worker alone waits for retirement.
+        let hdr = view.header();
+        hdr.answered_w.store(w, Ordering::Relaxed);
+        hdr.answered_h.store(h, Ordering::Relaxed);
+        hdr.seq_eval.store(seq, Ordering::Relaxed);
+        hdr.seq_resp_slot(slot).store(seq, Ordering::Release);
     }
     let mut export_failed = false;
     if let (Some((slot, seq, width, height)), Some(e)) = (publish, gpu.export.as_ref()) {
@@ -1959,6 +2235,19 @@ unsafe fn evaluate(
         crate::log!("[native] the after-the-upscaler network frame did not finish in time; the after-the-upscaler path is not served from here on");
         return false;
     }
+    if let Some(timer) = gpu.timer.as_mut() {
+        timer.read_if_pending(device);
+        gpu.gpu_ms += timer.take_reading().unwrap_or(0.);
+    }
+    if resident {
+        gpu.white = unsafe { read_summary(gpu, s, width, height) }.1;
+    }
+    // AMD owners require completion AND recording retirement before resize or
+    // close. The frame's readback remains valid after the primary is reset.
+    if loader.is_some_and(|l| l.setup().amd) && unsafe { device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }.is_err() {
+        gpu.stalled = true;
+        return false;
+    }
     if let Some((loader, (waits, at))) = loader.and_then(|l| l.chain_timeouts().filter(|(n, _)| *n > 0).map(|t| (l, t))) {
         crate::log!("[native] {waits} counter-chain wait(s) gave up ({at}); rebuilding the network with barriers between its launches");
         loader.fall_back(0);
@@ -1974,6 +2263,9 @@ unsafe fn evaluate(
             h.fresh = false;
         }
     }
+    if let Some(b) = gpu.slots[s].as_mut() {
+        b.summary_valid = resident && detect;
+    }
     true
 }
 
@@ -1986,19 +2278,11 @@ unsafe fn evaluate(
 unsafe fn convert_hdr10(device: &ash::Device, gpu: &mut Gpu, s: usize, proxy_region: *mut u8, width: u32, height: u32, pq10: Pq10) -> bool {
     let bytes = u64::from(width) * u64::from(height) * 4;
     let (Some(b), Some(Some(conv))) = (gpu.slots[s].as_ref(), gpu.hdr.as_ref()) else { return false };
-    let Some(sdr) = b.sdr.as_ref() else { return false };
     if b.proxy.staged {
         // SAFETY: both hold `bytes`; the staging buffer is host-coherent and not in use.
         unsafe { std::ptr::copy_nonoverlapping(proxy_region, b.proxy.ptr, bytes as usize) };
     }
-    let info = |buffer| [vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE }];
-    let (frame_i, sdr_i) = (info(b.proxy.buffer), info(sdr.buffer));
-    let writes = [(0, &frame_i), (1, &sdr_i)]
-        .map(|(n, i)| vk::WriteDescriptorSet::default().dst_set(conv.set).dst_binding(n).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i));
-    // SAFETY: the set is not in use (every frame waits for its own work); the buffers are live.
-    unsafe { device.update_descriptor_sets(&writes, &[]) };
-    let push =
-        HdrConvertPush { size: [width, height], b_low: u32::from(pq10.b_low), reference_nits: pq10.transfer.reference_nits(), transfer: pq10.transfer.code() };
+    let Some(push) = (unsafe { prepare_hdr10(device, gpu, s, width, height, pq10) }) else { return false };
     let barrier = |src: vk::AccessFlags, dst: vk::AccessFlags| [vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst)];
     let cmd = gpu.cmd;
     // SAFETY: the layer's own buffer, not pending; every handle is live.
@@ -2015,25 +2299,7 @@ unsafe fn convert_hdr10(device: &ash::Device, gpu: &mut Gpu, s: usize, proxy_reg
                 &[],
                 &[],
             );
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, conv.pipeline);
-            device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, conv.layout, 0, &[conv.set], &[]);
-            device.cmd_push_constants(
-                cmd,
-                conv.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                std::slice::from_raw_parts(std::ptr::from_ref(&push).cast::<u8>(), std::mem::size_of::<HdrConvertPush>()),
-            );
-            device.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &barrier(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::HOST_READ),
-                &[],
-                &[],
-            );
+            record_hdr10(device, conv, cmd, push);
             device.end_command_buffer(cmd)
         })()
     };
@@ -2060,6 +2326,47 @@ unsafe fn convert_hdr10(device: &ash::Device, gpu: &mut Gpu, s: usize, proxy_reg
         return false;
     }
     true
+}
+
+unsafe fn prepare_hdr10(device: &ash::Device, gpu: &Gpu, slot: usize, width: u32, height: u32, pq10: Pq10) -> Option<HdrConvertPush> {
+    let b = gpu.slots[slot].as_ref()?;
+    let conv = gpu.hdr.as_ref()?.as_ref()?;
+    let sdr = b.sdr.as_ref()?;
+    let infos = [
+        [vk::DescriptorBufferInfo::default().buffer(b.proxy.buffer).range(vk::WHOLE_SIZE)],
+        [vk::DescriptorBufferInfo::default().buffer(sdr.buffer).range(vk::WHOLE_SIZE)],
+    ];
+    let writes = [0, 1].map(|i| {
+        vk::WriteDescriptorSet::default().dst_set(conv.set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&infos[i])
+    });
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    Some(HdrConvertPush { size: [width, height], b_low: u32::from(pq10.b_low), reference_nits: pq10.transfer.reference_nits(), transfer: pq10.transfer.code() })
+}
+
+unsafe fn record_hdr10(device: &ash::Device, conv: &HdrConvert, cmd: vk::CommandBuffer, push: HdrConvertPush) {
+    unsafe {
+        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, conv.pipeline);
+        device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, conv.layout, 0, &[conv.set], &[]);
+        device.cmd_push_constants(
+            cmd,
+            conv.layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            std::slice::from_raw_parts(std::ptr::from_ref(&push).cast(), std::mem::size_of::<HdrConvertPush>()),
+        );
+        device.cmd_dispatch(cmd, push.size[0].div_ceil(8), push.size[1].div_ceil(8), 1);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
+    }
 }
 
 /// The flow's submits before a flow frame on slot `s`: the upload of the frame's proxy into the session
@@ -2300,14 +2607,14 @@ impl HudPipeline {
                         .descriptor_count(1)
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 };
-                let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..6).map(binding).collect();
+                let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..7).map(binding).collect();
                 h.set_layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).ok()?;
                 let push = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(std::mem::size_of::<HudPush>() as u32);
                 h.layout = device
                     .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[h.set_layout]).push_constant_ranges(&[push]), None)
                     .ok()?;
                 h.pipeline = super::hdr::compute_pipeline(device, h.layout, HUD_SPV)?;
-                let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 6 }];
+                let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 7 }];
                 h.pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).ok()?;
                 h.set =
                     device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(h.pool).set_layouts(&[h.set_layout])).ok()?[0];
@@ -2518,6 +2825,106 @@ fn feedback_groups(texels: u32) -> (u32, u32) {
 /// The most groups in a row of the pass feedback's dispatch ([`feedback_groups`]).
 const FEEDBACK_ROW: u32 = 1024;
 
+/// The manager's card proof also exercises the actual request/evaluate/common
+/// compositor and the same enabled gate that F11 writes. No keyboard is faked.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn card_process(
+    device: &ash::Device,
+    instance: &ash::Instance,
+    setup: Setup,
+    network: super::backend::Network,
+    frame: neural_forge_native::Frame,
+    choice: u32,
+    size: [u32; 2],
+    inputs: &[Vec<u8>],
+    expected: &[Vec<u8>],
+) -> Result<super::backend::Network, String> {
+    let _clock = super::native::fixed_epoch_for_test(10_000);
+    let built = Built {
+        width: size[0],
+        height: size[1],
+        frame,
+        graph: vk::CommandBuffer::null(),
+        graph_own: vk::CommandBuffer::null(),
+        generation: 1,
+        network: choice,
+    };
+    let loader = Loader::for_card(setup, built, network);
+    let path = std::env::temp_dir().join(format!("neural-forge-amd-channel-{}-{choice}.bin", std::process::id()));
+    struct File(std::path::PathBuf);
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let path = File(path);
+    let mut shm = crate::shm::ShmClient::default();
+    if !shm.test_open_at(&path.0.to_string_lossy()) {
+        return Err("private AMD proof channel did not open".into());
+    }
+    let view = shm.view().ok_or("private AMD proof view missing")?;
+    let h = view.header();
+    let slot = Slot::Primary;
+    h.width_slot(slot).store(size[0], Ordering::Relaxed);
+    h.height_slot(slot).store(size[1], Ordering::Relaxed);
+    h.proxy_format_slot(slot).store(proxy_format::RGBA8, Ordering::Relaxed);
+    h.network.store(choice, Ordering::Relaxed);
+    h.passes.store(1, Ordering::Relaxed);
+    h.hud_detect.store(0, Ordering::Relaxed);
+    h.apply_model.store(1, Ordering::Relaxed);
+    let mut gpu = unsafe { Gpu::new(device, setup) }.ok_or("AMD common post pipelines did not build")?;
+    let mut frames = 0;
+    let result = (|| -> Result<(), String> {
+        for (k, input) in inputs.iter().enumerate() {
+            let seq = k as u32 + 1;
+            h.enabled.store(1, Ordering::Relaxed);
+            unsafe {
+                std::ptr::copy_nonoverlapping(input.as_ptr(), view.regions(slot).0, input.len());
+            }
+            process(device, instance, setup.physical, false, &loader, view, &mut gpu, slot, seq, &mut frames);
+            if gpu.stalled || h.seq_eval.load(Ordering::Relaxed) != seq {
+                return Err(format!("AMD request {seq} was not evaluated"));
+            }
+            let answer = unsafe { std::slice::from_raw_parts(view.regions(slot).1, input.len()) };
+            for (i, rgba) in answer.as_chunks::<4>().0.iter().enumerate() {
+                for (c, &actual) in rgba.iter().enumerate().take(3) {
+                    let at = i * 16 + c * 4;
+                    let value = f32::from_ne_bytes(expected[k][at..at + 4].try_into().unwrap());
+                    let expected = (value.clamp(0., 1.) * 255.).round() as u8;
+                    if actual.abs_diff(expected) > 1 {
+                        return Err(format!("AMD common composition differs at moving frame {k}, pixel {i}, channel {c}"));
+                    }
+                }
+            }
+        }
+        h.enabled.store(0, Ordering::Relaxed);
+        let seq = inputs.len() as u32 + 1;
+        let input = &inputs[0];
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr(), view.regions(slot).0, input.len());
+        }
+        process(device, instance, setup.physical, false, &loader, view, &mut gpu, slot, seq, &mut frames);
+        let answer = unsafe { std::slice::from_raw_parts(view.regions(slot).1, input.len()) };
+        if answer != input || h.seq_eval.load(Ordering::Relaxed) == seq {
+            return Err("AMD F11 enabled gate did not echo the frame byte for byte".into());
+        }
+        eprintln!("AMD request path: two moving frames, common composition and enabled-off echo PASS model={choice}");
+        Ok(())
+    })();
+    if gpu.stalled {
+        return Err("AMD request path stalled; objects retained until private device teardown".into());
+    }
+    unsafe {
+        device.reset_command_buffer(gpu.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
+        gpu.destroy(device);
+    }
+    let network = loader.take_card_network();
+    drop(loader);
+    result?;
+    Ok(network)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2571,6 +2978,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         // Objects that exist when each step fails (the sets and the command buffer go with their pools).
         let before = [0, 0, 1, 2, 3, 4, 5, 6, 6, 7, 7];
@@ -2614,6 +3022,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         const W: u32 = 16;
         const H: u32 = 16;
@@ -2639,8 +3048,9 @@ mod tests {
                 let h: Vec<f32> = (0..H).flat_map(|y| (0..W).flat_map(move |x| [4.0 * edit(x, y, 0), 4.0 * edit(x, y, 1), 4.0 * edit(x, y, 2), 0.0])).collect();
                 std::ptr::copy_nonoverlapping(h.as_ptr().cast::<u8>(), head.ptr, h.len() * 4);
             };
-            let run = |c: super::super::colour::PassColour| -> Vec<u8> {
-                let push = CompositePush { dims: [W, H, W, H], frame: [0, 0, 0, 0], control: [0.0, 1.0, 1.0, 0.0], ..Default::default() }.with_colour(c, false);
+            let run_backend = |c: super::super::colour::PassColour, direct: bool| -> Vec<u8> {
+                let push = CompositePush { dims: [W, H, W, H], frame: [u32::from(direct), 0, 0, 0], control: [0.0, 1.0, 1.0, 0.0], ..Default::default() }
+                    .with_colour(c, false);
                 let cmd = gpu.cmd;
                 device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
                 device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
@@ -2670,6 +3080,7 @@ mod tests {
                 device.wait_for_fences(&[gpu.fence], true, u64::MAX).unwrap();
                 std::slice::from_raw_parts(answer.ptr, (W * H * 4) as usize).to_vec()
             };
+            let run = |c| run_backend(c, false);
             use super::super::colour::{PassColour, DITHER, GUARD, STEP};
             let flags = |f: u32| PassColour { colour: [1.0; 4], flags: [f, 0, 0, 0], lut_offset: [0.0, 0.0, 0.0, 0.05], ..PassColour::default() };
             // A varied proxy and an edit of up to 12/255 a channel, with chroma.
@@ -2779,6 +3190,13 @@ mod tests {
             fill(&|_, _, _| 120, &|_, _, _| 14.0 / 255.0);
             assert_eq!(pixel(&run(protect([0.0, 0.0, 0.0, 1.0]))), pixel(&run(PassColour::default())), "a mid grey brightens freely");
 
+            // AMD's already-composed float output enters the common colour
+            // stage directly, without the NVIDIA residual/style calculation.
+            let direct: Vec<f32> = (0..W * H).flat_map(|_| [0.125, 0.5, 0.875, 1.]).collect();
+            std::ptr::copy_nonoverlapping(direct.as_ptr().cast::<u8>(), head.ptr, direct.len() * 4);
+            let direct_answer = run_backend(PassColour::default(), true);
+            assert!(direct_answer.as_chunks::<4>().0.iter().all(|p| p[..3] == [32, 128, 223]), "AMD direct RGB is quantized once by the common compositor");
+            device.reset_command_buffer(gpu.cmd, vk::CommandBufferResetFlags::empty()).unwrap();
             for b in [&proxy, &head, &answer, &lut, &history] {
                 b.destroy(&device);
             }
@@ -2809,6 +3227,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         let table = |generation: u64, size: usize| Arc::new(super::super::colour::Lut { generation, cube: neural_forge_protocol::cube::Cube::identity(size) });
         // SAFETY: a live test device whose queue 0 of `family` exists; nothing is submitted.
@@ -2910,6 +3329,7 @@ mod tests {
                 flow: None,
                 shared: None,
                 bda_ext: false,
+                amd: false,
             };
             // SAFETY: a live test device; every object below is destroyed in Drop after the device idles.
             unsafe {
@@ -3050,6 +3470,169 @@ mod tests {
     /// A residual and logit pattern of the "network".
     fn head_pattern(k: f32) -> impl Fn(u32, u32) -> [f32; 4] {
         move |x, y| [((x % 7) as f32 - 3.0) * 0.25 * k, ((y % 5) as f32 - 2.0) * 0.5, (((x + y) % 3) as f32 - 1.0) * 0.75, 0.0]
+    }
+
+    #[test]
+    fn resident_frames_match_host_frames_without_accessing_host_frame_regions() {
+        let Some(mut rig) = Rig::new() else { return };
+        let passes = [Conditioning::default(), Conditioning { intensity: 0.7, ..Default::default() }];
+        rig.write_head(head_pattern(0.5));
+        let Some(mut reference) = Rig::new() else { return };
+        reference.write_head(head_pattern(0.5));
+        let expected = reference.frame(&picture(3), &passes);
+        let expected_moving = reference.frame(&picture(4), &passes);
+        let device = &rig.device;
+        // These identities deliberately cannot be read or written by the CPU.
+        // A stale thumbnail, staging memcpy or answer readback faults this test.
+        let bytes = u64::from(W * H * 4);
+        let guard = unsafe { libc::mmap(std::ptr::null_mut(), 131072, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(guard, libc::MAP_FAILED);
+        let proxy = guard.cast::<u8>();
+        let answer = unsafe { proxy.add(65536) };
+        crate::resident_frame::enable(device.handle(), vec![rig.gpu.setup.family]);
+        crate::resident_frame::set_active(device.handle(), true);
+        let input = crate::resident_frame::acquire(device, &rig.instance, rig.physical, proxy, bytes).unwrap().unwrap();
+        let output = crate::resident_frame::acquire(device, &rig.instance, rig.physical, answer, bytes).unwrap().unwrap();
+        let alias = crate::resident_frame::acquire(device, &rig.instance, rig.physical, proxy, bytes).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&input, &alias), "capture and worker share one allocation");
+        drop(alias);
+        let larger = crate::resident_frame::acquire(device, &rig.instance, rig.physical, proxy, bytes + 65536).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&input, &larger), "resize keeps a still-owned allocation alive");
+        drop(larger);
+        let input_lifetime = Arc::downgrade(&input);
+        let output_lifetime = Arc::downgrade(&output);
+        let staging = super::super::own_host_buffer(device, &rig.instance, rig.physical, bytes).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(picture(3).as_ptr().cast::<u8>(), staging.ptr, bytes as usize);
+            let cmd = rig.gpu.cmd;
+            let fence = rig.gpu.fence;
+            let queue = rig.gpu.queue;
+            let transfer = |src, dst| {
+                device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+                device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)],
+                    &[],
+                    &[],
+                );
+                device.cmd_copy_buffer(cmd, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::HOST_READ)],
+                    &[],
+                    &[],
+                );
+                device.end_command_buffer(cmd).unwrap();
+                device.reset_fences(&[fence]).unwrap();
+                device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence).unwrap();
+                device.wait_for_fences(&[fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64).unwrap();
+                device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            };
+            transfer(staging.buffer, input.raw);
+            assert!(evaluate(
+                device,
+                &rig.instance,
+                rig.physical,
+                false,
+                None,
+                (proxy, answer, 65536),
+                &mut rig.gpu,
+                Slot::Primary,
+                &rig.built,
+                W,
+                H,
+                false,
+                None,
+                &passes,
+                1.,
+                &neural_forge_protocol::ColourSettings::DEFAULT,
+                None,
+                &rig.hud,
+            ));
+            // Readback here belongs only to this assertion, not the production
+            // frame path. The production compositor consumes output.raw itself.
+            let cmd = rig.gpu.cmd;
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                &[],
+                &[],
+            );
+            device.cmd_copy_buffer(cmd, output.raw, staging.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)],
+                &[],
+                &[],
+            );
+            device.end_command_buffer(cmd).unwrap();
+            device.reset_fences(&[rig.gpu.fence]).unwrap();
+            device.queue_submit(rig.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], rig.gpu.fence).unwrap();
+            device.wait_for_fences(&[rig.gpu.fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64).unwrap();
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            assert_eq!(std::slice::from_raw_parts(staging.ptr.cast::<u32>(), expected.len()), expected);
+            let (thumb, _) = read_summary(&rig.gpu, 0, W, H);
+            let first_picture = picture(3);
+            let raw = std::slice::from_raw_parts(first_picture.as_ptr().cast::<u8>(), bytes as usize);
+            assert_eq!(thumb, post_history::thumbnail(raw, W, H), "GPU thumbnail keeps every integer mean");
+            let next = picture(4);
+            std::ptr::copy_nonoverlapping(next.as_ptr().cast::<u8>(), staging.ptr, bytes as usize);
+            transfer(staging.buffer, input.raw);
+            assert!(evaluate(
+                device,
+                &rig.instance,
+                rig.physical,
+                false,
+                None,
+                (proxy, answer, 65536),
+                &mut rig.gpu,
+                Slot::Primary,
+                &rig.built,
+                W,
+                H,
+                false,
+                None,
+                &passes,
+                1.,
+                &neural_forge_protocol::ColourSettings::DEFAULT,
+                None,
+                &rig.hud,
+            ));
+            transfer(output.raw, staging.buffer);
+            assert_eq!(std::slice::from_raw_parts(staging.ptr.cast::<u32>(), expected_moving.len()), expected_moving);
+            let next_bytes = std::slice::from_raw_parts(next.as_ptr().cast::<u8>(), bytes as usize);
+            let next_thumb = post_history::thumbnail(next_bytes, W, H);
+            let b = rig.gpu.slots[0].as_ref().unwrap();
+            let moving = *b.summary.as_ref().unwrap().ptr.cast::<u32>().add(next_thumb.len() + 4096) != 0;
+            assert_eq!(moving, Hud::moving(&thumb, &next_thumb), "compute keeps the same movement decision on the second moving frame");
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+            free_slots(device, &mut rig.gpu);
+            staging.destroy(device);
+            drop(input);
+            drop(output);
+            assert!(input_lifetime.upgrade().is_none() && output_lifetime.upgrade().is_none(), "the exchange keeps no allocation after close");
+            crate::resident_frame::forget(device.handle());
+            libc::munmap(guard, 131072);
+        }
     }
 
     /// FNV-1a over the answer's texels and the exact-arithmetic lanes (3 to 15: the noise lanes 0 to 2 go

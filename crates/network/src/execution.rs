@@ -16,9 +16,9 @@ use std::{collections::HashMap, ffi::c_void};
 #[allow(clippy::too_many_arguments)] // Keep the accepted Vulkan recording border's explicit operands.
 pub(crate) unsafe fn record(
     device: &ash::Device,
-    binary: &ash::nv::cuda_kernel_launch::DeviceFn,
+    binary: &super::launch::Api,
     commands: vk::CommandBuffer,
-    functions: &HashMap<String, vk::CudaFunctionNV>,
+    functions: &HashMap<String, super::launch::Function>,
     counters: vk::Buffer,
     launches: &[Launch],
     secondary: bool,
@@ -76,20 +76,9 @@ pub(crate) unsafe fn record(
                         Scalar::U64(value) => std::ptr::from_ref(value).cast(),
                     })
                     .collect();
-                let info = vk::CudaLaunchInfoNV::default()
-                    .function(functions[&launch.entry])
-                    .grid_dim_x(launch.grid[0])
-                    .grid_dim_y(launch.grid[1])
-                    .grid_dim_z(launch.grid[2])
-                    .block_dim_x(launch.block[0])
-                    .block_dim_y(launch.block[1])
-                    .block_dim_z(launch.block[2])
-                    .shared_mem_bytes(launch.shared_bytes)
-                    .params(&pointers);
-                // SAFETY: each typed scalar matches the proven PTX signature;
-                // both scalar storage and pointer array live until NVX returns.
-                // Kernel/resource ownership is the caller's contract above.
-                unsafe { (binary.cmd_cuda_launch_kernel_nv)(commands, &info) };
+                // SAFETY: typed scalar storage and all graph operands survive
+                // recording; the selected interface retains the same launch ABI.
+                unsafe { binary.record(commands, functions[&launch.entry], launch, &pointers) }?;
                 if let Some(observer) = &mut after_dispatch {
                     observer(index);
                 }

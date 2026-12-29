@@ -1844,7 +1844,7 @@ impl MainView {
                 .child(
                     Button::new("extract")
                         .small()
-                        .label(if self.pages.extracting { "Preparing models…" } else { "Extract…" })
+                        .label(if self.pages.extracting { "Preparing NVIDIA and AMD models…" } else { "Extract…" })
                         .disabled(self.pages.extracting)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.pick_file("Select nvngx_dlssnr.dll", EXTRACT_WITHOUT_DIALOG, window, cx, Self::extract_model)
@@ -1875,6 +1875,11 @@ impl MainView {
             |this, result, window, cx| {
                 match result {
                     Ok(setup) => {
+                        let nvk = match setup.nvk {
+                            Ok(Some(_)) => "; NVX kernels prepared".to_string(),
+                            Ok(None) => String::new(),
+                            Err(why) => format!("; NVX kernels not prepared: {why}"),
+                        };
                         let amd = match setup.amd {
                             Ok(prepared) => format!("; prepared {} AMD model packs", prepared.len()),
                             Err(why) => {
@@ -1899,7 +1904,7 @@ impl MainView {
                             eprintln!("neural-forge: the DLL's {network} was not extracted: {why}");
                         }
                         let refused = if all.refused.is_empty() { "" } else { " -- a network of the DLL was refused, see the log" };
-                        toast(window, cx, &format!("Extracted {}{amd}{refused} -- restart the game to use it", networks.join(" and ")));
+                        toast(window, cx, &format!("Extracted {}{amd}{nvk}{refused} -- restart the game to use it", networks.join(" and ")));
                     }
                     // The report is too long for a message: its summary line there, all of it in the log.
                     Err(neural_forge_supervisor::model::ModelError::Shape(report)) => {

@@ -79,6 +79,8 @@ pub fn status_text_with(header: &ShmHeader, desktop: Option<&str>) -> String {
     line(format_args!("server_frames={frames}"));
     line(format_args!("server_upload_ms={}", f32::from_bits(header.server_upload_ms_bits.load(Ordering::Relaxed))));
     line(format_args!("server_eval_ms={}", f32::from_bits(header.server_eval_ms_bits.load(Ordering::Relaxed))));
+    line(format_args!("server_gpu_ms={}", f32::from_bits(header.server_gpu_ms_bits.load(Ordering::Relaxed))));
+    line(format_args!("server_cpu_ms={}", f32::from_bits(header.server_cpu_ms_bits.load(Ordering::Relaxed))));
     line(format_args!("server_readback_ms={}", f32::from_bits(header.server_readback_ms_bits.load(Ordering::Relaxed))));
     line(format_args!("server_busy_ms={}", f64::from(header.server_busy_us.load(Ordering::Relaxed)) / 1000.0));
     let layer_frames = (u64::from(header.layer_frames_hi.load(Ordering::Relaxed)) << 32) | u64::from(header.layer_frames_lo.load(Ordering::Relaxed));

@@ -40,15 +40,13 @@ impl Pipeline {
     /// descriptors and push range cover its interface, with wave32-compatible
     /// local size. Use module() for this crate's committed checked shaders.
     pub unsafe fn new(ctx: &Arc<Context>, code: &[u8], types: &[vk::DescriptorType], push_bytes: u32) -> Result<Arc<Self>, String> {
-        // SAFETY: forward the public module/interface contract, with wave32.
         unsafe { Self::create(ctx, code, types, push_bytes, true) }
     }
-    /// The original scalar depth adapter has no subgroup operations. Keeping
-    /// its pipeline independent of wave32 also permits validation on lavapipe.
-    pub(crate) fn depth_copy(ctx: &Arc<Context>) -> Result<Arc<Self>, String> {
-        let code = module(Model::Full, "runtime/runtime_depth.spv")?;
-        // SAFETY: committed original shader, exact two-image/24-byte interface.
-        unsafe { Self::create(ctx, code, &[vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::DescriptorType::STORAGE_IMAGE], 24, false) }
+    /// The reference runtime's scalar compute blit has no subgroup operations.
+    pub fn compute_blit(ctx: &Arc<Context>) -> Result<Arc<Self>, String> {
+        let code = module(Model::Full, "runtime/runtime_blit.spv")?;
+        // SAFETY: committed shader with the original two-image, 40-byte ABI.
+        unsafe { Self::create(ctx, code, &[vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::DescriptorType::STORAGE_IMAGE], 40, false) }
     }
     unsafe fn create(ctx: &Arc<Context>, code: &[u8], types: &[vk::DescriptorType], push_bytes: u32, wave32: bool) -> Result<Arc<Self>, String> {
         if ctx.stalled() {
@@ -95,8 +93,10 @@ impl Pipeline {
             let cache = ctx.pipeline_cache.read().map_err(|_| "AMD pipeline cache lock poisoned")?;
             let module = ctx.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let stage = if wave32 { stage.push_next(&mut subgroup) } else { stage };
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if wave32 {
+                stage = stage.push_next(&mut subgroup);
+            }
             let mut robustness = vk::PipelineRobustnessCreateInfoEXT::default()
                 .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
                 .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
@@ -136,15 +136,12 @@ impl Drop for Pipeline {
         }
     }
 }
-#[derive(Clone)]
 pub enum Binding {
     Buffer(Arc<Buffer>),
     Image(Arc<Image>, vk::ImageLayout),
     /// A sampled history image can also be written as storage. Both aliases
     /// retain the same image owner; the storage descriptor omits its sampler.
     StorageImage(Arc<Image>, vk::ImageLayout),
-    /// Owns the view/sampler, borrows the game's image under new's contract.
-    SampledView(Arc<crate::sampled_image::SampledView>),
 }
 impl Binding {
     pub(crate) fn ty(&self) -> vk::DescriptorType {
@@ -153,7 +150,6 @@ impl Binding {
             Self::Image(i, _) if i.sampler != vk::Sampler::null() => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             Self::Image(_, _) => vk::DescriptorType::STORAGE_IMAGE,
             Self::StorageImage(_, _) => vk::DescriptorType::STORAGE_IMAGE,
-            Self::SampledView(_) => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         }
     }
 }
@@ -166,25 +162,6 @@ pub struct Kernel {
     _bindings: Vec<Binding>,
 }
 impl Kernel {
-    /// Rebind only the sampled image alias; old immutable sets remain live.
-    pub(crate) fn with_sampled_view(&self, from: &Arc<Image>, to: &Arc<crate::sampled_image::SampledView>) -> Result<Self, String> {
-        let mut replaced = false;
-        let bindings = self
-            ._bindings
-            .iter()
-            .map(|binding| match binding {
-                Binding::Image(image, _) if Arc::ptr_eq(image, from) && image.sampler != vk::Sampler::null() => {
-                    replaced = true;
-                    Binding::SampledView(to.clone())
-                }
-                binding => binding.clone(),
-            })
-            .collect();
-        if !replaced {
-            return Err("AMD sampled-motion descriptor was not found".into());
-        }
-        Self::new(&self.pipeline, bindings)
-    }
     pub fn new(pipeline: &Arc<Pipeline>, bindings: Vec<Binding>) -> Result<Self, String> {
         let types: Vec<_> = bindings.iter().map(Binding::ty).collect();
         if types != pipeline.types {
@@ -194,7 +171,6 @@ impl Kernel {
             let context = match binding {
                 Binding::Buffer(b) => &b.ctx,
                 Binding::Image(i, _) | Binding::StorageImage(i, _) => &i.ctx,
-                Binding::SampledView(i) => &i.ctx,
             };
             if !Arc::ptr_eq(context, &pipeline.ctx) {
                 return Err("AMD descriptors belong to another context".into());
@@ -240,10 +216,6 @@ impl Kernel {
                     Binding::Image(im, layout) | Binding::StorageImage(im, layout) => {
                         let sampler = if types[i] == vk::DescriptorType::COMBINED_IMAGE_SAMPLER { im.sampler } else { vk::Sampler::null() };
                         let info = [vk::DescriptorImageInfo::default().sampler(sampler).image_view(im.view).image_layout(*layout)];
-                        device.update_descriptor_sets(&[w.image_info(&info)], &[]);
-                    }
-                    Binding::SampledView(im) => {
-                        let info = [vk::DescriptorImageInfo::default().sampler(im.sampler).image_view(im.view).image_layout(vk::ImageLayout::GENERAL)];
                         device.update_descriptor_sets(&[w.image_info(&info)], &[]);
                     }
                 }
@@ -300,7 +272,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 268); // base used by two models, plus 72/54 optimized.
+        assert_eq!(count, 266); // base used by two models, plus 72/54 optimized; no unused depth adapter.
     }
     #[test]
     fn invalid_modules_and_paths_are_rejected() {

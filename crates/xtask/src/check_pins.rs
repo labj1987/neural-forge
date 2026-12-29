@@ -35,12 +35,14 @@ const NOTHING_TO_BUMP: u8 = 3;
 const BROKEN: u8 = 4;
 
 /// Every file a pin is named in, by the short name the rewrites use.
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 7] = [
     ("fetch", "crates/xtask/src/fetch_shader_tools.rs"),
     ("build", "build-appimage.sh"),
     ("toolchain", "rust-toolchain.toml"),
     ("deny", "crates/xtask/src/cargo_deny.rs"),
     ("attribution", "ATTRIBUTION.md"),
+    ("nvx", "crates/supervisor/src/nvk.rs"),
+    ("kernels", "crates/network/src/kernels.rs"),
 ];
 const USER_AGENT: &str = "neural-forge-pin-check";
 
@@ -73,12 +75,14 @@ type Sha<'a> = &'a dyn Fn(&str) -> Res<String>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Release,
+    CudaCompiler,
 }
 
 impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Release => "release",
+            Kind::CudaCompiler => "NVIDIA redistribution",
         }
     }
 }
@@ -155,6 +159,7 @@ fn pins(texts: &Texts) -> Res<Vec<Pin>> {
         mk("appimagetool", one(r#"^APPIMAGETOOL_VERSION="([^"]+)""#, build, "appimagetool", true)?, Kind::Release, "AppImage/appimagetool"),
         mk("AppImage type2-runtime", one(r#"^RUNTIME_VERSION="([^"]+)""#, build, "type2-runtime", true)?, Kind::Release, "AppImage/type2-runtime"),
         mk("Rust toolchain", one(r#"^channel = "([^"]+)""#, toolchain, "Rust toolchain", true)?, Kind::Release, "rust-lang/rust"),
+        mk("ptxas", one(r#"^pub const PTXAS_VERSION: &str = "([^"]+)""#, &texts["kernels"], "ptxas", true)?, Kind::CudaCompiler, "NVIDIA/cuda_nvcc"),
     ])
 }
 
@@ -228,6 +233,10 @@ fn truthy(v: &serde_json::Value) -> bool {
 
 fn latest(kind: Kind, repo: &str, _cache: &mut Option<Option<String>>) -> UpRes<Option<String>> {
     match kind {
+        Kind::CudaCompiler => {
+            let bytes = http::get("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/", &[], 30).map_err(up)?;
+            Ok(cuda_compiler_version(&String::from_utf8_lossy(&bytes)))
+        }
         Kind::Release => {
             let releases = json_list(api(&format!("repos/{repo}/releases?per_page=100"))?, repo)?;
             let mut names = Vec::new();
@@ -239,6 +248,14 @@ fn latest(kind: Kind, repo: &str, _cache: &mut Option<Option<String>>) -> UpRes<
             Ok(newest(&names))
         }
     }
+}
+
+fn cuda_compiler_version(index: &str) -> Option<String> {
+    let re = regex::Regex::new(r"cuda_nvcc-linux-x86_64-([0-9]+\.[0-9]+\.[0-9]+)-archive\.tar\.xz").unwrap();
+    newest(&re.captures_iter(index).map(|c| c[1].to_string()).collect::<Vec<_>>())
+}
+fn ptxas_url(version: &str) -> String {
+    format!("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-{version}-archive.tar.xz")
 }
 
 /// behind, current, or unknown when upstream gave nothing to compare with.
@@ -337,6 +354,13 @@ fn bump_fetch_pin(texts: &mut Texts, name: &str, new_url: &str, sha: &str) -> Re
 /// Rewrite every place pin `name` is named from `old` to `new` in `texts` (in place).
 fn bump(texts: &mut Texts, name: &str, old: &str, new: &str, sha_of: Sha, sha_file: Sha) -> Res<()> {
     match name {
+        "ptxas" => {
+            let sha = sha_of(&ptxas_url(new))?;
+            let old_sha = one(r#"^const SHA: &str = "([0-9a-f]{64})""#, &texts["nvx"], "ptxas SHA", true)?;
+            replace(texts, "kernels", &format!("pub const PTXAS_VERSION: &str = \"{old}\""), &format!("pub const PTXAS_VERSION: &str = \"{new}\""), 1)?;
+            replace(texts, "nvx", &ptxas_url(old), &ptxas_url(new), 1)?;
+            replace(texts, "nvx", &format!("const SHA: &str = \"{old_sha}\""), &format!("const SHA: &str = \"{sha}\""), 1)
+        }
         "glslang" => {
             let sha = sha_of(&glslang_url(new))?;
             bump_fetch_pin(texts, name, &glslang_url(new), &sha)?;
@@ -497,6 +521,8 @@ fn fixture() -> Texts {
     t.insert("toolchain", "[toolchain]\nchannel = \"1.98.0\"\n".to_string());
     t.insert("deny", format!("const CARGO_DENY_VERSION: &str = \"0.19.9\";\nconst SHA: &str = \"{}\";\n", hex("f")));
     t.insert("attribution", String::new());
+    t.insert("kernels", "pub const PTXAS_VERSION: &str = \"12.9.86\";\n".to_string());
+    t.insert("nvx", format!("const URL: &str = \"{}\";\nconst SHA: &str = \"{}\";\n", ptxas_url("12.9.86"), hex("b")));
     t
 }
 
@@ -510,8 +536,12 @@ fn strings(v: &[&str]) -> Vec<String> {
 
 fn self_test() -> Res<()> {
     let found = pins(&read_all()?)?;
-    ensure!(found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>() == ["glslang", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain"]);
+    ensure!(
+        found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+            == ["glslang", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain", "ptxas"]
+    );
     ensure!(found.iter().all(|p| !p.pinned.is_empty()));
+    ensure!(cuda_compiler_version("cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz cuda_nvcc-linux-x86_64-12.10.1-archive.tar.xz").as_deref() == Some("12.10.1"));
     ensure!(newest(&strings(&["v1.4.363", "v1.4.370", "v1.4.99", "v1.5.0-rc1", "continuous"])).as_deref() == Some("v1.4.370"));
     ensure!(newest(&strings(&["continuous"])).is_none());
     ensure!(state("1.99.1", Some("1.100.0")) == State::Behind && state("1.100.0", Some("1.99.1")) == State::Current);
@@ -522,7 +552,14 @@ fn self_test() -> Res<()> {
     ensure!(exit_status(&[row("y", "1", Some("1"), State::Current)], &[]) == 0);
     ensure!(exit_status(&[row("z", "1", None, State::Unknown)], &[]) == 1);
     let mut texts = fixture();
-    let up = [("glslang", "16.6.0"), ("cargo-deny", "0.20.2"), ("appimagetool", "1.9.1"), ("AppImage type2-runtime", "20251108"), ("Rust toolchain", "1.99.1")];
+    let up = [
+        ("glslang", "16.6.0"),
+        ("cargo-deny", "0.20.2"),
+        ("appimagetool", "1.9.1"),
+        ("AppImage type2-runtime", "20251108"),
+        ("Rust toolchain", "1.99.1"),
+        ("ptxas", "13.0.1"),
+    ];
     let upstream_of = |name: &str| up.iter().find(|(n, _)| *n == name).unwrap().1;
     let rows: Vec<Row> =
         pins(&texts)?.iter().map(|p| row(&p.name, &p.pinned, Some(upstream_of(&p.name)), state(&p.pinned, Some(upstream_of(&p.name))))).collect();
@@ -530,11 +567,20 @@ fn self_test() -> Res<()> {
     let sha_file = |url: &str| Ok(format!("{}  file\n", fake_sha(url.strip_suffix(".sha256").unwrap_or(url))));
     let lines = bump_all(&mut texts, &rows, &sha_of, &sha_file)?;
     ensure!(
-        lines == strings(&["glslang: 16.5.0 -> 16.6.0", "cargo-deny: 0.19.9 -> 0.20.2", "appimagetool: 1.9.0 -> 1.9.1", "Rust toolchain: 1.98.0 -> 1.99.1"])
+        lines
+            == strings(&[
+                "glslang: 16.5.0 -> 16.6.0",
+                "cargo-deny: 0.19.9 -> 0.20.2",
+                "appimagetool: 1.9.0 -> 1.9.1",
+                "Rust toolchain: 1.98.0 -> 1.99.1",
+                "ptxas: 12.9.86 -> 13.0.1"
+            ])
     );
     ensure!(pins(&texts)?.iter().all(|p| p.pinned == upstream_of(&p.name)));
     ensure!(texts["fetch"].contains(&fake_sha(&glslang_url("16.6.0"))));
     ensure!(texts["fetch"].contains("glslang 16.6.0 ("));
+    ensure!(texts["nvx"].contains(&ptxas_url("13.0.1")) && texts["nvx"].contains(&fake_sha(&ptxas_url("13.0.1"))));
+    ensure!(texts["kernels"].contains("13.0.1"));
     ensure!(texts["deny"].contains(&fake_sha(&deny_url("0.20.2"))));
     ensure!(texts["build"].contains(&fake_sha("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage")));
     ensure!(texts["build"].contains(&format!("RUNTIME_SHA256=\"{}", "e".repeat(64))));

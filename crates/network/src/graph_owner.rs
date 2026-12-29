@@ -7,7 +7,7 @@ use super::{
     execution, execution_plan, kernels, layout, Frame, ModelFile,
 };
 use ash::vk;
-use std::{collections::HashMap, ffi::CString, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
     vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
@@ -17,23 +17,18 @@ pub(crate) const WARM_UP_CHAIN_TIMEOUT: &str = "network counter wait timed out d
 
 pub struct Kernel {
     ctx: Arc<Context>,
-    module: vk::CudaModuleNV,
-    pub(crate) function: vk::CudaFunctionNV,
+    owned: Option<(super::launch::Module, super::launch::Function)>,
+    pub(crate) function: super::launch::Function,
 }
 impl Kernel {
-    pub(crate) fn load(ctx: &Arc<Context>, entry: &str) -> Result<Self, String> {
+    pub(crate) fn load(ctx: &Arc<Context>, entry: &str, compiled: Option<&Path>) -> Result<Self, String> {
         let source = kernels::SOURCES.iter().find(|(name, _)| *name == entry).ok_or_else(|| format!("missing kernel {entry}"))?.1;
-        let source = CString::new(source).map_err(|e| e.to_string())?;
-        let name = CString::new(entry).map_err(|e| e.to_string())?;
-        let mut owner = Self { ctx: ctx.clone(), module: vk::CudaModuleNV::null(), function: vk::CudaFunctionNV::null() };
-        let info = vk::CudaModuleCreateInfoNV::default().data(source.as_bytes_with_nul());
-        // SAFETY: NVIDIA consumes this NUL-terminated PTX module synchronously;
-        // the guard destroys a created module on any following failure.
-        unsafe { (ctx.cuda.create_cuda_module_nv)(ctx.device.handle(), &info, std::ptr::null(), &mut owner.module) }.result().map_err(|e| e.to_string())?;
-        let info = vk::CudaFunctionCreateInfoNV::default().module(owner.module).name(&name);
-        // SAFETY: module, entry name and writable output are live for the call.
-        unsafe { (ctx.cuda.create_cuda_function_nv)(ctx.device.handle(), &info, std::ptr::null(), &mut owner.function) }.result().map_err(|e| e.to_string())?;
-        Ok(owner)
+        let compiled = compiled.or_else(|| ctx.kernel_directory.get().map(|p| p.as_path()));
+        let bytes = compiled.map(|p| std::fs::read(p.join(format!("{entry}.cubin"))).map_err(|e| e.to_string())).transpose()?;
+        // SAFETY: the admitted borrowed device and checked setup generation;
+        // create consumes code synchronously and cleans partial construction.
+        let (module, function) = unsafe { ctx.launch.create(ctx.device.handle(), entry, source, bytes.as_deref()) }?;
+        Ok(Self { ctx: ctx.clone(), owned: Some((module, function)), function })
     }
 }
 impl Drop for Kernel {
@@ -41,15 +36,9 @@ impl Drop for Kernel {
         if self.ctx.stalled() {
             return;
         }
-        // SAFETY: the graph owner drains work before release; each function is
-        // destroyed before the module that owns its code, including failures.
-        unsafe {
-            if self.function != vk::CudaFunctionNV::null() {
-                (self.ctx.cuda.destroy_cuda_function_nv)(self.ctx.device.handle(), self.function, std::ptr::null());
-            }
-            if self.module != vk::CudaModuleNV::null() {
-                (self.ctx.cuda.destroy_cuda_module_nv)(self.ctx.device.handle(), self.module, std::ptr::null());
-            }
+        if let Some((module, function)) = self.owned.take() {
+            // SAFETY: graph retirement drains work and frees recordings first.
+            unsafe { self.ctx.launch.destroy(self.ctx.device.handle(), module, function) };
         }
     }
 }
@@ -61,7 +50,7 @@ pub struct Weights {
     model: HashMap<String, Buffer>,
     auxiliary: std::collections::BTreeMap<String, super::auxiliary::Auxiliary>,
     kernels: Vec<Kernel>,
-    functions: HashMap<String, vk::CudaFunctionNV>,
+    functions: HashMap<String, super::launch::Function>,
     blocks: u32,
     blend_scale: f32,
     shaders: super::native_passes::Programs,
@@ -97,10 +86,21 @@ impl Weights {
             uploader.upload(&buffer, &aux.bytes)?;
             buffers.insert(name.clone(), buffer);
         }
+        let compiled = if ctx.launch.kind() == super::launch::Kind::Binary {
+            let root = model_directory.parent().ok_or("model directory has no root")?.join("kernels");
+            let folder = kernels::for_device(&root, ctx.properties.device_id)?;
+            if !kernels::verified(&folder) {
+                return Err("NVX kernels are missing or stale; prepare the model in Setup on this driver".into());
+            }
+            let _ = ctx.kernel_directory.set(folder.clone());
+            Some(folder)
+        } else {
+            None
+        };
         let mut kernels = Vec::new();
         let mut functions = HashMap::new();
         for &(entry, _) in kernels::SOURCES {
-            let kernel = Kernel::load(ctx, entry)?;
+            let kernel = Kernel::load(ctx, entry, compiled.as_deref())?;
             functions.insert(entry.to_string(), kernel.function);
             kernels.push(kernel);
         }
@@ -442,7 +442,7 @@ impl Graph {
         unsafe {
             execution::record(
                 &self.ctx.device,
-                &self.ctx.cuda,
+                &self.ctx.launch,
                 cmd,
                 &self.weights.functions,
                 self.counters.raw,

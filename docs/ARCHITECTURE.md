@@ -51,8 +51,8 @@ a running game over at its next hold (6, "Switching the network").
 
 **Who loads the layer.** The layer is an implicit Vulkan layer. Its manifest
 (`data/neural_forge_layer.json`) enables it only when `NEURAL_FORGE_ENABLE=1` is in the
-environment, so only games with that launch option load it. Inside the game it stays inert on
-non-NVIDIA devices, on a second copy of itself, and in excluded processes. With
+environment, so only games with that launch option load it. Inside the game it admits NVIDIA and RDNA 4/RADV devices, and stays inert on
+other devices, on a second copy of itself, and in excluded processes. With
 `NEURAL_FORGE_TARGET_EXE` set (the supervisor writes the game's own executables whenever it switches
 a game on: PHASE1.md, "Target ownership") only the processes it names are eligible, whatever their
 name; without it, store launchers and their helpers (Ubisoft Connect, EA app, Battle.net, Epic, GOG
@@ -214,6 +214,7 @@ be private.
 | 28 | `second_gpu_present` (the second GPU shows the frame itself) and the layer's line about it appended | 4.7.0 |
 | 29 | `frame_width` and `frame_height` (the presented frame's own size, beside `layer_width`/`layer_height`, the raster the model is shown) appended | 4.7.0 |
 | 30 | The After DLSS / finished frame settings group (`after_passes`, `after_scale`, `after_overrides` and its values) and `settings_group` (which group the current placement uses) appended | 4.7.0 |
+| 31 | Finished-frame GPU timestamp duration and worker thread CPU time appended (`server_gpu_ms`, `server_cpu_ms` in `shmctl status`) | development |
 
 Sources: `SHM_VERSION`'s doc comment, CHANGELOG.md, git log. Versions 9-11 all landed during
 the 2.0 work; 2.0.0 ships 11, 3.0.0 ships 15, 3.2.0 ships 16, 3.3.0 ships 17, 3.4.0 ships 18, 3.6.0 ships 19, 3.7.0 ships 20, 3.8.0 ships 21.
@@ -1024,3 +1025,31 @@ first hold recorded into DLSS's buffer and the first such hold read back once it
 once and flushed, so a crash can be placed before or after them. `VK_ERROR_DEVICE_LOST`
 latches the layer off and stamps the header's `device_lost_at`, so the Status tab and `doctor`
 can say so without a log; the state log records it too.
+
+
+### Rust owner selection on finished frames (development)
+
+`preupscale/backend.rs` is the internal owner border. NVIDIA keeps its native
+Rust graph and history policy. A successfully negotiated RDNA 4/RADV device uses
+`amd-network::Runtime` and its accepted frame Owner on finished frames only.
+The layer's SDR/HDR capture, warm-up, VRAM guard, HUD, edit controls, F11 and
+composition remain outside that owner. AMD uses Motion::None, no depth, a reset
+on every frame and a fixed seed. It cannot enter at NVIDIA's NVX hold trigger.
+The reference compute-blit kernel converts encoded byte input to RGBA32F; the
+owner's float output feeds the common compositor directly, without applying
+NVIDIA's residual or style a second time. Every completed primary is reset
+before its finished-frame claim is released, so rebuild/close retains no
+executable recording naming retired AMD resources. Card proof is the ignored
+`amd_finished_card_proof` test; see `.tracker/NFRUST-REPORT.md` for actual results.
+
+At full model resolution, AMD capture, network input and answer composition share
+device-local buffers through `resident_frame`. SHM carries request metadata; its
+frame addresses identify the buffers and are never imported or dereferenced.
+Binary semaphores order capture, the spare compute queue and composition. The
+request is answered once the network submission exists, so the game submits
+composition behind its signal while the worker waits for completion and retires
+the recording. HUD thumbnail means and the movement decision run in compute;
+only reduced meter statistics are read by the CPU. HDR conversion is recorded
+in that submission too. Frame hold, reduced model resolution and the explicit
+pipelined mode still use their existing host transport. The header reports
+GPU timestamps, worker thread CPU time and wall time separately.

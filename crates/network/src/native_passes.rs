@@ -20,6 +20,9 @@ impl Programs {
         let d = &ctx.device;
         let mut owner =
             Self { ctx: ctx.clone(), layout: vk::PipelineLayout::null(), descriptors: vk::DescriptorSetLayout::null(), pipelines: [vk::Pipeline::null(); 3] };
+        if ctx.launch.kind() == super::launch::Kind::Binary {
+            return Ok(owner);
+        }
         let bindings: Vec<_> = (0..8)
             .map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -122,6 +125,10 @@ impl Bindings {
     ) -> Result<Self, String> {
         let count = u32::try_from(launches.len()).map_err(|_| "too many native dispatches")?;
         let mut owner = Self { ctx: ctx.clone(), pool: vk::DescriptorPool::null(), layout: programs.layout, records: Vec::new() };
+        if programs.descriptors == vk::DescriptorSetLayout::null() {
+            owner.records = (0..launches.len()).map(|_| None).collect();
+            return Ok(owner);
+        }
         let sizes =
             [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: count.checked_mul(8).ok_or("descriptor count overflow")? }];
         // SAFETY: capacity covers even a shader at every launch. The guard

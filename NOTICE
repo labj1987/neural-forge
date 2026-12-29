@@ -33,6 +33,11 @@ from peng-nfamd (amd-rdna4), derived from DLSSNR-AMD v0.1.2-alpha-hotfix
 abefa733b86ade1a494f1a1d333a01c81adf4720, Copyright (c) 2026 mochizuki0323.
 Its original MIT licence is retained in crates/amd-network/LICENSE-MIT.
 The shaders and structural tables retain that notice; no base model weights or
-NVIDIA DLL are redistributed. This import alone does not enable AMD in the layer.
-The same reference's round-8 sampled game-image views, immutable motion
-descriptor bindings and depth/stencil extraction adapter are also retained.
+NVIDIA DLL are redistributed. The layer uses this owner for RDNA 4/RADV finished
+frames. The reference runtime's compute-blit shader handles colour conversion;
+its sampled game-image/depth adapters and record-ingress experiment are removed.
+
+PengVIn's GPL-3.0-or-later NVX kernel-import and setup integration is adapted
+from commit 33463871a163d6d53eb818ddc096ff6c3dc62b2e. See
+crates/network/NOTICE-PENGVIN and LICENSE-GPL. The covered parts retain those
+terms; the combined application is AGPL-3.0-or-later (GPLv3 section 13).

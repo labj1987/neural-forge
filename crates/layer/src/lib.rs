@@ -39,6 +39,7 @@ mod preupscale;
 mod probe_ngx;
 mod probe_seq;
 mod proton_notice;
+mod resident_frame;
 mod series;
 mod shared_queue;
 mod sharpen;
@@ -885,17 +886,18 @@ impl InstanceHooks for NeuralForgeInstanceHooks {
             return LayerResult::Unhandled;
         };
         // `swapchainMaintenance1`, for the layer's present fences (`swapchain_maintenance`): on an NVIDIA
-        // device (the only one the layer presents through) that offers it, added when the application
+        // or RDNA 4 device that offers it, added when the application
         // did not enable it, under everything else the hook adds; a request refused with it is made
         // again without.
         let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
         // SAFETY: `physical_device` belongs to this instance; the request is the framework's, valid
         // for this call.
         let plan = unsafe {
-            let nvidia = instance.instance.get_physical_device_properties(physical_device).vendor_id == 0x10DE;
+            let properties = instance.instance.get_physical_device_properties(physical_device);
+            let presents = properties.vendor_id == 0x10de || (properties.vendor_id == 0x1002 && (0x7550..=0x75ff).contains(&properties.device_id));
             let requested = swapchain_maintenance::extension_names(create_info.pp_enabled_extension_names, create_info.enabled_extension_count);
             let app_feature = swapchain_maintenance::app_feature(create_info);
-            if !nvidia {
+            if !presents {
                 None
             } else {
                 let list = instance.instance.enumerate_device_extension_properties(physical_device).unwrap_or_default();
@@ -945,13 +947,17 @@ impl InstanceHooks for NeuralForgeInstanceHooks {
                 if created(&result) {
                     // SAFETY: written by the successful call.
                     swapchain_maintenance::note_enabled(unsafe { p_device.assume_init() });
-                    log!("[present] the application enables swapchainMaintenance1: present semaphores of destroyed swapchains are freed once their present's fence signals");
+                    log!(
+                        "[present] the application enables swapchainMaintenance1: present semaphores of destroyed swapchains are freed once their present's fence signals"
+                    );
                 }
                 result
             }
             plan => {
                 if let Some(swapchain_maintenance::Plan::AsIs(Err(why))) = plan {
-                    log!("[present] no swapchainMaintenance1 on the device ({why}): present semaphores of destroyed swapchains are kept until the device is destroyed");
+                    log!(
+                        "[present] no swapchainMaintenance1 on the device ({why}): present semaphores of destroyed swapchains are kept until the device is destroyed"
+                    );
                 }
                 Self::create_device_with(&instance, physical_device, create_info, layer_device_link, link, allocator, p_device, false)
             }
@@ -1025,6 +1031,8 @@ impl NeuralForgeInstanceHooks {
         // untouched in native mode, and the log says why).
         #[cfg(target_arch = "x86_64")]
         let native = nvidia && preupscale::active();
+        #[cfg(target_arch = "x86_64")]
+        let amd = !nvidia && preupscale::active() && unsafe { instance.instance.get_physical_device_properties(physical_device) }.vendor_id == 0x1002;
         // With `NEURAL_FORGE_PREUPSCALE=off` the network is never loaded (no model server either), so
         // every frame goes out as the game made it. Said once, under `[native]`: the off mode logs no
         // `[preupscale]` line (smoke test).
@@ -1045,6 +1053,50 @@ impl NeuralForgeInstanceHooks {
         let no_offload: std::cell::RefCell<String> = std::cell::RefCell::new("the game's GPU is not NVIDIA, or the network is off".into());
         let create = |info: &vk::DeviceCreateInfo, p_device: &mut std::mem::MaybeUninit<vk::Device>| -> vk::Result {
             #[cfg(target_arch = "x86_64")]
+            if amd {
+                let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
+                let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
+                if let Some(ExtraQueues { app_family: frame_family, family, index, post_index, shared, infos: queues, .. }) =
+                    extra_queues(&families, app_queues, 2)
+                {
+                    let mut with = *info;
+                    with.queue_create_info_count = queues.len() as u32;
+                    with.p_queue_create_infos = queues.as_ptr();
+                    match unsafe { neural_forge_amd_network::device_contract::extend(&entry, &instance.instance, physical_device, &with) } {
+                        Ok(request) => {
+                            let result = next_create_device(&request.extension.info, p_device);
+                            if result == vk::Result::SUCCESS {
+                                let device = unsafe { p_device.assume_init() };
+                                let setup = preupscale::native::Setup {
+                                    gipa,
+                                    instance: instance.instance.handle(),
+                                    physical: physical_device,
+                                    frame_family,
+                                    family,
+                                    index,
+                                    post_index,
+                                    properties2: instance.properties2,
+                                    flow: None,
+                                    shared,
+                                    bda_ext: false,
+                                    amd: true,
+                                };
+                                NATIVE_DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().insert(device, setup);
+                                log!("[native] AMD: finished frame only. Inside the upscaler: NVIDIA only; RADV device admitted");
+                                return result;
+                            }
+                            log!("[native] AMD device additions refused: {result:?}; network unavailable");
+                        }
+                        Err(why) => {
+                            log!("[native] AMD device cannot run the network: {why}");
+                            note_native_unavailable(&why);
+                        }
+                    }
+                } else {
+                    note_native_unavailable("AMD finished frames require two spare compute queues");
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
             if native {
                 let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
                 // Two more: the network's loading, and the after-the-upscaler path's frames.
@@ -1058,7 +1110,9 @@ impl NeuralForgeInstanceHooks {
                     }
                     Some(ExtraQueues { app_family: frame_family, family, index, post_index, shared, infos: queues, .. }) => {
                         if shared.is_some() {
-                            log!("[native] no compute queue to spare: the network shares the application's queue {index} of family {family}, every submit to it locked (NEURAL_FORGE_SHARE_QUEUE=off turns it off)");
+                            log!(
+                                "[native] no compute queue to spare: the network shares the application's queue {index} of family {family}, every submit to it locked (NEURAL_FORGE_SHARE_QUEUE=off turns it off)"
+                            );
                         }
                         let mut with = *info;
                         with.queue_create_info_count = queues.len() as u32;
@@ -1142,6 +1196,7 @@ impl NeuralForgeInstanceHooks {
                                         flow,
                                         shared,
                                         bda_ext: requests_extension(info, c"VK_EXT_buffer_device_address"),
+                                        amd: false,
                                     };
                                     NATIVE_DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().insert(device, setup);
                                     composition::pace::note_semaphore_fd(device, gpu_wait);

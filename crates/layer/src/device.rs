@@ -176,12 +176,11 @@ pub struct NeuralForgeDeviceInfo {
     /// (`crate::hdr_verdict`).
     surface_formats: Option<vk::PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>,
     physical_device: vk::PhysicalDevice,
-    /// False on any non-NVIDIA physical device: Neural Rendering is an NGX feature and the model server
-    /// only ever creates its own device on an NVIDIA GPU, so on anything else there is nothing for
-    /// the layer to do but cost a round trip. Hybrid machines are the case that matters -- an
-    /// implicit layer is loaded for every device the loader builds, including the integrated one
-    /// a game may be running on.
+    /// NVIDIA alone admits the NVX upscaler hold and second-GPU paths.
+    /// Finished-frame admission also accepts the separately negotiated AMD owner.
     nvidia: bool,
+    /// Successfully negotiated RDNA 4/RADV finished-frame backend.
+    amd: bool,
     next_create_swapchain_khr: Option<vk::PFN_vkCreateSwapchainKHR>,
     next_destroy_swapchain_khr: Option<vk::PFN_vkDestroySwapchainKHR>,
     next_queue_present_khr: Option<vk::PFN_vkQueuePresentKHR>,
@@ -924,6 +923,7 @@ pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
         crate::log!("[layer] private device teardown complete {:?}", handle);
         crate::logging::flush();
     }
+    crate::resident_frame::forget(handle);
 }
 
 /// `NEURAL_FORGE_LOG_LAUNCH_QUEUES=1`: every 5 s, how many submitted command buffers carried CUDA launches,
@@ -1788,7 +1788,7 @@ impl NeuralForgeDeviceInfo {
             Some(instance) => {
                 let props = unsafe { instance.get_physical_device_properties(physical_device) };
                 let nvidia = props.vendor_id == 0x10DE;
-                if !nvidia {
+                if !nvidia && props.vendor_id != 0x1002 {
                     let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
                     crate::log!("[layer] inert on non-NVIDIA device (vendor {:#x}): {name}", props.vendor_id);
                 }
@@ -1799,6 +1799,17 @@ impl NeuralForgeDeviceInfo {
         };
         // The network's loader and the hold's worker only start where the layer is on and the
         // process is the game (`create_device` adds their queues only then too).
+        let native_setup = crate::take_native(handle);
+        let amd = native_setup.as_ref().is_some_and(|setup| setup.amd);
+        if amd {
+            let families = instance.as_ref().map_or_else(Vec::new, |instance| {
+                // The framework has already retired parts of create_info here.
+                // Query physical families instead of retaining its queue array.
+                let count = unsafe { instance.get_physical_device_queue_family_properties(physical_device) }.len();
+                (0..count as u32).collect()
+            });
+            crate::resident_frame::enable(handle, families);
+        }
         let active = crate::layer_enabled() && crate::ownership::eligible();
         // The holds recorded into DLSS's buffers that may still run: the network keeps the build they use.
         #[cfg(target_arch = "x86_64")]
@@ -1810,9 +1821,13 @@ impl NeuralForgeDeviceInfo {
         #[cfg(target_arch = "x86_64")]
         let mut gpu2_signal = None;
         #[cfg(target_arch = "x86_64")]
-        if let Some(setup) = crate::take_native(handle) {
+        if let Some(setup) = native_setup {
             // The layer's own second queue, for a swapchain the second GPU shows (never on that GPU's own record).
-            if setup.shared.is_none() && create_info.is_some() && crate::preupscale::offload::Choice::current() != crate::preupscale::offload::Choice::Off {
+            if !setup.amd
+                && setup.shared.is_none()
+                && create_info.is_some()
+                && crate::preupscale::offload::Choice::current() != crate::preupscale::offload::Choice::Off
+            {
                 // SAFETY: a queue this device's creation asked for; the loader's dispatch is set on it.
                 let queue = unsafe { device.get_device_queue(setup.family, setup.post_index) };
                 if queue != vk::Queue::null() && unsafe { crate::loader_data::initialize_queue(handle, queue) }.is_ok() {
@@ -1830,7 +1845,7 @@ impl NeuralForgeDeviceInfo {
             }
             // Also without DLSS's tracking (no VK_NVX_image_view_handle): the after-the-upscaler path
             // uses the network too (`preupscale::native_post`). Nothing loads until a path asks.
-            if nvidia && active {
+            if (nvidia || amd) && active {
                 frame_family = Some(setup.frame_family);
                 // Holds inside DLSS's buffer (below) run the network with barriers: opened so from the start, not
                 // chained and then built again (each build runs the network once on the layer's queue).
@@ -1878,6 +1893,7 @@ impl NeuralForgeDeviceInfo {
             surface_formats: surface.formats,
             physical_device,
             nvidia,
+            amd,
             next_create_swapchain_khr: create,
             next_destroy_swapchain_khr: destroy,
             next_queue_present_khr: present,
@@ -2823,7 +2839,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             crate::ownership::note_excluded_swapchain(create_info.image_extent.width, create_info.image_extent.height);
         }
         let eligible = crate::layer_enabled()
-            && self.nvidia
+            && (self.nvidia || self.amd)
             && crate::ownership::eligible()
             && swapchain::is_supported_format(create_info.image_format, create_info.image_color_space)
             && create_info.image_extent.width <= neural_forge_protocol::MAX_W
@@ -2862,11 +2878,18 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                 // begins with `VkStructureType sType`.
                 unsafe { (*create_info.p_next.cast::<vk::BaseInStructure>()).s_type }
             });
-            crate::log!("[layer] capture admission declined for {}x{} fmt={:?} usage={:?} present_mode={:?} extended_semantics={} p_next_type={:?} flags={:?} array_layers={}",
-                create_info.image_extent.width, create_info.image_extent.height,
-                create_info.image_format, create_info.image_usage, create_info.present_mode,
-                !crate::surface_usage::candidate(create_info), p_next_type, create_info.flags,
-                create_info.image_array_layers);
+            crate::log!(
+                "[layer] capture admission declined for {}x{} fmt={:?} usage={:?} present_mode={:?} extended_semantics={} p_next_type={:?} flags={:?} array_layers={}",
+                create_info.image_extent.width,
+                create_info.image_extent.height,
+                create_info.image_format,
+                create_info.image_usage,
+                create_info.present_mode,
+                !crate::surface_usage::candidate(create_info),
+                p_next_type,
+                create_info.flags,
+                create_info.image_array_layers
+            );
         }
         let mut swapchain = vk::SwapchainKHR::null();
         let alloc_ptr = allocator.map_or(std::ptr::null(), std::ptr::from_ref);
@@ -2910,8 +2933,9 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
         // the application's creation or recording path.
         let images = self.fetch_swapchain_images(swapchain);
         // The HDR verdict's facts, for a game's own swapchain: what its surface offered is asked once, here.
-        let game_swapchain =
-            self.nvidia && crate::ownership::eligible() && swapchain::is_plausible_game_size(create_info.image_extent.width, create_info.image_extent.height);
+        let game_swapchain = (self.nvidia || self.amd)
+            && crate::ownership::eligible()
+            && swapchain::is_plausible_game_size(create_info.image_extent.width, create_info.image_extent.height);
         let surface = if game_swapchain {
             crate::hdr_verdict::surface_offers(self.surface_formats, self.physical_device, create_info.surface)
         } else {
@@ -4553,7 +4577,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             crate::ownership::note_present();
         }
         if crate::layer_enabled()
-            && self.nvidia
+            && (self.nvidia || self.amd)
             && !crate::device_lost(self.device.handle())
             && present_info.swapchain_count > 0
             && !present_info.p_swapchains.is_null()

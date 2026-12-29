@@ -11,7 +11,6 @@ use crate::{
     graph::{make_kernel, Controls, Graph},
     kernel::{Binding, Kernel},
     memory::{colour_range, Buffer, Image, MemoryKind, Sampling},
-    sampled_image::SampledView,
 };
 use ash::vk;
 use rayon::prelude::*;
@@ -44,8 +43,7 @@ pub enum Motion {
     /// quarter-resolution flow field, like the original non-direct route.
     Engine { image: vk::Image, format: vk::Format, scale: [f32; 2] },
     /// A game motion subrectangle, possibly at a different resolution. Blitted
-    /// into the quarter-resolution field by default; set_sampled_motion selects
-    /// the original full-resolution route with a prepared matching view.
+    /// into the same quarter-resolution field as the original non-direct path.
     EngineRegion { source: Region, scale: [f32; 2] },
 }
 impl Motion {
@@ -158,12 +156,6 @@ struct Pending {
     controls: Controls,
     graph_recorded: bool,
     round_u8: bool,
-    direct_motion: bool,
-}
-
-struct DirectMotion {
-    view: Arc<SampledView>,
-    pairs: [Pair; 2],
 }
 
 /// Like crates/network's frame owner: begin, graph, end in the caller's command
@@ -174,7 +166,6 @@ struct DirectMotion {
 /// recording is discarded, drain and replace its owner rather than reusing it.
 pub struct Owner {
     colour_adapter: Option<ColourAdapter>,
-    direct_motion: Option<DirectMotion>,
     pairs: [Pair; 2],
     luma_passes: [Vec<Kernel>; 2],
     flow_passes: [Vec<Kernel>; 2],
@@ -289,7 +280,6 @@ impl Owner {
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             colour_adapter: None,
-            direct_motion: None,
             pairs: pairs.try_into().map_err(|_| "AMD temporal pair missing")?,
             luma_passes,
             flow_passes,
@@ -306,48 +296,6 @@ impl Owner {
     }
     pub fn graph(&self) -> &Graph {
         &self.graph
-    }
-
-    /// Setup-time selection of the original's full-resolution motion sampling.
-    /// Sampling::Point selects its nearest/clamped sampler (the original NGX
-    /// route); Sampling::Temporal selects its linear/clamped default route.
-    /// Descriptors are immutable; this creates new sets but reuses pipelines.
-    /// Motion::Engine/EngineRegion must name exactly this view's Region on each
-    /// engine frame. None restores the quarter-resolution copy/blit route.
-    /// Estimator/plain frames still use the ordinary descriptor pairs. No
-    /// handle-keyed cache: a recreated game image requires a fresh SampledView.
-    /// # Safety
-    /// Every prior use of this owner completed AND its command buffer was
-    /// reset/freed. view's source image must outlive this owner or the next
-    /// drained reconfiguration. Follow SampledView::new's lifetime contract.
-    pub unsafe fn set_sampled_motion(&mut self, view: Option<Arc<SampledView>>) -> Result<(), String> {
-        if self.pending.is_some() || self.graph.ctx.stalled() {
-            return Err("AMD sampled motion cannot change during a frame or after a queue stall".into());
-        }
-        let Some(view) = view else {
-            self.direct_motion = None;
-            return Ok(());
-        };
-        if !Arc::ptr_eq(&view.ctx, &self.graph.ctx)
-            || !matches!(view.sampling(), Sampling::Temporal | Sampling::Point)
-            || !matches!(view.source().format, vk::Format::R16G16_SFLOAT | vk::Format::R32G32_SFLOAT)
-            || self.images().any(|image| image.raw == view.source().image)
-        {
-            return Err("AMD sampled motion requires an external half2/float2 view on this context".into());
-        }
-        let pairs = self
-            .pairs
-            .iter()
-            .map(|pair| {
-                let pre = pair.pre.with_sampled_view(&self.flow[0], &view)?;
-                let post = pair.post.iter().map(|k| k.with_sampled_view(&self.flow[0], &view)).collect::<Result<Vec<_>, _>>()?;
-                Ok(Pair { pre, post: post.try_into().map_err(|_| "AMD sampled-motion post variants missing")? })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        // Publish only after every new descriptor succeeds. Earlier settings
-        // remain intact on error; no pipeline compile or image allocation here.
-        self.direct_motion = Some(DirectMotion { view, pairs: pairs.try_into().map_err(|_| "AMD sampled-motion pairs missing")? });
-        Ok(())
     }
 
     /// The original's explicit forget_history: the next temporal frame closes
@@ -436,8 +384,7 @@ impl Owner {
     /// function is applied by this host.
     /// # Safety
     /// All external images belong to this device, match their Region metadata,
-    /// have transfer usage (prepared sampled motion needs only SAMPLED), are
-    /// single-sample, level/layer zero and GENERAL.
+    /// have transfer usage, are single-sample, level/layer zero and GENERAL.
     /// They remain live through completion AND command-buffer reset. Executions
     /// sharing this owner serialize. The caller restores its compute state.
     pub unsafe fn begin_frame(&mut self, cmd: vk::CommandBuffer, frame: Frame, controls: &Controls, temporal: &Temporal) -> Result<(), String> {
@@ -472,7 +419,6 @@ impl Owner {
             frame_image::validate_transfer(ctx, private(&self.graph.output), output, vk::Filter::NEAREST)?;
         }
         let engine = temporal.motion.source(self.graph.source);
-        let direct_motion = engine.is_some() && self.direct_motion.is_some();
         if let Some((source, scale)) = engine {
             if !matches!(source.format, vk::Format::R16G16_SFLOAT | vk::Format::R32G32_SFLOAT) || scale.iter().any(|v| !v.is_finite()) {
                 return Err("AMD engine motion requires a finite half2/float2 source".into());
@@ -480,13 +426,7 @@ impl Owner {
             if source.image == frame.colour.image || source.image == output.image || self.images().any(|i| i.raw == source.image) {
                 return Err("AMD motion aliases frame resources".into());
             }
-            if let Some(direct) = &self.direct_motion {
-                if source != direct.view.source() {
-                    return Err("AMD engine motion differs from its prepared sampled view; reconfigure after draining".into());
-                }
-            } else {
-                frame_image::validate_transfer(ctx, source, private(&self.flow[0]), vk::Filter::LINEAR)?;
-            }
+            frame_image::validate_transfer(ctx, source, private(&self.flow[0]), vk::Filter::LINEAR)?;
         }
         if let Some(depth) = temporal.depth {
             if engine.is_none() || self.depth.extent != self.graph.source || !matches!(depth.source.format, vk::Format::R16_SFLOAT | vk::Format::R32_SFLOAT) {
@@ -522,18 +462,7 @@ impl Owner {
             }
             commands::transfer_to_consumers(device, cmd);
             if let Some((source, _)) = engine {
-                if direct_motion {
-                    memory(
-                        device,
-                        cmd,
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_READ,
-                    );
-                } else {
-                    frame_image::transfer(ctx, cmd, source, private(&self.flow[0]), vk::Filter::LINEAR);
-                }
+                frame_image::transfer(ctx, cmd, source, private(&self.flow[0]), vk::Filter::LINEAR);
                 if let Some(depth) = temporal.depth {
                     frame_image::transfer(ctx, cmd, depth.source, private(&self.depth), vk::Filter::NEAREST);
                 }
@@ -559,7 +488,6 @@ impl Owner {
             }
             if decision.temporal {
                 let scale = engine.map_or([1., 1.], |(_, scale)| scale);
-                let uv = if direct_motion { motion_uv(engine.expect("direct motion has engine source").0) } else { [1., 1., 0., 0.] };
                 let blend = if self.graph.model.is_small() { 0.76708984f32 } else { 0.7397461f32 };
                 let mut params = [
                     f32::from(decision.gate && temporal.history_strength > 0.),
@@ -570,10 +498,10 @@ impl Owner {
                     self.graph.source[1] as f32,
                     f32::from(temporal.depth.is_some()),
                     f32::from(temporal.depth.is_some_and(|d| d.inverted)),
-                    uv[0],
-                    uv[1],
-                    uv[2],
-                    uv[3],
+                    1.,
+                    1.,
+                    0.,
+                    0.,
                 ];
                 memory(
                     device,
@@ -589,8 +517,7 @@ impl Owner {
                 commands::transfer_to_consumers(device, cmd);
             }
         }
-        self.pending =
-            Some(Pending { output, decision, controls: *controls, graph_recorded: false, round_u8: frame_image::round_u8(output.format), direct_motion });
+        self.pending = Some(Pending { output, decision, controls: *controls, graph_recorded: false, round_u8: frame_image::round_u8(output.format) });
         Ok(())
     }
     /// # Safety
@@ -601,11 +528,7 @@ impl Owner {
         if f.graph_recorded {
             return Err("AMD graph already recorded for this frame".into());
         }
-        let pair = if f.direct_motion {
-            &self.direct_motion.as_ref().expect("begin validated sampled motion").pairs[self.state.parity]
-        } else {
-            &self.pairs[self.state.parity]
-        };
+        let pair = &self.pairs[self.state.parity];
         let grade = if f.controls.style == 0 {
             0
         } else if f.controls.grade_acceleration {
@@ -659,16 +582,6 @@ fn buf(b: &Arc<Buffer>) -> Binding {
 fn sampled(i: &Arc<Image>) -> Binding {
     Binding::Image(i.clone(), vk::ImageLayout::GENERAL)
 }
-// Original Runtime params[8..11]: map frame UV to the exact motion region of
-// its allocation. Values/scales keep their producer-defined sign and units.
-fn motion_uv(region: Region) -> [f32; 4] {
-    [
-        region.size[0] as f32 / region.extent[0] as f32,
-        region.size[1] as f32 / region.extent[1] as f32,
-        region.origin[0] as f32 / region.extent[0] as f32,
-        region.origin[1] as f32 / region.extent[1] as f32,
-    ]
-}
 fn storage(i: &Arc<Image>) -> Binding {
     Binding::StorageImage(i.clone(), vk::ImageLayout::GENERAL)
 }
@@ -690,17 +603,6 @@ unsafe fn memory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn direct_motion_maps_frame_uv_into_the_recorded_subrectangle() {
-        use ash::vk::Handle;
-        let source = Region { origin: [3, 2], size: [17, 13], ..Region::whole(vk::Image::from_raw(1), vk::Format::R32G32_SFLOAT, [23, 19]) };
-        let uv = motion_uv(source);
-        for (frame, expected) in [([0., 0.], [3. / 23., 2. / 19.]), ([1., 1.], [20. / 23., 15. / 19.]), ([0.5, 0.5], [11.5 / 23., 8.5 / 19.])] {
-            for axis in 0..2 {
-                assert!((frame[axis] * uv[axis] + uv[axis + 2] - expected[axis]).abs() < 1e-7);
-            }
-        }
-    }
     #[test]
     fn history_reset_closes_gate_and_restarts_seed_without_clearing_latch() {
         let input = Temporal::default();

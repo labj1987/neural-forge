@@ -3,8 +3,12 @@
 Development work (not released): the network now runs through the Rust native
 backend, with byte-exact frozen-oracle comparisons and paired timing checks complete.
 The C++ backend and its build toolchain are removed. This does not record a release
-or claim open-driver support. AMD model preparation and driver diagnostics are
-being connected; the AMD frame path remains under development.
+or establish NVK hardware parity. The NVX route is connected with setup preparation
+and driver diagnostics; its byte-equality proof is pending. RDNA 4 with RADV selects the AMD network on the finished
+frame, with history disabled. Its full-resolution frame exchange stays on the GPU,
+and status reports GPU time and worker CPU time separately. The manager's game
+performance recheck and NVK output comparison remain pending.
+Private installs leave other installs' Proton copies untouched and explain skipped copies.
 
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that

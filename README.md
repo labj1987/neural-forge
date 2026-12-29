@@ -25,7 +25,10 @@ NVIDIA's own runtime. Read [Legal](#legal) before you use it.
   mode and, where the desktop has one (GNOME, KDE Plasma, COSMIC), its accent colour.
 - An NVIDIA RTX 40-series or newer GPU with a Vulkan driver that offers `VK_NV_cuda_kernel_launch`,
   `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8` (tested with
-  615.71.09, 615.78.08 and 620.70.06). On other GPUs the layer does nothing.
+  615.71.09, 615.78.08 and 620.70.06), or AMD RDNA 4 with RADV for the finished-frame
+  path. AMD card/game validation is pending; [the development report](.tracker/NFRUST-REPORT.md) records it.
+  The NVX binary-import route is connected for Blackwell; its NVK equality proof is pending.
+  Other devices remain inactive.
 - Steam with Proton 10 or newer (GE-Proton10+, Proton-CachyOS, Valve's Proton 10/11 or Proton Experimental:
   the Neural Forge Proton is made from it), and 64-bit games. Native Linux games run without Proton. Flatpak Steam cannot
   see the layer: use your distribution's package.
@@ -176,7 +179,8 @@ code, not just a preference.
 This project's own code is licensed under the **GNU Affero General Public License v3.0 or later
 (AGPL-3.0-or-later)**; see [LICENSE](LICENSE). NVIDIA's model weights, which the user extracts from
 NVIDIA's DLL, are not covered by it and are not redistributed here. The network's source in
-`crates/network` keeps its MIT source licence (`crates/network/UPSTREAM.md`); the Rust
+`crates/network` keeps its MIT source licence, and the PengVIn import/setup parts retain
+GPL-3.0-or-later (`crates/network/UPSTREAM.md`); the Rust
 crates and their licences are listed in [THIRD_PARTY_CRATES.md](THIRD_PARTY_CRATES.md).
 
 ## Acknowledgements

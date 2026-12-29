@@ -13,6 +13,7 @@ pub fn model_dir() -> String {
 #[derive(Debug)]
 pub struct SetupModels {
     pub extracted: ExtractedAll,
+    pub nvk: Result<Option<std::path::PathBuf>, String>,
     pub amd: Result<Vec<neural_forge_amd_network::preparation::Prepared>, String>,
 }
 
@@ -25,7 +26,8 @@ pub fn extract_and_prepare(source: &std::path::Path, root: &std::path::Path, sel
         None => extract_all(source, root)?,
     };
     let amd = neural_forge_amd_network::preparation::prepare_dll(source, &root.join("amd"), 512 << 20);
-    Ok(SetupModels { extracted, amd })
+    let nvk = crate::nvk::prepare_if_needed(root);
+    Ok(SetupModels { extracted, amd, nvk })
 }
 
 #[cfg(test)]

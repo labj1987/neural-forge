@@ -814,6 +814,10 @@ pub struct ShmHeader {
     /// Which group the current placement uses ([`crate::enums::settings_group`]), for the Status tab. Written by
     /// the layer when it plans a frame's passes; [`crate::enums::settings_group::NONE`] when a session starts.
     pub settings_group: AtomicU32,
+    /// Finished-frame worker GPU timestamps and thread CPU time, separately
+    /// from server_eval_ms (wall time, including queueing and waits).
+    pub server_gpu_ms_bits: AtomicU32,
+    pub server_cpu_ms_bits: AtomicU32,
 }
 
 /// The room for [`ShmHeader::hdr_verdict`]'s text, in bytes.
@@ -936,7 +940,9 @@ const _: () = assert!(std::mem::size_of::<ShmHeader>() <= HEADER_BYTES, "ShmHead
 // reads its neighbor's value — which is not a crash, it is a status display quietly
 // reporting a nonsensical number for a flag that is 0 or 1. If any of these fire, the
 // layout changed: bump `SHM_VERSION` in the same commit, then update these numbers.
-const _: () = assert!(std::mem::size_of::<ShmHeader>() == 3560, "the header layout changed -- bump SHM_VERSION");
+const _: () = assert!(std::mem::size_of::<ShmHeader>() == 3568, "the header layout changed -- bump SHM_VERSION");
+const _: () = assert!(std::mem::offset_of!(ShmHeader, server_gpu_ms_bits) == 3560);
+const _: () = assert!(std::mem::offset_of!(ShmHeader, server_cpu_ms_bits) == 3564);
 const _: () = assert!(std::mem::offset_of!(ShmHeader, after_passes) == 3508, "layout changed -- bump SHM_VERSION");
 const _: () = assert!(std::mem::offset_of!(ShmHeader, after) == 3516, "layout changed -- bump SHM_VERSION");
 const _: () = assert!(std::mem::offset_of!(ShmHeader, settings_group) == 3556, "layout changed -- bump SHM_VERSION");
@@ -1372,6 +1378,8 @@ impl ShmHeader {
         self.server_frames_lo.store(0, Ordering::Relaxed);
         self.server_frames_hi.store(0, Ordering::Relaxed);
         self.server_eval_ms_bits.store(0, Ordering::Relaxed);
+        self.server_gpu_ms_bits.store(0, Ordering::Relaxed);
+        self.server_cpu_ms_bits.store(0, Ordering::Relaxed);
         self.server_upload_ms_bits.store(0, Ordering::Relaxed);
         self.server_readback_ms_bits.store(0, Ordering::Relaxed);
 
@@ -3213,7 +3221,7 @@ mod tests {
         // v26 appends the HDR verdict: every earlier field keeps its offset.
         assert_eq!(std::mem::offset_of!(ShmHeader, hdr_verdict_seq), std::mem::offset_of!(ShmHeader, preupscale_reason) + REASON_BYTES);
         assert_eq!(std::mem::offset_of!(ShmHeader, hdr_verdict) + HDR_VERDICT_BYTES, std::mem::offset_of!(ShmHeader, ngx_records));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.set_hdr_verdict("game outputs SDR");
         assert_eq!(h.hdr_verdict(), "game outputs SDR");
@@ -3230,7 +3238,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShmHeader, mask_sky), std::mem::offset_of!(ShmHeader, network) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, mask_motion_structure_bits) + 4, std::mem::offset_of!(ShmHeader, pass_feedback_bits));
         assert_eq!(std::mem::offset_of!(ShmHeader, pass_feedback_bits) + 4, std::mem::offset_of!(ShmHeader, scene_cuts));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.init_defaults();
         let m = h.mask_settings();
@@ -3254,7 +3262,7 @@ mod tests {
         // v20 appends the Network setting: every earlier field keeps its offset.
         assert_eq!(std::mem::offset_of!(ShmHeader, network), std::mem::offset_of!(ShmHeader, pass) + crate::MAX_PASSES * 28);
         assert_eq!(std::mem::offset_of!(ShmHeader, network) + 4, std::mem::offset_of!(ShmHeader, mask_sky));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.init_defaults();
         assert_eq!(h.network.load(Ordering::Relaxed), crate::enums::network::FULL, "the full network is the default");
@@ -3265,7 +3273,7 @@ mod tests {
         // v20's last word: every earlier field keeps its offset, and v21's fields follow it.
         assert_eq!(std::mem::offset_of!(ShmHeader, scene_cuts), std::mem::offset_of!(ShmHeader, pass_feedback_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, scene_cuts) + 4, std::mem::offset_of!(ShmHeader, preupscale_scale_bits));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.scene_cuts.store(5, Ordering::Relaxed);
         h.init_defaults();
@@ -3280,7 +3288,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PassColour>(), 12);
         assert_eq!(std::mem::offset_of!(ShmHeader, pass_colour), std::mem::offset_of!(ShmHeader, edit_lut_seq) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, pass_colour) + crate::MAX_PASSES * 12, std::mem::offset_of!(ShmHeader, placement));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.edit_lut_seq.store(9, Ordering::Relaxed);
         h.init_defaults();
@@ -3422,7 +3430,7 @@ mod tests {
     fn the_settings_game_is_appended_and_written_with_its_settings() {
         assert_eq!(std::mem::offset_of!(ShmHeader, settings_game), std::mem::offset_of!(ShmHeader, edit_highlight_protection_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, running_game) + 4, std::mem::offset_of!(ShmHeader, sharpen_cas_bits));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.settings_game.store(7, Ordering::Relaxed);
         h.running_game.store(7, Ordering::Relaxed);
@@ -3485,7 +3493,7 @@ mod tests {
         assert_eq!(at, 3300);
         assert_eq!(std::mem::offset_of!(ShmHeader, second_gpu_present_seq), at + 4);
         // v29 appends the presented frame's size after it.
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         assert_eq!(std::mem::offset_of!(ShmHeader, frame_width), at + 8 + REASON_BYTES);
         assert_eq!(std::mem::offset_of!(ShmHeader, frame_height), at + 12 + REASON_BYTES);
         // v30 appends the After DLSS group after it (`the_after_dlss_group_is_appended_and_starts_as_before`).
@@ -3508,7 +3516,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShmHeader, preupscale_reason_seq), std::mem::offset_of!(ShmHeader, clarity_edges_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, preupscale_reason), std::mem::offset_of!(ShmHeader, preupscale_reason_seq) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, preupscale_reason) + REASON_BYTES, std::mem::offset_of!(ShmHeader, hdr_verdict_seq));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         assert_eq!(crate::enums::preupscale_state::IDENTIFIED, 5);
         let h = ShmHeader::default();
         h.set_preupscale_reason("the colour input lacks TRANSFER_DST");
@@ -3526,7 +3534,7 @@ mod tests {
     fn the_sharpening_is_appended_and_starts_off() {
         assert_eq!(std::mem::offset_of!(ShmHeader, clarity_strength_bits), std::mem::offset_of!(ShmHeader, sharpen_cas_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, clarity_edges_bits) + 4, std::mem::offset_of!(ShmHeader, preupscale_reason_seq));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.init_defaults();
         assert_eq!(h.sharpen_settings_for_frame(), SharpenSettings::DEFAULT);
@@ -3601,13 +3609,14 @@ mod tests {
     /// the upscaler in everything: the passes, the model resolutions and every pass's settings and colour.
     #[test]
     fn the_after_dlss_group_is_appended_and_starts_as_before() {
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         assert_eq!(std::mem::offset_of!(ShmHeader, after_passes), std::mem::offset_of!(ShmHeader, frame_height) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, after_scale_bits), std::mem::offset_of!(ShmHeader, after_passes) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, after), std::mem::offset_of!(ShmHeader, after_scale_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, after_colour), std::mem::offset_of!(ShmHeader, after) + std::mem::size_of::<PassControl>());
         assert_eq!(std::mem::offset_of!(ShmHeader, settings_group), std::mem::offset_of!(ShmHeader, after_colour) + std::mem::size_of::<PassColour>());
-        assert_eq!(std::mem::offset_of!(ShmHeader, settings_group) + 4, std::mem::size_of::<ShmHeader>());
+        assert_eq!(std::mem::offset_of!(ShmHeader, settings_group) + 4, std::mem::offset_of!(ShmHeader, server_gpu_ms_bits));
+        assert_eq!(std::mem::offset_of!(ShmHeader, server_cpu_ms_bits) + 4, std::mem::size_of::<ShmHeader>());
         let h = ShmHeader::default();
         h.settings_group.store(crate::enums::settings_group::AFTER, Ordering::Relaxed);
         h.init_defaults();
@@ -3738,7 +3747,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShmHeader, preupscale_scale_bits), std::mem::offset_of!(ShmHeader, scene_cuts) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, pass_scale_bits), std::mem::offset_of!(ShmHeader, preupscale_scale_bits) + 4);
         assert_eq!(std::mem::offset_of!(ShmHeader, pass_scale_bits) + crate::MAX_PASSES * 4, std::mem::offset_of!(ShmHeader, edit_saturation_bits));
-        assert_eq!(crate::SHM_VERSION, 30);
+        assert_eq!(crate::SHM_VERSION, 31);
         let h = ShmHeader::default();
         h.preupscale_scale_bits.store(0.5f32.to_bits(), Ordering::Relaxed);
         h.pass_scale_bits[2].store(0.5f32.to_bits(), Ordering::Relaxed);

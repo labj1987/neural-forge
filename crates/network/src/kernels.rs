@@ -1,3 +1,133 @@
 //! The accepted Rust runtime PTX catalogue. NVIDIA's driver consumes these
 //! sources directly through VK_NV_cuda_kernel_launch on the borrowed game device.
 include!(concat!(env!("OUT_DIR"), "/nr_kernels.rs"));
+
+// Setup cache and receipts reuse peng-nrport 33463871 native/kernels.rs. Only
+// Blackwell is admitted here; no older-card backend is enabled by this cache.
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+pub const PTXAS_VERSION: &str = "12.9.86";
+pub fn identity() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update(format!("ptxas-{PTXAS_VERSION}-m64-O3-blackwell-raw-v1"));
+        for (name, source) in SOURCES {
+            h.update(name.as_bytes());
+            h.update([0]);
+            h.update(source.as_bytes());
+            h.update([0]);
+        }
+        format!("{:x}", h.finalize())
+    })
+}
+pub fn directory(root: &Path) -> PathBuf {
+    root.join(identity()).join("sm120")
+}
+pub fn for_device(root: &Path, device: u32) -> Result<PathBuf, String> {
+    if !(0x2b80..=0x2fff).contains(&device) {
+        return Err("NVX neural kernels require a supported NVIDIA Blackwell device".into());
+    }
+    Ok(directory(root))
+}
+pub fn verified(folder: &Path) -> bool {
+    let Some(manifest) = std::fs::read(folder.join("manifest.json")).ok().and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok()) else {
+        return false;
+    };
+    manifest.len() == SOURCES.len()
+        && SOURCES.iter().all(|(name, _)| {
+            std::fs::read(folder.join(format!("{name}.cubin")))
+                .is_ok_and(|b| !b.is_empty() && manifest.get(*name).is_some_and(|digest| *digest == format!("{:x}", Sha256::digest(&b))))
+        })
+}
+fn seal(folder: &Path) -> Result<(), String> {
+    let manifest: BTreeMap<String, String> = SOURCES
+        .iter()
+        .map(|(name, _)| {
+            let b = std::fs::read(folder.join(format!("{name}.cubin"))).map_err(|e| e.to_string())?;
+            if b.is_empty() {
+                return Err(format!("empty compiled kernel {name}"));
+            }
+            Ok((name.to_string(), format!("{:x}", Sha256::digest(b))))
+        })
+        .collect::<Result<_, String>>()?;
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    neural_forge_model::write_atomic(&folder.join("manifest.json"), &bytes, 0o600).map_err(|e| e.to_string())
+}
+/// Setup only. Reuse the reference compiler version, flags, source catalogue,
+/// content receipts and complete-generation publication; never compile in play.
+/// The caller supplies Neural Forge-owned output/scratch and an explicit compiler.
+pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(usize, usize)) -> Result<PathBuf, String> {
+    let output = directory(root);
+    if verified(&output) {
+        return Ok(output);
+    }
+    let version = std::process::Command::new(compiler).arg("--version").output().map_err(|e| format!("kernel compiler {}: {e}", compiler.display()))?;
+    if !version.status.success() || !String::from_utf8_lossy(&version.stdout).contains(&format!("V{PTXAS_VERSION}")) {
+        return Err(format!("NVX setup requires the pinned ptxas {PTXAS_VERSION} compiler"));
+    }
+    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    let work = scratch.join(format!("nvx-kernels-{}", std::process::id()));
+    std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    struct Work(PathBuf);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let work = Work(work);
+    for (i, (name, source)) in SOURCES.iter().enumerate() {
+        let ptx = work.0.join(format!("{name}.ptx"));
+        let cubin = work.0.join(format!("{name}.cubin"));
+        std::fs::write(&ptx, source).map_err(|e| e.to_string())?;
+        let out = std::process::Command::new(compiler)
+            .args(["-m64", "-O3", "-arch=sm_120", "--set-texmode-raw=true"])
+            .arg("-o")
+            .arg(&cubin)
+            .arg(&ptx)
+            .output()
+            .map_err(|e| e.to_string())?;
+        std::fs::remove_file(ptx).map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("NVX kernel {name}: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        progress(i + 1, SOURCES.len());
+    }
+    seal(&work.0)?;
+    std::fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
+    if output.exists() {
+        if verified(&output) {
+            return Ok(output);
+        }
+        // A stale/corrupt receipt is not silently overwritten while a network
+        // may use it. Setup names the exact Neural Forge cache to remove.
+        return Err(format!("{} contains an incomplete NVX generation; close the game, remove that directory and prepare again", output.display()));
+    }
+    std::fs::rename(&work.0, &output).map_err(|e| e.to_string())?;
+    Ok(output)
+}
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn cache_requires_complete_source_keyed_generation_and_exact_contents() {
+        let root = std::env::temp_dir().join(format!("neural-forge-nvx-cache-{}", std::process::id()));
+        let folder = directory(&root);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(!verified(&folder));
+        for (name, _) in SOURCES {
+            std::fs::write(folder.join(format!("{name}.cubin")), b"compiled fixture").unwrap();
+        }
+        seal(&folder).unwrap();
+        assert!(verified(&folder));
+        std::fs::write(folder.join(format!("{}.cubin", SOURCES[0].0)), b"changed").unwrap();
+        assert!(!verified(&folder));
+        assert!(for_device(&root, 0x2786).is_err());
+        assert!(for_device(&root, 0x2f04).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -8,6 +8,7 @@ pub struct Adapter {
     pub vendor: u32,
     pub device: u32,
     pub amd: Result<(), String>,
+    pub nvidia: Result<neural_forge_network::launch::Kind, String>,
 }
 
 /// Query the installed loader and driver. Never creates a logical device,
@@ -35,7 +36,19 @@ pub fn probe() -> Result<Vec<Adapter>, String> {
                 } else {
                     Err("AMD network requires an AMD RDNA 4 discrete GPU with Mesa RADV".into())
                 };
-                Ok(Adapter { name, vendor: properties.vendor_id, device: properties.device_id, amd })
+                let nvidia = if properties.vendor_id == 0x10de {
+                    unsafe {
+                        neural_forge_network::device_contract::device_launch(
+                            entry.static_fn().get_instance_proc_addr,
+                            instance.handle(),
+                            vk::API_VERSION_1_3,
+                            physical,
+                        )
+                    }
+                } else {
+                    Err("NVIDIA network requires a supported NVIDIA device".into())
+                };
+                Ok(Adapter { name, vendor: properties.vendor_id, device: properties.device_id, amd, nvidia })
             })
             .collect()
     })();

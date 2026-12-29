@@ -6,7 +6,7 @@ MIT (full text in LICENSE-MIT). The task's read-only checkout is the source;
 no files come from the older December stub or PengVIn's 0.1.1 host.
 
 - `shaders/rdna4/`: unchanged Linux GLSL, includes and all three pipeline JSON tables.
-- `shaders/passes/`: unchanged runtime_alpha, runtime_depth, runtime_blit,
+- `shaders/passes/`: unchanged runtime_alpha, runtime_blit,
   motion_luma and motion_estimate shaders. No UI, ReShade or RenoDX pass is imported.
 - `tables/{full,small}.txt`: lossless textual conversion of
   `linux/src/core/nr_native_plan_data_cc_{silver_aardwold,small_fp8}.hpp`.
@@ -85,11 +85,7 @@ no files come from the older December stub or PengVIn's 0.1.1 host.
   RGB direct-blit fallback list (including SNORM, shared-exponent float and
   16-bit packed colour) is admitted through the same checked route.
   Depth selection is opt-in at construction
-  and accepts R16F/R32F colour-aspect sources. `sampled_image.rs` supplies
-  fresh, immutable sampled game-image views and the original scalar depth
-  extraction pass for depth/stencil formats. `Owner::set_sampled_motion`
-  reuses the temporal pipelines with new descriptors for full-resolution
-  linear/clamped or point/clamped motion. Reversible mode 0..4 tags
+  and accepts R16F/R32F colour-aspect sources. Reversible mode 0..4 tags
   the history's caller-encoding domain, restarting its gate/seed on a change;
   colour transforms belong to the outer composition, as in the original Runtime.
   Explicit resize carry follows `Runtime::carry_history`, retaining seed,
@@ -114,9 +110,12 @@ and validates every result with `spirv-val`. The ordinary check uses only hashes
 and SPIR-V validation and needs no compiler. All sources, includes, tables,
 generated markers and outputs are covered by `shaders.sha256`.
 
-This crate is not connected to the layer. It has graph recording and a limited
-frame/history owner, with no R9700 output validation yet; it must not be offered
-as an AMD backend. The test-only `card` example supplies common deterministic
+The layer connects this crate's Runtime/Owner at finished frames on RDNA 4/RADV.
+NVIDIA alone supports injection inside the upscaler. The layer disables AMD
+history and uses the original compute-blit shader on its own compute queues.
+The manager's layer/crate precomposition proof is `amd_finished_card_proof` in
+the layer tests; it is ignored on lavapipe. See the current NFRUST report for
+validation actually run. The test-only `card` example supplies common deterministic
 fixtures/transfers for the Rust host and ORIGINAL complete C++ Runtime through
 `.tracker/card/host.cpp`. `cargo xtask amd-card-bundle` builds that test folder;
 the example's `compare` command compares actual output bytes for both history
@@ -152,16 +151,12 @@ The shared GUI/CLI model operation invokes the existing preparation code on
 its background executor. Doctor/window admission findings reuse Support::query.
 `device_contract.rs` reuses the NVIDIA port's proven read-only chain copier with
 AMD-specific requirements; it neither enables an NVIDIA extension nor reports
-physical support as the successful game's enabled feature snapshot. The layer's
-record/evaluate boundary and production frame connection remain under integration.
-
-The subsequent round-8 transfer from the same reference worktree includes
-`sampled_image.rs`, immutable sampled-motion descriptors, point sampling and
-the matching card harness's `compare-sampled`, `compare-point` and
-`compare-regions` suites. No neural shader, SPIR-V, weight table or model
-preparation changed in that transfer. Scalar depth extraction, source
-preservation and descriptor rebinding are checked on lavapipe. These checks
-do not establish neural parity for the new routes on an RDNA 4 card.
+physical support as the successful game's enabled feature snapshot.
+The owner, kernel descriptors and card harness use the accepted pre-sampled
+adapter version from this tree's 7787fda. The later unused sampled-motion,
+depth/stencil (including its unused runtime_depth shader) and NGX record-ingress adapters were removed for the finished-frame
+release. No neural shader, SPIR-V or weight table changed. Layer controls retain
+the application's existing 0..4 range at the owner boundary.
 
 Ignored original-source CPU comparisons read their scaffolds from the explicit
 `NEURAL_FORGE_TEST_AMD_ORACLES` directory (the reference job's external

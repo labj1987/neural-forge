@@ -308,7 +308,9 @@ pub fn main(args: &[String]) -> ExitCode {
         ["serve"] => sh::finish(serve()),
         ["--self-test"] => sh::finish(self_test()),
         _ => {
-            sh::say("cargo xtask pad serve\nVirtual Xbox 360 controller. Commands: A B X Y START BACK LB RB UP DOWN LEFT RIGHT; HOLD A 1.5; WAIT 0.5; STICK x y secs; RSTICK x y secs; QUIT.\nFIFO: /tmp/neural-forge-<uid>/pad.fifo");
+            sh::say(
+                "cargo xtask pad serve\nVirtual Xbox 360 controller. Commands: A B X Y START BACK LB RB UP DOWN LEFT RIGHT; HOLD A 1.5; WAIT 0.5; STICK x y secs; RSTICK x y secs; QUIT.\nFIFO: /tmp/neural-forge-<uid>/pad.fifo",
+            );
             ExitCode::SUCCESS
         }
     }

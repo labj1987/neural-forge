@@ -33,7 +33,7 @@ impl Owner {
         let storage = Storage::new(ctx, size[0], size[1])?;
         // SAFETY: caller retains graph; storage is retained in this owner.
         let passes = unsafe { Passes::new(ctx, &storage, graph) }?;
-        let noise = Kernel::load(ctx, "nr_before_noise")?;
+        let noise = Kernel::load(ctx, "nr_before_noise", None)?;
         let features = ctx.address(graph.features);
         Ok(Self {
             ctx: ctx.clone(),
@@ -158,16 +158,20 @@ impl Owner {
                 std::ptr::from_ref(&noise_seed).cast(),
                 std::ptr::from_ref(&exposure).cast(),
             ];
-            let info = vk::CudaLaunchInfoNV::default()
-                .function(self.noise.function)
-                .grid_dim_x((fw * fh).div_ceil(256))
-                .grid_dim_y(1)
-                .grid_dim_z(1)
-                .block_dim_x(256)
-                .block_dim_y(1)
-                .block_dim_z(1)
-                .params(&args);
-            (self.ctx.cuda.cmd_cuda_launch_kernel_nv)(cmd, &info);
+            let launch = super::launch_args::Launch {
+                entry: "nr_before_noise".into(),
+                arguments: super::launch_args::Arguments::Noise(super::launch_args::Noise {
+                    features: self.features,
+                    width: fw,
+                    height: fh,
+                    seed: noise_seed,
+                    seed_buffer: exposure,
+                }),
+                grid: [(fw * fh).div_ceil(256), 1, 1],
+                block: [256, 1, 1],
+                shared_bytes: 0,
+            };
+            self.ctx.launch.record(cmd, self.noise.function, &launch, &args)?;
             memory(&self.device, cmd, Barrier::Compute);
         }
         self.initialized = true;

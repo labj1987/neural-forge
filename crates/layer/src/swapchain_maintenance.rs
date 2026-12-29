@@ -1,6 +1,6 @@
 //! `swapchainMaintenance1` on the game's device, for the present fences the layer chains to the
 //! presents it adds semaphores to (`crate::present_sync`): `VK_KHR_swapchain_maintenance1` (else
-//! `VK_EXT_swapchain_maintenance1`) and its feature, added at `vkCreateDevice` on an NVIDIA device that
+//! `VK_EXT_swapchain_maintenance1`) and its feature, added at `vkCreateDevice` on an admitted NVIDIA/RDNA 4 device that
 //! offers them when the application did not enable them itself.
 //!
 //! Each device extension depends on an instance extension (`VK_KHR_surface_maintenance1`,

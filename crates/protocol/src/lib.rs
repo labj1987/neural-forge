@@ -104,7 +104,8 @@ pub const SHM_MAGIC: u32 = u32::from_le_bytes(*b"NFR1");
 /// The header layout version. A mismatch (matching magic, different version) means
 /// another process in the chain is out of date; the GUI/CLI side refuses such a header
 /// untouched (`mapping::OpenError::WrongVersion`) rather than half-read or reinitialize it.
-pub const SHM_VERSION: u32 = 30;
+// v31 appends finished-frame GPU timestamps and worker thread CPU time.
+pub const SHM_VERSION: u32 = 31;
 
 pub const MAX_W: u32 = 7680;
 pub const MAX_H: u32 = 4320;

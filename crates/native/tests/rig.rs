@@ -1781,3 +1781,91 @@ fn rust_boundary_captures_match_the_frozen_cpp_graph() {
         g.instance.destroy_instance(None);
     }
 }
+
+/// The same file-only frozen head proof on CUDA launch and binary import. The
+/// external oracle is read-only; no C++ module needs to run on the NVX device.
+#[test]
+#[ignore = "offscreen NVIDIA card, explicit model/frozen-head paths, and exclusive gpu.lock required"]
+fn the_native_facade_matches_saved_heads_on_either_kernel_interface() {
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path");
+    let heads = std::env::var_os("NEURAL_FORGE_NATIVE_HEADS").map(PathBuf::from).expect("explicit read-only frozen heads");
+    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
+    std::fs::create_dir(&cache).expect("exclusive scratch cache");
+    struct Cache(PathBuf);
+    impl Drop for Cache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cache = Cache(cache);
+    let g = gpu_from_contract(true);
+    let d = &g.device;
+    // SAFETY: private rig handles and queues, completed submissions and explicit
+    // recording reset precede each owner close and device teardown.
+    unsafe {
+        let kind = neural_forge_network::device_contract::device_launch(
+            g._entry.static_fn().get_instance_proc_addr,
+            g.instance.handle(),
+            vk::API_VERSION_1_3,
+            g.physical,
+        )
+        .unwrap();
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let own_pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.compute).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let own = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(own_pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        let own_queue = d.get_device_queue(g.compute, 1);
+        for (w, h) in [(640, 360), (960, 540), (1280, 720), (1486, 836), (1708, 960), (1920, 1080), (2228, 1253), (2560, 1440), (3840, 2160)] {
+            for shared in [false, true] {
+                let _shared = SharedActivations::set(shared);
+                for chain in [false, true] {
+                    let expected =
+                        std::fs::read(heads.join(format!("head-{w}x{h}-chain-{}.f32", u32::from(chain)))).expect("required frozen head is read, never created");
+                    let before = device_local_usage(&g);
+                    let mut net = open_network(&g, &model, chain);
+                    let probe = net.memory_probe();
+                    let f = net.build(w, h).unwrap();
+                    let input = pattern(f.features_bytes);
+                    assert_eq!(f.head_bytes as usize, expected.len());
+                    for inline in [false, true] {
+                        let actual = run_head(&g, queue, cmd, &f, &input, |cb| {
+                            if inline {
+                                net.record_graph_at(0, HOLD_SLOTS - 1, cb).unwrap()
+                            } else {
+                                d.cmd_execute_commands(cb, &[net.graph_commands()])
+                            }
+                        });
+                        assert!(actual.as_chunks::<4>().0.iter().all(|v| f32::from_ne_bytes(*v).is_finite()));
+                        assert!(actual == expected, "{kind:?} {w}x{h} shared={shared} chain={chain} inline={inline}: frozen head differs");
+                        d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+                    }
+                    let actual = run_head(&g, own_queue, own, &f, &input, |cb| d.cmd_execute_commands(cb, &[net.graph_commands_own()]));
+                    assert!(actual == expected, "{kind:?} own-family frozen head differs");
+                    d.reset_command_buffer(own, vk::CommandBufferResetFlags::empty()).unwrap();
+                    assert_eq!(net.chain_timeout_count(), 0);
+                    drop(net);
+                    assert_eq!(probe.live_bytes(), 0);
+                    drop(probe);
+                    assert_eq!(device_local_usage(&g), before, "zero added device-local heap after close");
+                    eprintln!("frozen head {kind:?} {w}x{h} shared={shared} chain={chain}: inline/secondary/own exact, tracked=0 added_heap=0");
+                }
+            }
+        }
+        d.destroy_command_pool(own_pool, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}

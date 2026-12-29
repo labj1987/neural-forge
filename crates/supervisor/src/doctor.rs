@@ -265,9 +265,33 @@ pub fn run(roots: &Roots) -> Vec<Finding> {
     let manifest = check_manifest(roots);
     let manifest_ok = manifest.severity == Severity::Ok;
     out.push(manifest);
-    out.extend(check_gpu(roots));
-    out.extend(check_amd_driver((roots.network_driver)()));
-    let gpus = query_gpus(roots);
+    let drivers = (roots.network_driver)();
+    let amd_only = drivers.as_ref().is_ok_and(|a| a.iter().any(|a| a.vendor == 0x1002) && !a.iter().any(|a| a.vendor == 0x10de));
+    let binary_only = drivers.as_ref().is_ok_and(|a| {
+        a.iter().any(|a| a.nvidia == Ok(neural_forge_network::launch::Kind::Binary))
+            && !a.iter().any(|a| a.nvidia == Ok(neural_forge_network::launch::Kind::Cuda))
+    });
+    if !amd_only && !binary_only {
+        out.extend(check_gpu(roots));
+    }
+    out.extend(check_nvidia_driver(drivers.as_ref().ok().map(Vec::as_slice).unwrap_or(&[]), &roots.model_dir));
+    if drivers.as_ref().is_ok_and(|a| a.iter().any(|a| a.amd.is_ok())) {
+        let cfg = crate::Config::load_from(&roots.config_file.to_string_lossy());
+        let small = cfg.settings.get("set_network").is_some_and(|v| v.trim() == "1");
+        let model = if small { neural_forge_amd_network::Model::Small } else { neural_forge_amd_network::Model::Full };
+        let path = roots.model_dir.join("amd").join(format!("{}.bin", model.name()));
+        if !path.is_file() {
+            out.push(Finding::new(
+                "amd-model",
+                Severity::Failure,
+                "The selected AMD model pack is missing",
+                path.display().to_string(),
+                Some("Prepare your own nvngx_dlssnr.dll again in Setup.".into()),
+            ));
+        }
+    }
+    out.extend(check_amd_driver(drivers));
+    let gpus = if amd_only || binary_only { Gpus::Missing } else { query_gpus(roots) };
     out.extend(check_compute_capability(&gpus));
     let events = state_log::read_dir_events(&roots.state_dir);
     let session = events.as_ref().ok().and_then(|e| last_session(e));
@@ -311,9 +335,11 @@ pub fn run(roots: &Roots) -> Vec<Finding> {
         }
     }
     out.extend(check_steam(roots));
-    out.extend(check_proton(roots));
-    out.extend(check_ngx_versions(roots));
-    out.extend(check_xid(roots));
+    if !amd_only && !binary_only {
+        out.extend(check_proton(roots));
+        out.extend(check_ngx_versions(roots));
+        out.extend(check_xid(roots));
+    }
     out.extend(check_input_group(roots));
     out.extend(check_session_log(roots, events.as_deref().map_err(|e| e.kind()), session.as_deref()));
     if let Ok(events) = events.as_deref() {
@@ -513,7 +539,7 @@ fn check_manifest(roots: &Roots) -> Finding {
                 "the layer manifest is not valid JSON: the Vulkan loader ignores it",
                 format!("{shown}: {e}"),
                 install(),
-            )
+            );
         }
     };
     let Some(library) = json["layer"]["library_path"].as_str() else {
@@ -544,7 +570,7 @@ fn check_amd_driver(probe: Result<Vec<crate::driver::Adapter>, String>) -> Vec<F
         .filter(|a| a.vendor == 0x1002)
         .map(|a| {
             let (severity, summary) = match a.amd {
-                Ok(()) => (Severity::Info, format!("{} offers the RDNA 4 network features; AMD frame integration is not ready", a.name)),
+                Ok(()) => (Severity::Info, format!("{}: AMD: finished frame only. Inside the upscaler: NVIDIA only", a.name)),
                 Err(why) => (if another_backend { Severity::Info } else { Severity::Failure }, format!("{} cannot run the AMD network: {why}", a.name)),
             };
             Finding::new(
@@ -559,6 +585,30 @@ fn check_amd_driver(probe: Result<Vec<crate::driver::Adapter>, String>) -> Vec<F
 }
 
 // ---- the GPU and driver --------------------------------------------------------------------------
+
+fn check_nvidia_driver(adapters: &[crate::driver::Adapter], model: &Path) -> Vec<Finding> {
+    use neural_forge_network::launch::Kind;
+    adapters
+        .iter()
+        .filter(|a| a.vendor == 0x10de)
+        .map(|a| {
+            let (severity, summary, action) = match &a.nvidia {
+                Ok(Kind::Cuda) => (Severity::Info, format!("{} offers the CUDA kernel launch route", a.name), None),
+                Ok(Kind::Binary) => {
+                    let ready =
+                        neural_forge_network::kernels::for_device(&model.join("kernels"), a.device).is_ok_and(|p| neural_forge_network::kernels::verified(&p));
+                    (
+                        Severity::Info,
+                        format!("{} offers binary import; {}", a.name, if ready { "NVX kernels prepared" } else { "NVX kernels missing or stale" }),
+                        (!ready).then(|| "Prepare your nvngx_dlssnr.dll again in Setup on this driver.".into()),
+                    )
+                }
+                Err(why) => (Severity::Failure, format!("{} cannot run the NVIDIA network: {why}", a.name), None),
+            };
+            Finding::new("network-driver", severity, summary, "Physical support is not a claim that the game ran the network", action)
+        })
+        .collect()
+}
 
 /// The "Model:" line of every `driver/nvidia/gpus/*/information` under `proc_root`, sorted by bus.
 fn gpu_models(proc_root: &Path) -> Vec<(PathBuf, String)> {
@@ -673,7 +723,7 @@ fn check_compute_capability(gpus: &Gpus) -> Vec<Finding> {
                 "nvidia-smi failed, so the GPU's compute capability is unknown",
                 format!("nvidia-smi {}: {why}", SMI_QUERY.join(" ")),
                 Some(format!("Run `nvidia-smi {}` to see why.", SMI_QUERY.join(" "))),
-            )]
+            )];
         }
         Gpus::Listed(list) => list,
     };
@@ -882,8 +932,12 @@ fn check_never_attached(roots: &Roots, manifest_ok: bool, evidence: String) -> F
     }
     let numbered = causes.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect::<Vec<_>>().join("\n");
     let fix = match &launch {
-        Some(LaunchOptionState::Missing { game, option }) => format!("Set {game}'s launch options to `{option}` (Steam: the game's Properties > General), then start it."),
-        Some(LaunchOptionState::NoneEnabled) => format!("Switch the game on in the Setup tab's Steam games list (or `neural-forge-cli enable GAME`) with Steam closed, then start it. By hand: `{GENERIC_OPTION}`."),
+        Some(LaunchOptionState::Missing { game, option }) => {
+            format!("Set {game}'s launch options to `{option}` (Steam: the game's Properties > General), then start it.")
+        }
+        Some(LaunchOptionState::NoneEnabled) => format!(
+            "Switch the game on in the Setup tab's Steam games list (or `neural-forge-cli enable GAME`) with Steam closed, then start it. By hand: `{GENERIC_OPTION}`."
+        ),
         _ => format!("Check the game's launch options for `{GENERIC_OPTION}`, then start the game again (a running game keeps the layer it started with)."),
     };
     Finding::new(
@@ -952,7 +1006,7 @@ fn check_proton(roots: &Roots) -> Vec<Finding> {
                 "the NGX wrapper for Proton is not installed: no game can hand Neural Forge DLSS's parameters",
                 wrapper.display().to_string(),
                 Some("Install Neural Forge again from its AppImage (the Setup tab or `neural-forge-cli install --appdir`).".into()),
-            )]
+            )];
         }
     };
     let dirs: Vec<&Path> = roots.driver_lib_dirs.iter().map(PathBuf::as_path).collect();
@@ -1393,7 +1447,7 @@ fn check_cannot_run(hdr: Option<&neural_forge_protocol::ShmHeader>, session: Opt
         Severity::Failure,
         format!("the GPU cannot run the network: it lacks {first}"),
         evidence.join("\n"),
-        Some(format!("Update the NVIDIA driver (the network needs {first}); on an RTX 20 or 30-series card no driver adds it.")),
+        Some(format!("The selected device/driver must offer {first}. The network-driver finding lists the available backend and its missing features.")),
     )]
 }
 
@@ -1501,9 +1555,13 @@ pub fn xid_lines(roots: &Roots) -> String {
 /// What the README's Known issues say about an Xid number.
 fn xid_meaning(number: u32) -> Option<&'static str> {
     match number {
-        109 => Some("CTX_SWITCH_TIMEOUT, a GPU hang: a widely reported NVIDIA Linux driver bug under Proton, also seen in games with no DLSS or neural rendering at all"),
+        109 => Some(
+            "CTX_SWITCH_TIMEOUT, a GPU hang: a widely reported NVIDIA Linux driver bug under Proton, also seen in games with no DLSS or neural rendering at all",
+        ),
         119 => Some("a GPU hang: a widely reported NVIDIA Linux driver bug under Proton, also seen in games with no DLSS or neural rendering at all"),
-        13 | 32 => Some("a GPU fault; seen intermittently in Remnant II and the Black Myth: Wukong Benchmark Tool with frame generation on (README, Known issues)"),
+        13 | 32 => {
+            Some("a GPU fault; seen intermittently in Remnant II and the Black Myth: Wukong Benchmark Tool with frame generation on (README, Known issues)")
+        }
         _ => None,
     }
 }
@@ -1523,7 +1581,7 @@ fn check_xid(roots: &Roots) -> Vec<Finding> {
                 "the kernel log could not be read, so GPU faults (Xid) are unknown",
                 format!("{command}: {why}"),
                 Some(format!("Run `sudo {command} | grep 'NVRM: Xid'`, or add yourself to the systemd-journal group.")),
-            )]
+            )];
         }
         CommandOutput::Missing => {
             return vec![Finding::new(
@@ -1532,7 +1590,7 @@ fn check_xid(roots: &Roots) -> Vec<Finding> {
                 "journalctl is not installed, so GPU faults (Xid) are unknown",
                 command,
                 Some("Run `sudo dmesg | grep 'NVRM: Xid'`.".into()),
-            )]
+            )];
         }
     };
     let xids: Vec<Xid> = text.lines().filter_map(parse_xid).collect();
@@ -1674,7 +1732,7 @@ fn check_session_log(roots: &Roots, events: Result<&[state_log::Event], std::io:
                 "no game has run with this version's layer yet (no state log)",
                 format!("{shown} does not exist"),
                 None,
-            )]
+            )];
         }
         Err(kind) => return vec![Finding::new(CHECK, Severity::Info, format!("the layer's state log cannot be read: {kind}"), shown, None)],
         Ok(_) => {}
@@ -1813,16 +1871,34 @@ mod tests {
 
     #[test]
     fn amd_driver_findings_keep_exact_missing_features_and_do_not_claim_runtime_support() {
-        let adapter = |amd| crate::driver::Adapter { name: "RDNA 4 fixture".into(), vendor: 0x1002, device: 0x7550, amd };
+        let adapter = |amd| crate::driver::Adapter { name: "RDNA 4 fixture".into(), vendor: 0x1002, device: 0x7550, amd, nvidia: Err("not NVIDIA".into()) };
         let missing = check_amd_driver(Ok(vec![adapter(Err("AMD network requires shaderFloat8".into()))]));
         assert_eq!(missing[0].severity, Severity::Failure);
         assert!(missing[0].summary.contains("shaderFloat8"));
         let capable = check_amd_driver(Ok(vec![adapter(Ok(()))]));
         assert_eq!(capable[0].severity, Severity::Info);
-        assert!(capable[0].summary.contains("integration is not ready"));
-        let other = crate::driver::Adapter { name: "NVIDIA fixture".into(), vendor: 0x10de, device: 1, amd: Err("not AMD".into()) };
+        assert!(capable[0].summary.contains("AMD: finished frame only. Inside the upscaler: NVIDIA only"));
+        let other = crate::driver::Adapter {
+            name: "NVIDIA fixture".into(),
+            vendor: 0x10de,
+            device: 1,
+            amd: Err("not AMD".into()),
+            nvidia: Ok(neural_forge_network::launch::Kind::Cuda),
+        };
         let mixed = check_amd_driver(Ok(vec![adapter(Err("RDNA 4 required".into())), other]));
         assert_eq!(mixed[0].severity, Severity::Info, "an unsupported secondary GPU must not fail the usable NVIDIA system");
+    }
+
+    #[test]
+    fn amd_only_diagnosis_does_not_ask_for_nvidia_driver_or_proton_wrapper() {
+        let mut f = quiet();
+        f.roots.network_driver = Box::new(|| {
+            Ok(vec![crate::driver::Adapter { name: "RDNA 4 fixture".into(), vendor: 0x1002, device: 0x7550, amd: Ok(()), nvidia: Err("not NVIDIA".into()) }])
+        });
+        f.roots.nvidia_smi = Box::new(|_| panic!("AMD diagnosis must not run nvidia-smi"));
+        let findings = run(&f.roots);
+        assert!(findings.iter().all(|f| !matches!(f.check, "nvidia-module" | "proton" | "compute-capability")));
+        assert!(findings.iter().any(|f| f.summary.contains("AMD: finished frame only")));
     }
 
     fn quiet() -> Fixture {
@@ -2422,7 +2498,10 @@ mod tests {
         let v = check_attached(&f.roots, mapping.header(), true);
         assert!(v.evidence.contains("1. Cyberpunk 2077's Steam launch options lack"), "{}", v.evidence);
         assert!(!v.evidence.contains("3."), "an installed manifest is not a cause");
-        assert_eq!(v.fix.unwrap(), "Set Cyberpunk 2077's launch options to `NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_TARGET_EXE=Cyberpunk2077.exe %command%` (Steam: the game's Properties > General), then start it.");
+        assert_eq!(
+            v.fix.unwrap(),
+            "Set Cyberpunk 2077's launch options to `NEURAL_FORGE_ENABLE=1 NEURAL_FORGE_TARGET_EXE=Cyberpunk2077.exe %command%` (Steam: the game's Properties > General), then start it."
+        );
         f.roots.launch_option_state = Some(LaunchOptionState::Present);
         assert!(check_attached(&f.roots, mapping.header(), true).evidence.contains("1. the game was already running"));
         // A heartbeat: attached.
@@ -2448,7 +2527,12 @@ mod tests {
                 apps.push_str(&format!("\t\t\t\t\t\"{appid}\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"{options}\"\n\t\t\t\t\t}}\n"));
             }
         }
-        write(&root.join("userdata/1/config/localconfig.vdf"), &format!("\"UserLocalConfigStore\"\n{{\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"apps\"\n\t\t\t\t{{\n{apps}\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n"));
+        write(
+            &root.join("userdata/1/config/localconfig.vdf"),
+            &format!(
+                "\"UserLocalConfigStore\"\n{{\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"apps\"\n\t\t\t\t{{\n{apps}\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n"
+            ),
+        );
         f.roots.steam_roots.push(crate::steam::Root { path: root, flatpak });
     }
 

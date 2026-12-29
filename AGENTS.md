@@ -50,13 +50,31 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
 - The imported RDNA 4 implementation is `crates/amd-network`, from the accepted `peng-nfamd`
   worktree. Keep its MIT notice, committed shaders and tested model preparation. The shared Setup/CLI
-  operation prepares packs from the same explicit user DLL. It is not selected by the layer yet:
-  `.tracker/NFRUST-REPORT.md` records the missing record-authorized evaluate boundary and frame connection.
+  operation prepares packs from the same explicit user DLL. The layer admits RDNA 4/RADV
+  through its successful device-create feature snapshot and runs the AMD Owner at the finished
+  frame only (`preupscale/backend.rs`). Inside the upscaler stays NVIDIA-only. AMD uses no
+  motion or depth, resets history every frame and fixes its seed; NVIDIA history is unchanged.
+  Reuse the reference runtime's compute-blit shader on spare compute queues, never a graphics
+  blit on RADV's compute-only queue or a synchronous wait on the game's queue.
   Its shader assets are checked by `cargo xtask check-amd-shaders` (and `--self-test`).
-  `sampled_image` prepares fresh views and depth/stencil extraction before frame
-  recording. Retain the source image, views, descriptors and extracted output
-  through GPU completion AND reset/free of every recording that names them.
-  Sampled-motion/depth scalar validation does not prove neural card parity.
+  Full-resolution AMD frames use `resident_frame` leases and binary semaphores between
+  capture, compute and composition; SHM frame pointers are identities, never CPU-accessed
+  frames. Keep HUD movement in compute. `server_gpu_ms` is timestamp time and
+  `server_cpu_ms` is worker thread CPU time; `server_eval_ms` remains wall time.
+  Owners and resources survive completion AND reset/free of every recording naming them.
+  The manager's R9700 proof is `amd_finished_card_proof` (ignored in lavapipe tests).
+- `crates/network/src/launch.rs` is the kernel interface border: prefer an offered
+  `VK_NV_cuda_kernel_launch`, otherwise `VK_NVX_binary_import`. Keep ash and typed
+  parameters for both. NVX uses setup-compiled, source-keyed Blackwell cubins and
+  never creates the proprietary route's Float8/cooperative-matrix GLSL programs.
+  Model setup reuses PengVIn's pinned ptxas archive/flags; normal builds and play
+  run no compiler and fetch nothing. `check-pins` covers the compiler URL, SHA and
+  cache version together. Preserve GPL-3.0-or-later for PengVIn import/setup code
+  (`crates/network/LICENSE-GPL`, `NOTICE-PENGVIN`) alongside the numerical MIT code.
+  Physical features and successful create inputs decide admission, not a driver name.
+  See `.tracker/NVK-CAPABILITIES.md` for the stock/patched-driver distinction and
+  the current report for actual hardware proof. No older NVIDIA or AMD card path
+  is added by the NVX cache.
 - The Rust graph's counter edges and activation lifetimes change together: launches between actual
   barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4
   conversion follows the native GLSL's non-saturating overflow; replacing it with a saturating conversion

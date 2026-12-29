@@ -31,7 +31,7 @@ The application's native facade calls these Rust owners directly. Both networks,
 all nine comparison sizes, both memory layouts and synchronization modes passed
 byte-exact head checks against the frozen external C++ oracle. Block/transition
 boundary captures also passed. See `.tracker/NFRUST-REPORT.md` for evidence and
-remaining backend work. The unfused developer diagnosis is retired.
+remaining backend work.
 
 The Rust native shader catalogue reuses all 13 tensor `.comp` sources and their
 three GLSL helpers verbatim from this project's OpenDLSS-NR tree. The current
@@ -47,3 +47,15 @@ native API using per-device Vulkan resources. See the migration report for the l
 The device-chain copier exposes the same owned-prefix/read-only-tail mechanism
 for the AMD contract. NVIDIA's original requirement list and core bits remain
 unchanged; AMD supplies its own admitted requirements and enabled snapshot.
+
+
+The NV/NVX launch border chooses the offered extension, preferring
+VK_NV_cuda_kernel_launch and otherwise VK_NVX_binary_import. NVX uses the
+same typed launch scalars, dimensions and dynamic shared memory, and the
+setup-compiled source-keyed cache adapted from the reference. The native GLSL
+programs are not created on that route. Its numerical/card parity is an open
+proof in the current report; source connection alone does not establish it.
+NVX ownership and setup/compiler integration from PengVIn's vk/cuda.rs and
+setup/kernels.rs retain GPL-3.0-or-later in LICENSE-GPL/NOTICE-PENGVIN. The
+native numerical graph and kernels retain MIT. The normal build invokes no
+compiler or network fetch; optional ptxas preparation happens at explicit setup.

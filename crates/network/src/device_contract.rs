@@ -12,6 +12,7 @@ include!("device_chain_sizes.rs");
 
 /// A required VkBool32 field in a Vulkan feature node.
 /// Used by the shared read-only device-chain copier for each backend.
+#[derive(Clone, Copy)]
 pub struct Need {
     pub name: &'static str,
     pub aggregate: Option<(vk::StructureType, usize)>,
@@ -127,8 +128,19 @@ const NEEDS: &[Need] = &[
     extension!("shaderFloat8", shader_float8, PhysicalDeviceShaderFloat8FeaturesEXT, c"VK_EXT_shader_float8"),
     extension!("shaderFloat8CooperativeMatrix", shader_float8_cooperative_matrix, PhysicalDeviceShaderFloat8FeaturesEXT, c"VK_EXT_shader_float8"),
 ];
+#[cfg(test)]
 const EXTENSIONS: &[&CStr] = &[c"VK_NV_cuda_kernel_launch"];
 const BDA_EXT: &CStr = c"VK_EXT_buffer_device_address";
+
+/// Select by advertised launch capabilities, never driver name.
+fn launch_requirements(extensions: &[std::ffi::CString]) -> Result<(super::launch::Kind, Vec<Need>, Vec<&'static CStr>), String> {
+    let has = |name: &CStr| extensions.iter().any(|e| e.as_c_str() == name);
+    let kind = super::launch::Kind::choose(has(c"VK_NV_cuda_kernel_launch"), has(c"VK_NVX_binary_import"))?;
+    let needs = NEEDS.iter().filter(|n| kind == super::launch::Kind::Cuda || n.aggregate.is_some()).copied().collect();
+    let required =
+        if kind == super::launch::Kind::Cuda { vec![c"VK_NV_cuda_kernel_launch"] } else { vec![c"VK_NVX_binary_import", c"VK_NV_shader_sm_builtins"] };
+    Ok((kind, needs, required))
+}
 
 fn chain_size(kind: vk::StructureType) -> Option<usize> {
     for need in NEEDS {
@@ -228,14 +240,18 @@ unsafe fn check(instance: &ash::Instance, physical: vk::PhysicalDevice, extensio
             vk::api_version_minor(properties.api_version)
         ));
     }
-    for name in EXTENSIONS.iter().copied().chain(NEEDS.iter().filter(|n| n.aggregate.is_none()).map(|n| n.extension)) {
+    let (kind, needs, required) = launch_requirements(extensions)?;
+    if kind == super::launch::Kind::Binary {
+        super::kernels::for_device(std::path::Path::new(""), properties.device_id)?;
+    }
+    for name in required.iter().copied().chain(needs.iter().filter(|n| n.aggregate.is_none()).map(|n| n.extension)) {
         if !extensions.iter().any(|e| e.as_c_str() == name) {
             return Err(format!("the device lacks {}", name.to_string_lossy()));
         }
     }
     let mut storage: Vec<Node> = Vec::new();
     let mut features = vk::PhysicalDeviceFeatures2::default();
-    for need in NEEDS {
+    for need in &needs {
         if unsafe { find(features.p_next, need.single) }.is_null() {
             let mut node = Node::zeroed(need.size, need.single);
             let p = node.pointer();
@@ -251,7 +267,7 @@ unsafe fn check(instance: &ash::Instance, physical: vk::PhysicalDevice, extensio
             return Err(format!("the device lacks {name}"));
         }
     }
-    for need in NEEDS {
+    for need in &needs {
         if unsafe { *flag(find(features.p_next, need.single), need.offset) } == vk::FALSE {
             return Err(format!("the device lacks {}", need.name));
         }
@@ -262,10 +278,22 @@ unsafe fn check(instance: &ash::Instance, physical: vk::PhysicalDevice, extensio
 /// # Safety
 /// The next loader, instance and physical device belong together and are live.
 pub unsafe fn device_supported(gipa: vk::PFN_vkGetInstanceProcAddr, instance: vk::Instance, api: u32, physical: vk::PhysicalDevice) -> Result<(), String> {
+    unsafe { device_launch(gipa, instance, api, physical) }.map(|_| ())
+}
+/// Offered launch interface after checking all of that route's requirements.
+/// # Safety
+/// The next loader, instance and physical device belong together and are live.
+pub unsafe fn device_launch(
+    gipa: vk::PFN_vkGetInstanceProcAddr,
+    instance: vk::Instance,
+    api: u32,
+    physical: vk::PhysicalDevice,
+) -> Result<super::launch::Kind, String> {
     instance_requirement(api)?;
     let instance = unsafe { load_instance(gipa, instance) }?;
     let extensions = unsafe { supported_extensions(&instance, physical) }?;
-    unsafe { check(&instance, physical, &extensions) }
+    unsafe { check(&instance, physical, &extensions) }?;
+    Ok(launch_requirements(&extensions)?.0)
 }
 
 /// Owned copies of feature nodes and the extension list. The application must
@@ -278,13 +306,14 @@ pub struct DeviceExtension<'a> {
 }
 impl<'a> DeviceExtension<'a> {
     unsafe fn copy(input: &vk::DeviceCreateInfo<'a>, supported: &[std::ffi::CString]) -> Result<Self, String> {
+        let (_, needs, required) = launch_requirements(supported)?;
         // SAFETY: the fixed native requirements use offsets of their exact Vulkan types.
         unsafe {
             Self::copy_for(
                 input,
                 supported,
-                NEEDS,
-                EXTENSIONS,
+                &needs,
+                &required,
                 &[offset_of!(vk::PhysicalDeviceFeatures, shader_int16), offset_of!(vk::PhysicalDeviceFeatures, shader_int64)],
             )
         }
@@ -423,6 +452,21 @@ mod tests {
 
     fn extensions() -> Vec<std::ffi::CString> {
         EXTENSIONS.iter().copied().chain(NEEDS.iter().map(|n| n.extension)).map(CStr::to_owned).collect()
+    }
+
+    #[test]
+    fn binary_import_uses_common_features_without_the_native_glsl_requirements() {
+        let extensions = vec![c"VK_NVX_binary_import".to_owned(), c"VK_NV_shader_sm_builtins".to_owned()];
+        let (kind, needs, required) = launch_requirements(&extensions).unwrap();
+        assert_eq!(kind, super::super::launch::Kind::Binary);
+        assert!(needs.iter().all(|n| n.aggregate.is_some()));
+        assert!(required.contains(&c"VK_NVX_binary_import"));
+        assert!(!required.contains(&c"VK_NV_cuda_kernel_launch"));
+        let mut both = extensions;
+        both.push(c"VK_NV_cuda_kernel_launch".to_owned());
+        let (kind, needs, _) = launch_requirements(&both).unwrap();
+        assert_eq!(kind, super::super::launch::Kind::Cuda);
+        assert!(needs.iter().any(|n| n.extension == c"VK_EXT_shader_float8"));
     }
 
     #[test]

@@ -155,7 +155,7 @@ impl BuildPlan {
                 }
             }
         } else {
-            for name in ["runtime_alpha", "runtime_depth", "runtime_blit"] {
+            for name in ["runtime_alpha", "runtime_blit"] {
                 result.shaders.insert(format!("runtime/{name}.spv"), Shader { source: format!("passes/{name}.comp"), defines: vec![] });
             }
         }

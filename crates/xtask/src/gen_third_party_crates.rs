@@ -36,12 +36,20 @@ const NOT_SHIPPED: &[&str] = &["xtask"];
 type Native = (&'static str, &'static str, &'static [&'static str], &'static str);
 
 /// The native code compiled into the layer, and other non-crate works the binaries embed.
-const NATIVE: &[Native] = &[(
-    "OpenDLSS-NR, DLSSNR-AMD and Khronos Vulkan declarations",
-    "MIT",
-    &["crates/network/LICENSE-MIT", "crates/network/NOTICE", "crates/ptx/LICENSE", "crates/ptx/NOTICE", "crates/amd-network/LICENSE-MIT"],
-    "Rust network, embedded shaders and generated PTX in the Vulkan layer",
-)];
+const NATIVE: &[Native] = &[
+    (
+        "OpenDLSS-NR, DLSSNR-AMD and Khronos Vulkan declarations",
+        "MIT",
+        &["crates/network/LICENSE-MIT", "crates/network/NOTICE", "crates/ptx/LICENSE", "crates/ptx/NOTICE", "crates/amd-network/LICENSE-MIT"],
+        "Rust network, embedded shaders and generated PTX in the Vulkan layer",
+    ),
+    (
+        "PengVIn kernel-import and setup integration",
+        "GPL-3.0-or-later",
+        &["crates/network/LICENSE-GPL", "crates/network/NOTICE-PENGVIN"],
+        "NVX launch ownership in the layer and setup-only kernel compilation in the GUI/CLI",
+    ),
+];
 
 /// Licence files a crate must ship besides its own: works it embeds under another licence. The GUI toolkit's assets
 /// crate compiles the Lucide icons (ISC) into the GUI, and their licence is a file of its own.

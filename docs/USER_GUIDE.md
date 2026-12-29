@@ -717,6 +717,10 @@ The CLI is installed as `~/.local/share/neural-forge/bin/neural-forge-cli`; add 
 `game-settings list|show GAME|set GAME NAME VALUE|clear GAME [NAME]` for a game's own settings, and
 `shmctl status|set NAME VALUE|toggle NAME|capture [--frames N] [--view V]|capture --cancel|dump-cache [--holds K]|reset|lut FILE|none`
 for the live settings. `doctor`, `report` and `shmctl status` only look: they create and change nothing.
+
+Finished-frame timing in `shmctl status` separates `server_gpu_ms` (GPU timestamps),
+`server_cpu_ms` (the worker thread's CPU time), and `server_eval_ms` (wall time,
+including queueing and waits). The three values measure different costs.
 `doctor` (and the `summary.txt` of **Save report**) lists the **NGX versions**: the file version of NVIDIA's NGX core
 from the driver, of every NGX file a game loaded in its last run with the folder it was loaded from (the game's own,
 the NGX models folder an over-the-air update fills, the driver's), and of the NGX files present in each switched-on
@@ -829,5 +833,22 @@ the games that used one).
 The model extraction operation also prepares the four AMD model packs when the
 supplied DLL matches the supported AMD source. Preparation writes only below
 Neural Forge's model directory and reports a reason if it cannot prepare them.
-AMD frame integration is still under development; prepared packs alone do not
-enable the network on AMD. The diagnosis shows exact missing RDNA 4/RADV features.
+On RDNA 4 with RADV, the layer uses the AMD network on the finished frame only,
+without temporal history. Inside the upscaler is NVIDIA only. The diagnosis shows
+exact missing driver features, and Status names the network that actually ran.
+Hardware validation for this development work is tracked in `.tracker/NFRUST-REPORT.md`.
+
+
+### Kernel interfaces in the Rust backend
+
+The device's offered features choose the kernel interface. NVIDIA's CUDA kernel
+launch extension takes priority. A Blackwell device offering binary import
+instead uses cubins compiled during model setup with the pinned compiler.
+Setup stores the compiler, its licence and the source-keyed kernels below Neural
+Forge's data directory; nothing is compiled during a game or a normal build.
+Repeat model setup after a stale/missing-kernel diagnosis. Doctor and the window
+show the exact unsupported extension/feature rather than selecting another math
+implementation. Stock NVK does not normally advertise its experimental binary
+import extension and cannot use the proprietary driver's Float8 shader route.
+The stock/patched-driver inventory and uncompleted hardware proof are recorded
+in `.tracker/NVK-CAPABILITIES.md` and `.tracker/NFRUST-REPORT.md`.

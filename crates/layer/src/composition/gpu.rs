@@ -375,6 +375,7 @@ struct AnswerImport {
     memory: vk::DeviceMemory,
     ptr: *mut u8,
     bytes: u64,
+    resident: Option<std::sync::Arc<crate::resident_frame::Buffer>>,
 }
 
 /// The synchronous present's zero-copy compose (`docs/EXTERNAL_MEMORY_HOST_DESIGN.md`): the
@@ -1986,11 +1987,16 @@ impl GpuCompose {
         };
         #[cfg(not(target_arch = "x86_64"))]
         let gate: Option<vk::Semaphore> = None;
-        let (waits, stages) = ([gate.unwrap_or_default()], [vk::PipelineStageFlags::ALL_COMMANDS]);
-        if gate.is_some() {
+        let resident = fresh_copy.and(self.zc.answer_import.as_ref()).and_then(|a| a.resident.as_ref()).and_then(|b| b.take_ready());
+        let waits: Vec<_> = gate.into_iter().chain(resident).collect();
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+        if !waits.is_empty() {
             submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
         }
         if !slot.slot.submit(device, queue, submit) {
+            if resident.is_some() {
+                self.zc.answer_import.as_ref().and_then(|a| a.resident.as_ref()).unwrap().signalled();
+            }
             #[cfg(target_arch = "x86_64")]
             if let (Some(semaphore), Some(p)) = (gate, self.zc.paced.as_mut()) {
                 // SAFETY: the submission that was to wait on it failed.
@@ -2046,10 +2052,15 @@ impl GpuCompose {
         host_ptr: *mut u8,
         bytes: u64,
     ) -> bool {
-        if self.zc.answer_import.as_ref().is_some_and(|a| a.ptr == host_ptr && a.bytes == bytes) {
+        if self
+            .zc
+            .answer_import
+            .as_ref()
+            .is_some_and(|a| a.ptr == host_ptr && a.bytes == bytes && a.resident.is_some() == crate::resident_frame::active(device.handle()))
+        {
             return true;
         }
-        if self.zc.failed_import == Some((host_ptr, bytes)) {
+        if !crate::resident_frame::active(device.handle()) && self.zc.failed_import == Some((host_ptr, bytes)) {
             return false;
         }
         if let Some(old) = &self.zc.answer_import {
@@ -2058,17 +2069,24 @@ impl GpuCompose {
             }
             // SAFETY: every async slot (the only submissions reading the import) was just waited.
             unsafe {
-                device.destroy_buffer(old.buffer, None);
-                device.free_memory(old.memory, None);
+                if old.resident.is_none() {
+                    device.destroy_buffer(old.buffer, None);
+                    device.free_memory(old.memory, None);
+                }
             }
             self.zc.answer_import = None;
             self.zc.answer_reader = None;
         }
         // SAFETY: the caller hands over `ShmClient`'s answer region, mapped for the life of the
         // process and aligned/sized as `import_host_buffer` requires.
+        if let Some(buffer) = crate::resident_frame::acquire(device, instance, physical_device, host_ptr, bytes) {
+            let Ok(buffer) = buffer else { return false };
+            self.zc.answer_import = Some(AnswerImport { buffer: buffer.raw, memory: buffer.memory, ptr: host_ptr, bytes, resident: Some(buffer) });
+            return true;
+        }
         match unsafe { crate::capture::import_host_buffer(device, instance, physical_device, host_ptr, bytes, vk::BufferUsageFlags::empty()) } {
             Some((buffer, memory)) => {
-                self.zc.answer_import = Some(AnswerImport { buffer, memory, ptr: host_ptr, bytes });
+                self.zc.answer_import = Some(AnswerImport { buffer, memory, ptr: host_ptr, bytes, resident: None });
                 static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::log!("[zc] answer region imported ({bytes} bytes): synchronous presents compose without CPU frame copies");
@@ -2151,6 +2169,13 @@ impl GpuCompose {
     /// was queued behind the compose that read the region). `false` if the wait failed: the
     /// request must not be sent.
     pub fn wait_answer_region_reads(&mut self, device: &ash::Device) -> bool {
+        if self.zc.answer_import.as_ref().is_some_and(|a| a.resident.is_some()) {
+            // The new capture was submitted behind the previous compose on
+            // this queue. Its ready semaphore orders the worker after that
+            // read too. Queue changes drain the compose before capture.
+            self.zc.answer_reader = None;
+            return true;
+        }
         let Some(fence) = self.zc.answer_reader else { return true };
         // SAFETY: `fence` is one of this `GpuCompose`'s own async slot fences.
         let wait = unsafe { device.wait_for_fences(&[fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) };
@@ -2747,8 +2772,10 @@ impl GpuCompose {
             }
             // Freeing imported memory never unmaps it: the mapping is `ShmClient`'s.
             if let Some(a) = &self.zc.answer_import {
-                device.destroy_buffer(a.buffer, None);
-                device.free_memory(a.memory, None);
+                if a.resident.is_none() {
+                    device.destroy_buffer(a.buffer, None);
+                    device.free_memory(a.memory, None);
+                }
             }
             device.destroy_command_pool(self.pool, None);
             device.destroy_descriptor_pool(self.descriptor_pool, None);

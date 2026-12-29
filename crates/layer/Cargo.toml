@@ -30,9 +30,10 @@ libc = "0.2"
 # out as a file a human can actually look at", not something worth hand-rolling.
 png = "0.18"
 
-# The native backend (vendored OpenDLSS-NR, C++ and embedded kernels) is x86_64-only.
+# The native network owners and embedded kernels are x86_64-only.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 neural-forge-native = { path = "../native" }
+neural-forge-amd-network = { path = "../amd-network" }
 
 # The edit cache's reference (crates/cache-replay): the shader tests compare with its carry and
 # cadence, and the dump writer's test loads its dump with it.

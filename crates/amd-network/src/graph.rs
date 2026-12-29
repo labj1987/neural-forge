@@ -126,9 +126,9 @@ impl Default for Controls {
 impl Controls {
     pub fn validate(&self) -> Result<(), String> {
         if self.style > 2
-            || [self.intensity, self.tone, self.structure].iter().any(|&v| !v.is_finite() || !(0. ..=2.).contains(&v))
+            || [self.intensity, self.tone, self.structure].iter().any(|&v| !v.is_finite() || !(0. ..=4.).contains(&v))
             || !self.skin.is_finite()
-            || !(-1. ..=2.).contains(&self.skin)
+            || !(-1. ..=4.).contains(&self.skin)
         {
             return Err("invalid AMD network controls".into());
         }
@@ -339,6 +339,9 @@ impl Graph {
     }
     pub fn output(&self) -> &Arc<Image> {
         &self.output
+    }
+    pub fn weight_bytes(&self) -> u64 {
+        self.weights.bytes()
     }
     pub fn source(&self) -> [u32; 2] {
         self.source

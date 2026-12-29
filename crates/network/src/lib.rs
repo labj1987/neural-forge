@@ -21,6 +21,7 @@ pub mod frame_storage;
 pub mod geometry;
 pub mod graph_owner;
 pub mod kernels;
+pub mod launch;
 pub mod launch_args;
 pub mod layout;
 mod model_file;

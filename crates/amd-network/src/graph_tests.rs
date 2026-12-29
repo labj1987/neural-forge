@@ -21,9 +21,10 @@ fn invoke(binary: &Path, mode: &str, input: &str) -> String {
 }
 #[test]
 fn controls_reject_nonfinite_before_recording() {
-    for n in [f32::NAN, f32::INFINITY, -0.001, 2.001] {
+    for n in [f32::NAN, f32::INFINITY, -0.001, 4.001] {
         assert!(Controls { intensity: n, ..Controls::default() }.validate().is_err());
     }
+    assert!(Controls { intensity: 4., tone: 4., structure: 4., skin: 4., ..Controls::default() }.validate().is_ok());
     assert!(Controls { skin: -1., ..Controls::default() }.validate().is_ok());
     assert!(Controls { style: 3, ..Controls::default() }.validate().is_err());
 }

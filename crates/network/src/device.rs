@@ -56,7 +56,8 @@ pub struct Context {
     pub(crate) physical: vk::PhysicalDevice,
     pub(crate) properties: vk::PhysicalDeviceProperties,
     pub(crate) sm_count: u32,
-    pub(crate) cuda: ash::nv::cuda_kernel_launch::DeviceFn,
+    pub(crate) launch: super::launch::Api,
+    pub(crate) kernel_directory: std::sync::OnceLock<std::path::PathBuf>,
     memory: vk::PhysicalDeviceMemoryProperties,
     families: Vec<u32>,
     queue: vk::Queue,
@@ -102,12 +103,10 @@ impl Context {
             // SAFETY: the instance and device are borrowed under this contract.
             unsafe { instance.get_device_proc_addr(info.device, name.as_ptr()) }.map_or(std::ptr::null(), |f| f as *const c_void)
         };
-        for name in [c"vkCreateCudaModuleNV", c"vkCreateCudaFunctionNV", c"vkDestroyCudaModuleNV", c"vkDestroyCudaFunctionNV", c"vkCmdCudaLaunchKernelNV"] {
-            if lookup(name).is_null() {
-                return Err(format!("missing {}", name.to_string_lossy()));
-            }
-        }
-        let cuda = ash::nv::cuda_kernel_launch::DeviceFn::load(lookup);
+        let offered = unsafe { instance.enumerate_device_extension_properties(info.physical) }.map_err(|e| e.to_string())?;
+        let has = |name: &std::ffi::CStr| offered.iter().any(|e| e.extension_name_as_c_str().ok() == Some(name));
+        let kind = super::launch::Kind::choose(has(c"VK_NV_cuda_kernel_launch"), has(c"VK_NVX_binary_import"))?;
+        let launch = super::launch::Api::load(kind, lookup)?;
         // SAFETY: loader and logical device are the caller's live pair.
         let device = unsafe { load_device(lookup, info.device) };
         let mut sm = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
@@ -132,7 +131,8 @@ impl Context {
             physical: info.physical,
             properties,
             sm_count: sm.shader_sm_count,
-            cuda,
+            launch,
+            kernel_directory: std::sync::OnceLock::new(),
             memory,
             families,
             queue,

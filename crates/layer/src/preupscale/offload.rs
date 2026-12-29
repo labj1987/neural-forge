@@ -636,9 +636,12 @@ impl Offload {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         let name = described[k].line();
-        crate::log!("[offload] a device made on GPU {k} ({name}) for the model: used by the placement that runs it (the finished frame, or the holds before and after DLSS), also after Placement changes while the game runs");
+        crate::log!(
+            "[offload] a device made on GPU {k} ({name}) for the model: used by the placement that runs it (the finished frame, or the holds before and after DLSS), also after Placement changes while the game runs"
+        );
         crate::logging::flush();
         let plan = format!(
             "the network runs on GPU {k}: {name}{}; the game's GPU: {}; queue family {family}; the frame crosses system memory: {} on the other GPU, host copies on the game's",

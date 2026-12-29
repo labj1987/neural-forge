@@ -277,6 +277,7 @@ fn cmd_install(appdir: &str) -> ExitCode {
                     match done {
                         Ok(true) => println!("{name}: has the new NGX wrapper"),
                         Ok(false) => {}
+                        Err(e) if e.starts_with("skipped:") => println!("{name}: {e}"),
                         Err(e) => {
                             failed = true;
                             eprintln!("{name}: the new NGX wrapper could not be put in: {e}");
@@ -365,6 +366,11 @@ fn cmd_extract_model(source: &str, network: Option<Network>) -> ExitCode {
     let result = model::extract_and_prepare(source, root, network);
     match result {
         Ok(setup) => {
+            match setup.nvk {
+                Ok(Some(path)) => println!("Prepared NVX kernels at {}", path.display()),
+                Ok(None) => {}
+                Err(why) => eprintln!("NVX kernels not prepared: {why}"),
+            }
             match setup.amd {
                 Ok(prepared) => println!("Prepared {} AMD model packs from the same DLL.", prepared.len()),
                 Err(why) => eprintln!("AMD models not prepared: {why}"),

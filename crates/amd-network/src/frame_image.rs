@@ -201,7 +201,9 @@ pub(crate) unsafe fn transfer(ctx: &Context, cmd: vk::CommandBuffer, from: Regio
 fn layers() -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)
 }
-pub(crate) unsafe fn barrier(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, before: vk::ImageLayout, after: vk::ImageLayout) {
+/// # Safety
+/// The live colour image is ordered on this command buffer in `before` layout.
+pub unsafe fn barrier(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, before: vk::ImageLayout, after: vk::ImageLayout) {
     let barriers = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .src_access_mask(if before == vk::ImageLayout::UNDEFINED {

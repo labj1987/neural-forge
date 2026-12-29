@@ -30,6 +30,9 @@ layout(set = 0, binding = 3, std430) writeonly buffer Scale { float s[]; } u_sca
 layout(set = 0, binding = 4, std430) readonly buffer Regions { vec4 r[]; } u_regions;
 // Per pixel: phase 1's distance along the row to the nearest confident pixel (0-2, 3 for none within two).
 layout(set = 0, binding = 5, std430) buffer Near { float d[]; } u_near;
+// Resident finished frames decide movement in compute, before phase 0. Other
+// paths keep the CPU decision and bind a harmless existing buffer here.
+layout(set = 0, binding = 6, std430) readonly buffer Summary { uint v[]; } u_summary;
 
 layout(push_constant) uniform Params {
   uvec4 dims;     // width, height, phase (0 detect, 1 rows, 2 scale), region count
@@ -51,6 +54,7 @@ uint at(ivec2 q) {
 }
 
 void detect(ivec2 id) {
+  if (p.flags.z != 0u && u_summary.v[p.flags.w] == 0u) return;
   uint i = at(id);
   vec3 change = abs(rgb(u_frame.texel[i]) - rgb(u_previous.texel[i]));
   bool still = max(change.r, max(change.g, change.b)) <= p.detect.x;

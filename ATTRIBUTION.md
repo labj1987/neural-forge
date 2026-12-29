@@ -228,8 +228,22 @@ glslang (BSD-3-Clause and others) rebuilds committed shader assets during develo
 `crates/amd-network` imports the accepted Rust RDNA 4 host, shaders, structural
 tables and model preparation from the task's `peng-nfamd` worktree. The original
 MIT text stays in `LICENSE-MIT`; `UPSTREAM.md` identifies each transferred part.
-Its round-8 sampled-image, immutable motion-descriptor and depth/stencil
-extraction adapters are retained with the same notice and unchanged shaders.
+The accepted frame owner and the original compute-blit shader provide the
+finished-frame network and colour ingress on RADV's compute queues.
 The shared Setup/CLI operation prepares its four packs from the user's own DLL
-below Neural Forge's model directory. Layer selection and frame ingress remain
-under integration; importing the crate does not establish game support.
+below Neural Forge's model directory. The layer selects this owner for RDNA 4/RADV
+finished frames, with history reset every frame; manager card/game validation is
+recorded separately from source integration in `.tracker/NFRUST-REPORT.md`.
+
+
+The NVX ownership border (`crates/network/src/launch.rs`) and setup compiler
+integration (`crates/supervisor/src/nvk.rs`) adapt PengVIn commit
+`33463871a163d6d53eb818ddc096ff6c3dc62b2e`, GPL-3.0-or-later, specifically
+`vk/cuda.rs` and `setup/kernels.rs`. Its licence and part-specific notice are
+retained as `crates/network/LICENSE-GPL` and `NOTICE-PENGVIN` and included in
+the generated application licence listing. The source-keyed kernel receipts
+reuse the same reference's MIT native/kernels.rs. Normal builds embed PTX and
+SPIR-V, while explicit setup on a binary-import device compiles cubins into
+Neural Forge's data directory with the pinned compiler. No downloaded compiler
+or NVIDIA DLL is shipped by the application. Driver/card proof remains separate
+from source integration; see `.tracker/NFRUST-REPORT.md`.
