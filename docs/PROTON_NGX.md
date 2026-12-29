@@ -13,7 +13,8 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
                                               │ Wine's load order: _nvngx=b
                                               ▼
                         Neural Forge's builtin _nvngx.dll (crates/ngx-wrapper)
-                              │ forwards all 75 exports to NVIDIA's core, loaded from NVIDIA_WINE_DLL_DIR
+                              │ forwards all 75 exports to NVIDIA's core: its copy of the driver's (NVIDIA_WINE_DLL_DIR)
+                              │   in C:\windows\system32\neural-forge\_nvngx.dll
                               │ a record per CreateFeature, two per EvaluateFeature (before and after NVIDIA's call)
                               │   (only with NEURAL_FORGE_ENABLE=1) ──► /dev/shm/neural-forge-ngx-<pid>.ring
                               ▼
@@ -33,12 +34,37 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   keeps the requested path. So `WinVerifyTrust` reads NVIDIA's unchanged signed file, and `LoadLibrary` of that path
   returns the wrapper. A PE is a builtin when the 32 bytes at file offset 0x40 read `Wine builtin DLL`
   (`server/mapping.c`), which `cargo xtask build-ngx-wrapper` writes after the build, as `winebuild --builtin` does.
-- **Loading NVIDIA's core.** The wrapper loads `Z:<NVIDIA_WINE_DLL_DIR>/_nvngx.dll` by its full path. A full-path key
-  is looked up before the base name, so the override `Z:\...\nvidia\wine\_nvngx=n` keeps that one native; without it
-  Wine hands the wrapper back to itself (the wrapper checks: a load that returns its own module refuses the load).
-  NVIDIA's snippets (`nvngx_dlss.dll` and the others) load as before.
+- **Loading NVIDIA's core.** The wrapper copies `Z:<NVIDIA_WINE_DLL_DIR>/_nvngx.dll` to
+  `C:\windows\system32\neural-forge\_nvngx.dll` (a folder that holds only that file) and loads the copy
+  (`crates/ngx-wrapper/src/core_copy.rs`), so the core runs, as under stock Proton, from a folder without DLSS feature
+  DLLs and under its own name. NVIDIA's core treats the folder it runs from as a place of its own (see "Where the core
+  looks for feature DLLs" below), and the driver's `nvidia/wine` folder holds NVIDIA's `nvngx_dlssg.dll` and
+  `nvngx_dlssd.dll`; Indiana Jones and the Great Circle crashed only with the core loaded from there (#51). The copy
+  keeps the name `_nvngx.dll`: NVIDIA's feature DLLs (`nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`; 310.4 to 310.9 and the driver's
+  copies, read in Ghidra) check who calls each of their NGX exports: `GetModuleHandleExA(FROM_ADDRESS)` on the return
+  address, `GetModuleFileNameW`, and a case-sensitive `wcsstr(path, L"nvngx.dll")`; a caller whose path lacks it gets
+  `0xBAD00002` and the log line "Error: Not called from NGX runtime". So the core's path must contain `nvngx.dll` in
+  lower case (in any folder): as `_nvngx_core.dll`, `nvngx_core.dll` or `_NVNGX.DLL` DLSS never starts. The wrapper says so in its text log, its trace and its
+  NGX versions record (so `doctor` warns) when the core it loaded breaks the rule (`core_copy::name_warning`: one
+  named by `NEURAL_FORGE_NGX_CORE`), and `doctor` warns about such a `NEURAL_FORGE_NGX_CORE` in a game's launch
+  options. Nothing else depends on the name: the game's NGX loader (in `sl.common.dll`) compares no name after the
+  load, the core uses only its folder, and no code in them calls `GetModuleHandle("_nvngx.dll")` (the same Ghidra
+  pass), so the wrapper and the core
+  sharing a base name is safe. Wine would hand a module of that name to the wrapper
+  (`_nvngx=b`), so the Proton copy also sets `C:\windows\system32\neural-forge\_nvngx=n`: a full-path key is
+  looked up before the base name. Each time Neural Forge renews the wrapper in its copies (`refresh_wrapper`, at start and
+  after an update), it also makes a copy's `proton` script again from its source's when they differ; a copy whose source is no
+  longer installed keeps its script, and that start and `doctor` say to make the copy again. The copy is compared with the driver's
+  file on every load (about 2 ms) and rewritten, through a temporary file renamed over it, only when they differ (a
+  new driver); a copy another process of the game put in place first is taken as it is. If the copy cannot be
+  written, or loading it returns the wrapper (a Proton copy without the new line), the wrapper loads the driver's
+  file by its full path as before, with its own override `Z:\...\nvidia\wine\_nvngx=n` (without it Wine hands the
+  wrapper back to itself; the wrapper checks: a load that returns its own module is not taken). The text log and the
+  trace say which core it loaded and why. `NEURAL_FORGE_NGX_CORE` names another core to load instead (a Windows path,
+  or a Linux one through `Z:`), for diagnosis. `uninstall --purge` removes the copies from the prefixes of every
+  Steam library.
 - **Exports the core lacks.** The wrapper hooks ten exports: `NVSDK_NGX_{D3D11,D3D12,VULKAN}_{CreateFeature,
-  EvaluateFeature,ReleaseFeature}` and `NVSDK_NGX_VULKAN_CreateFeature1` (`exports.rs`, `HOOKED`). It calls NVIDIA's
+  EvaluateFeature,ReleaseFeature}` and `NVSDK_NGX_VULKAN_CreateFeature1` (`core_exports.rs`, `HOOKED`). It calls NVIDIA's
   function of each, so a core without one of them fails the wrapper's load, and NGX reports itself unavailable: the
   game runs without DLSS rather than with a half-forwarded core. Every other export is a jump through the pointer
   resolved at load; one the core lacks (an older driver) jumps to a stub that returns `NVSDK_NGX_Result_Fail`
@@ -55,7 +81,9 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   passthrough exports are bare jumps through the resolved pointers, so they must be set before any export can be
   called, and nothing else runs before that; Wine's loader lock is recursive, so the nested load (and the core's own
   `DllMain`) runs on the same thread without waiting; the core is loaded by its full path with a native override,
-  so it cannot be the wrapper again (checked); and the wrapper's `DllMain` waits on no other thread.
+  so it cannot be the wrapper again (checked); and the wrapper's `DllMain` waits on no other thread. It does not list
+  the process's modules for the NGX versions record (below): it starts a thread for that, which Wine runs only once the
+  loader lock is free, and only a core that did not load is recorded from `DllMain` itself (one small file write).
 - **What it records.** For D3D12 the `ID3D12Resource`s become VkImages through vkd3d-proton's
   `ID3D12DXVKInteropDevice1::GetVulkanResourceInfo1` (and the layout DLSS reads them in through
   `GetVulkanImageLayout`); for D3D11 through DXVK's `IDXGIVkInteropSurface::GetVulkanImageInfo`; Vulkan games hand
@@ -87,16 +115,29 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   NGX records any of the evaluate's launches, on the same thread; once the call returned, the wrapper writes the same
   record again with `KIND_END` (bit 16 of `api`; the API is the low 16 bits). Every launch of the evaluate lies between
   the two.
-- **The NGX versions.** After a feature is created (`modules.rs`, `note_loaded`) the wrapper lists the process's
-  modules (`K32EnumProcessModules`, which Wine serves), keeps `_nvngx.dll` and `nvngx*.dll` (itself, NVIDIA's core, the
-  snippets `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`, `nvngx_dlssnr.dll`, ...), whatever path each was
-  loaded from, and reads each file's `VS_FIXEDFILEINFO` version through `version.dll` (loaded when needed, not
-  imported). It logs them when the text log is on and, in a game the layer is on in, writes
-  `$XDG_STATE_HOME/neural-forge/ngx-modules/<app id>-<exe>.txt` (the format is in `modules.rs`; a run replaces the
-  file, and it is rewritten only when the set of paths changes). `<app id>` is Steam's `SteamAppId` (else
+- **The NGX versions.** The wrapper lists the process's modules (`modules.rs`; `K32EnumProcessModules`, which Wine
+  serves), keeps `_nvngx.dll` and `nvngx*.dll` (itself, NVIDIA's core, the snippets `nvngx_dlss.dll`,
+  `nvngx_dlssg.dll`, `nvngx_dlssd.dll`, `nvngx_dlssnr.dll`, ...), whatever path each was loaded from, and reads each
+  file's `VS_FIXEDFILEINFO` version through `version.dll` (loaded when needed, not imported). It logs them when the
+  text log is on and, in a game the layer is on in, writes `$XDG_STATE_HOME/neural-forge/ngx-modules/<app id>-<exe>.txt`
+  (the format is in `modules.rs`), with which core it loaded and why (the text log's "NVIDIA's core" part) and when it
+  wrote it (`stage=`). It writes three times at most: once NVIDIA's core is loaded (`core-loaded`: a thread
+  `DllMain` starts, `note_core_loaded_later`, which Wine runs once the `LoadLibrary` that loaded the wrapper has
+  returned; it holds a reference to the wrapper while it runs, so a game freeing NGX meanwhile cannot unmap its code);
+  after a feature is created (`feature-created`, `note_loaded`), which replaces it with the snippets loaded by then,
+  and again only when the set of paths changes; or, instead of both, when the core did not load (`core-failed`, with
+  the reason and no modules, from `DllMain` before it fails the load). A core-loaded note that runs after a feature
+  was created writes nothing, so the later list wins; nor does one that finds the file already holding a
+  feature-created record of the same process (`process=`, the Windows process id and its creation time, since Wine gives a game the
+  same small id run after run: a game that frees NGX and loads it again, whose wrapper starts with no memory of what it
+  wrote). A run replaces the file. So a game that never creates a DLSS
+  feature (#51) still leaves a record of which core it ran, and `doctor` and the report say that its last run created
+  none. `<app id>` is Steam's `SteamAppId` (else
   `SteamGameId`), else `x` and a hash of the executable's path, so games whose executables share a name keep apart.
-  Wine does not pass `HOME` into the game's Windows environment (it gives `WINEHOMEDIR`, `\??\Z:\home\<user>`), so
-  without `XDG_STATE_HOME` the wrapper takes the home from there, the same directory the supervisor uses. It writes through `Z:` for a `Z:` home, and through the NT path (`\\?\unix\home\<user>\.local\state\...`, or the other drive's) for a `\??\unix\...` or other-drive `WINEHOMEDIR`, so it needs no `Z:` drive. `doctor`
+  Wine passes `HOME` and every `XDG_*` variable into the game's Windows environment only with `WINE_HOST_` before the
+  name (`dlls/ntdll/unix/env.c`, `is_special_env_var`), so the wrapper reads `XDG_STATE_HOME` and `HOME` under either
+  name (until 4.6.2 it missed `XDG_STATE_HOME` and wrote under the home), and without both takes the home from
+  `WINEHOMEDIR` (`\??\Z:\home\<user>`): the same directory the supervisor uses. It writes through `Z:` for a `Z:` home, and through the NT path (`\\?\unix\home\<user>\.local\state\...`, or the other drive's) for a `\??\unix\...` or other-drive `WINEHOMEDIR`, so it needs no `Z:` drive. `doctor`
   and the report (`ngx_versions.rs`) show that record with how long ago it was written, and the NGX DLLs present in each switched-on game's folder, its prefix's
   `ProgramData/NVIDIA/NGX` and `system32`, and the driver's core, with their versions read from the PE resources on
   the Linux side (`model::dll_file_version`: headers and resource section only). The record is for a bug report's
@@ -115,6 +156,24 @@ game / sl.dlss.dll ──NGX's static loader──► C:\windows\system32\_nvngx
   there until the next poll, and once the writer has reserved 1024 records past it, the reader jumps ahead and the
   slot's record is lost, never misread. A slot overwritten while copied fails the `seq` check after the copy and is
   skipped. Writers never wait on the reader.
+
+## Forward-only (`NEURAL_FORGE_NGX_FORWARD_ONLY=1`, `rules::forward_only`)
+
+For diagnosis (#51: a game that fails only with the wrapper in, before it ever creates a feature). With the switch,
+`DllMain` loads NVIDIA's core exactly as without it (`core_copy.rs`: the copy in `system32\neural-forge`, or
+`NEURAL_FORGE_NGX_CORE`) and points every one of the 75 exports straight at NVIDIA's function: the 65 passthrough
+ones as always (`PASSTHROUGH_TARGETS`), and the ten hooked ones too. Each hooked export is a jump through its
+`hooks::HOOK_JUMPS` entry (as the passthrough ones are), which holds its Rust hook normally and NVIDIA's function in
+forward-only mode, so NVIDIA's code is entered with the game's arguments and the game's return address. Nothing else
+runs: no ring (the layer then behaves as without the wrapper), no trace (`NEURAL_FORGE_NGX_TRACE` is ignored), no NGX
+module record and no thread for it, and no export is taken out of the table: one the core lacks stays in it and
+answers `NVSDK_NGX_Result_Fail` (`0xBAD00000`), and the load never fails for a missing one. With
+`NEURAL_FORGE_NGX_LOG` set, one line says the mode is on, which core was loaded and what it lacks. So a game that
+still fails with it fails because the DLL is in the chain (Wine loading a builtin `_nvngx.dll` and NVIDIA's core
+as a second module), not because of anything the wrapper does with the calls.
+
+The `HOOK_JUMPS` entries are also how the hooks are entered normally (since 4.6.3; the hooks used to be the exports
+themselves): `entries!` in `hooks.rs` makes the ten exports, and a check at build time keeps their order `HOOKED`'s.
 
 ## The call trace (`NEURAL_FORGE_NGX_TRACE`, `crates/ngx-wrapper/src/trace.rs`)
 
@@ -149,8 +208,14 @@ time is read before its place is reserved, so sorting by the time column reorder
 it in file order: `tail -c +129 FILE | tr -d '\0'` (the ring after the 128-byte header; unwritten bytes are zero),
 and once wrapped from `next` on: `{ tail -c +$((129 + NEXT)) FILE; tail -c +129 FILE | head -c NEXT; } | tr -d '\0'`.
 The game's pid is in the file's name (`indy-trace.txt` is written as `indy-trace-<pid>.txt`).
-While tracing, the return addresses of passthrough calls point at `trace_return`, so a crash dump's or a debugger's
-stack walk through an NGX call is not reliable; the wrapper's text log line says whether the trace file opened (its
+NVIDIA's core reads the module that called some of its exports from their return address (every `*_Init*` and
+`*_GetFeatureRequirements`, and `NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements`: `core_exports.rs`,
+`READS_CALLER`) and searches that module's folder for feature DLLs. For those the trace logs the entry only (`[exit
+not traced: the core reads its caller]`) and leaves the return address alone: with `trace_return` in its place, the
+core would take the wrapper in `system32` for the caller and miss a feature DLL in the game's folder, so the trace
+would change what NGX finds (#51's first traces were taken that way). While tracing, the return addresses of the other passthrough calls point at `trace_return`, so a crash
+dump's or a debugger's stack walk through an NGX call is not reliable; the wrapper's text log line says whether the
+trace file opened (its
 path, or why not). A call that never returned shows
 as an entry line without its exit: in a stalled present, that names the NGX call the game's thread is in.
 
@@ -281,6 +346,19 @@ running game uses (a process whose executable or arguments lie in it) is neither
   or a `-NeuralForge` name whose folder is gone; never another tool with that suffix) off it, then removes only marked
   copies (and what a stopped copy left, `.<name>.tmp`).
 
+- **What `doctor` checks in a copy** (`proton_tool::check_chain`, finding `proton-chain`, shown with the other
+  findings in the Status tab's Diagnosis group). The trick depends on Wine's DLL load order, so each copy's chain is
+  checked statically, reading files only: its wrapper (`files/lib/wine/x86_64-windows/_nvngx.dll`) is there, is a
+  Wine builtin (the 16 bytes at 0x40) and is the file its marker records (and whether that is this Neural Forge's);
+  its `proton` script sets `_nvngx=b` (a failure without it: games get NVIDIA's core), the copy of NVIDIA's core's
+  full path native and the driver's core's full path native (warnings: the wrapper then falls back or fails); and its
+  Wine's major version is one whose `get_load_order` (`dlls/ntdll/unix/loadorder.c`) was read
+  (`VERIFIED_WINE_MAJORS`: 10 and 11, see Evidence; a newer one is a note). A wrapper file that is not the one its
+  marker records is put back when Neural Forge starts (`refresh_wrapper` compares the file too). Nothing runs: a run
+  of a test program through the copy's Wine that loads the full path and says which module it got would need a Wine
+  prefix, which took 6.6 s and 640 MB to make with GE-Proton11-12 on the test machine (0.9 s per run once made),
+  for each copy, and a prefix kept for it would go stale with the copy. The wrapper checks at run time that the core
+  it loaded is not itself, and its NGX versions record says which core each game ran.
 - **Hard links.** A copy shares most files with its source (same inode), so Steam updating the source in place changes
   the copy's files too. The marker records the shared files at the time (`linked=` and one `link_file=` line each:
   relative path, size, modification time; no device or inode numbers, no hashing); `doctor` warns when one of those
@@ -307,6 +385,53 @@ LGPL code. Publishing ready-made GE-Proton tarballs would make Neural Forge a di
 and the rest, owing their complete corresponding source (LGPL-2.1 section 6; GE's "Source code" archives lack the
 submodules). The `proton` script is BSD-3-Clause (Valve); its notice stays in the copy.
 
+## After a driver update (`neural-forge-cli ngx-audit`, `crates/supervisor/src/ngx_audit.rs`)
+
+The wrapper is built for one driver's core. `crates/ngx-wrapper/src/core_exports.rs` holds what it assumes of it: the
+75 exported names in ordinal order (`CORE_EXPORTS`: NVIDIA numbers them alphabetically from 1, and so does the
+linker), the ten the wrapper hooks (`HOOKED`), the 20 whose code reads its caller (`READS_CALLER`), and the driver
+and core file they were checked on (`CHECKED_DRIVER`, `CHECKED_CORE_SHA256`). The Linux crates compile the same file
+(`neural_forge_supervisor::ngx_core_exports`, a `#[path]` module), so `doctor`, the Proton copies and the audit read
+the wrapper's own lists; the wrapper's test checks that its `passthrough!` names and `HOOKED` together are
+`CORE_EXPORTS`.
+
+`neural-forge-cli ngx-audit [CORE] [--driver-dir DIR]` checks a core (by default the driver's
+`nvidia/wine/_nvngx.dll`) against those lists, prints one `OK` or `FAIL` line per check and exits 1 on any `FAIL`.
+Run it after every driver update; the maintainer's daily machine check runs the installed one against the installed
+driver. It checks:
+
+- **The exports**: a name the core has and the wrapper does not export (a game that looks it up does not find it), one
+  the core no longer has (hooked: the wrapper refuses to load; passthrough: the wrapper hides it, so a game that looks
+  it up does not find it), an ordinal that moved, and an export forwarded to another DLL (its code is not in the
+  core, so whether it reads its caller cannot be seen).
+- **Which exports read their caller**, from the core's code (`ngx_audit/scan.rs`). An export reads its caller when the
+  return address it was called with (`[rsp]` at its entry) reaches the address argument (`rdx`) of
+  `GetModuleHandleExA` or `GetModuleHandleExW`, called through the import table (directly, through a register or
+  frame slot that holds the import, or through Control Flow Guard's dispatch pointer): in the export's own code, in
+  code it jumps to, or through up to four direct calls that pass it on as an argument (the four
+  `*_GetFeatureRequirements` exports and `NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements` hand it to a
+  helper). The scan decodes the code with iced-x86 and follows registers and the function's frame slots (pushes,
+  `sub rsp`, a stack probe's `sub rsp, rax`, moves, conditional moves, exchanges, `lea` of frame addresses, a
+  callee's writes to its stack arguments) along every path it can see, keeping a value's origin where paths meet; it
+  forgets a value at any instruction it does not model, and follows nothing through the heap. Where the return
+  address goes and the scan cannot see the end of it, the audit says so instead of passing: a hooked export that now
+  reads its caller, a passthrough one that newly does, a listed one that no longer does, the return address reaching
+  another imported function, a call deeper than four or a call through an unknown pointer, and a tail jump through
+  a pointer by any export but the four `*_GetScratchBufferSize` (`UNFOLLOWED_TAIL_JUMPS`: they jump to the DLSS
+  feature's own function, from a table the core fills at run time) are all failures. On 620.73.04 it finds exactly
+  Ghidra's 20 and nothing else, at any call depth from 1 to 8 (at 0 it misses the five that use the helper); its test
+  repeats that wherever the file with `CHECKED_CORE_SHA256` is installed, and the other tests run it on small
+  assembled functions and a hand-made PE.
+- **The feature DLLs' caller check**: `nvngx_dlssg.dll` and `nvngx_dlssd.dll` (in DIR, by default the core's folder)
+  still hold "Not called from NGX runtime", the message with which they refuse a caller whose path lacks lower-case
+  `nvngx.dll` (see Evidence). This is a marker only: the check's code is not read. Gone, the check changed, and what
+  the wrapper does about the core's name needs another look.
+
+A failure means the wrapper needs updating before games run on that driver: open the core (or the feature DLL) in
+Ghidra at the exports the report names, confirm what changed, update `core_exports.rs` (and the `passthrough!` list
+in `exports.rs` for an added or removed export), set `CHECKED_DRIVER` and `CHECKED_CORE_SHA256` to the new core, and
+run the audit again. A core that cannot be read is reported as "could not audit", not as a change in the driver.
+
 ## Maintenance
 
 - GE-Proton releases about three times a month (GE-Proton11-1 2026-06-24 to 11-12 2026-11-03: twelve). A copy is made
@@ -317,7 +442,8 @@ submodules). The `proton` script is BSD-3-Clause (Valve); its notice stays in th
   the wrapper lacks it and NGX's loader may refuse the core, so the game runs without DLSS. NVIDIA's core lacks one of
   the wrapper's exports (an older driver): a passthrough one answers `NVSDK_NGX_Result_Fail`, a hooked one fails the
   wrapper's load, so the game runs without DLSS (see "Exports the core lacks"). `cargo xtask build-ngx-wrapper` compares the
-  wrapper's exports (names and ordinals) with the driver's DLL wherever one is installed, and `doctor` compares them
+  wrapper's exports (names and ordinals) with the driver's DLL wherever one is installed, `ngx-audit` checks a new
+  driver's core against every assumption the wrapper makes of it (below), and `doctor` compares the exports
   with the user's driver both ways: a core export the wrapper does not forward, or one the wrapper hooks that the core
   lacks, is a failure; a forwarded export the core lacks is a warning. NGX starts verifying the loaded image instead of the file: the
   wrapper approach stops working (the fallback would be the in-memory export patch spike 1 used, from a builtin every
@@ -326,6 +452,14 @@ submodules). The `proton` script is BSD-3-Clause (Valve); its notice stays in th
 ## Evidence
 
 - Wine source: ValveSoftware/wine at `fda79a585939fb7512dc220a11249f9ffe825fcf` (GE-Proton11-12's submodule).
+- DLL load order (2026-11-19, `dlls/ntdll/unix/loadorder.c` at gitlab.winehq.org wine/wine `wine-10.0`, `wine-11.0`,
+  `wine-11.22` and master, and ValveSoftware/wine `fda79a5`): `get_load_order` takes `\??\` and `.dll` off the name;
+  a module directly in `system32` is looked up by its base name, any other (a folder below `system32` too: 10.0 and
+  11.0 strip the system folder only when no separator follows, 11.22's `is_system_dir_path` in `loader.c` returns
+  false for one) first by its full path, then by `*` and its base name, then by its base name; each in
+  `WINEDLLOVERRIDES` before the registry. 11.22 adds heuristics from the version resource (2026-03 and 04,
+  `a31ec8da`, `8cf7a53e`) after those lookups, for a module none of them names; Valve's tree adds only Easy
+  Anti-Cheat's bridge. So the copy's three keys mean the same in all of them.
 - A scratch prefix under the copy: `WinVerifyTrust(C:\windows\system32\_nvngx.dll)` = 0, `LoadLibrary` of that path
   returns the wrapper (its `EvaluateFeature` in the wrapper's module), NVIDIA's core loaded from
   `Z:\run\host\usr\lib\x86_64-linux-gnu\nvidia\wine\_nvngx.dll`, no export missing.
@@ -338,9 +472,39 @@ submodules). The `proton` script is BSD-3-Clause (Valve); its notice stays in th
   Proton and put it back on `disable`) held before the upscaler, 71 fps; GTA San Andreas - The Definitive Edition
   (D3D11 through DXVK) held before the upscaler, ~50 fps. Crimson Desert with DLSS off in its own settings: the model on
   the finished frame (13.5 fps, as before); with DLSS on and no wrapper: the model off, 104 fps, the log says why.
-- Where NVIDIA's core loads from does not change which DLSS files it picks (2026-11-12, driver 620.70's
-  `_nvngx.dll`, Ghidra): its "driver store" path under Wine is `NVIDIA_WINE_DLL_DIR` read from the environment
-  (`NGXGetPathUsingQAI`, after the adapter query fails), not its own module's folder, so the driver's
-  `nvngx_dlssg.dll`/`nvngx_dlssd.dll` are found the same way with and without the wrapper; and its over-the-air updater
-  is decided by `__NGX_DISABLE_UPDATER` and `PROTON_ENABLE_NGX_UPDATER` (`NGXIsUpdaterEnabledBase`), not by its path.
-  The Indiana Jones stall in #51 is therefore not the core's load path; the call trace is there to find what it is.
+- <a id="where-the-core-looks-for-feature-dlls"></a>**Where the core looks for feature DLLs, and its name**
+  (2026-11-19, driver 620.73.04's `_nvngx.dll`, sha256 `637a9390…892a`, Ghidra through REA, NGX's own log and the
+  wrapper's trace of Cyberpunk 2077 through the game sweep). The folders NGX searched, in order: the path the game's
+  NGX library hands in, the folder of the module that called the export (`sl.common.dll`'s: the core finds it from
+  the return address through `GetModuleHandleExA(FROM_ADDRESS)` and `GetModuleFileNameW` in every `*_Init*` and
+  `*_GetFeatureRequirements` export), the "driver store", which under Wine is `NVIDIA_WINE_DLL_DIR` as Linux gives it
+  (`/run/host/usr/lib/x86_64-linux-gnu/nvidia/wine`, read in `NGXGetPathUsingQAI` after the adapter query fails;
+  Wine opens the Linux path), and `ngx-builtins` under that. So the driver's feature DLLs are offered whichever folder
+  the core runs from. They are only candidates: `NGXSecureLoadFeature` loads each candidate to validate it, ranks
+  the update cache's override and copy first, then the game's own copy, then `ngx-builtins`, then the driver's
+  fallback folder, takes a lower-ranked one only when nothing above it validates, and frees the others before the
+  feature is created. Cyberpunk 2077 and GTA V Enhanced run their own `nvngx_dlssg.dll` (310.9.16), and the
+  module record after feature creation lists only that copy; a game that ships none runs the driver's (310.2.1 with
+  driver 620.73). Streamline's two Frame Generation version checks (`sl.common`'s Vulkan `CreateFeature1` skip
+  reads the plugin folder's file on disk; `sl.dlss_g` asks NGX for `DLSSG.ModelVersion`, or looks the module up by
+  name after the feature exists) therefore see the same file NGX runs, in this layout and under stock Proton. One more place depends on that folder: when the game's NGX library sets a flag in the `InternalData` it
+  passes, `NGXInitContext` adds the core's own folder (its error: "Failed to get NGX core path. Cannot load generic
+  snippet from here."). Cyberpunk's library does not set it; which games do, and what NGX takes from there, is not
+  read out. The core's file name matters too: Cyberpunk with the core loaded as `system32\neural-forge\_nvngx_core.dll`
+  made the same NGX calls with the same results up to `GetCapabilityParameters` (trace and NGX log identical), and
+  then never called `UpdateFeature` or `CreateFeature` (no DLSS, 2 of 2 runs); as `C:\nfc\_nvngx.dll` and as
+  `system32\neural-forge\_nvngx.dll` it ran DLSS and Frame Generation as with the driver's file. That is #51's "DLSS
+  never starts" with `C:\nfcore\nvngx_core.dll`. Why (Ghidra, the feature DLLs 310.4 to 310.9 and the driver's
+  copies): every NGX export of `nvngx_dlss.dll`, `nvngx_dlssd.dll` and `nvngx_dlssg.dll` looks its caller's module up
+  from the return address and refuses one whose path lacks `nvngx.dll` (case-sensitive `wcsstr`) with `0xBAD00002`,
+  "Error: Not called from NGX runtime - %S". The game-side loader (`sl.common.dll`) compares no name after the load.
+  The 20 exports `READS_CALLER` names are exactly 620.73's that read their caller (Ghidra; `ngx-audit`'s scan finds the
+  same 20 from the core's code). In #51 (Indiana Jones and the Great Circle: Vulkan, Streamline with
+  DLSS, Ray Reconstruction and Frame Generation) the core loaded from the driver's folder reported a third feature
+  supported, `UpdateFeature` ran for each feature, and the game's present timed out (`VK_TIMEOUT`) about 5 s after its
+  swapchain. Whether the core's folder alone (the stock layout the wrapper now uses) avoids that is for the reporter
+  to try. The over-the-air updater does not depend on the path: it is decided by `__NGX_DISABLE_UPDATER` and
+  `PROTON_ENABLE_NGX_UPDATER` (`NGXIsUpdaterEnabledBase`). NGX's own log: with `__NGX_LOG_LEVEL=2` in the launch
+  options the core logs to `C:\ProgramData\NVIDIA\NGX\models\nvngx_update.log` in the game's prefix (rewritten each
+  start: the folders searched, each DLL loaded and why a feature is refused); `__NGX_ENABLE_OVERRIDE_LOG_PATH=1
+  __NGX_LOG_PATH_OVERRIDE=<folder>` moves only the game-side library's `nvsdk_ngx.log`.

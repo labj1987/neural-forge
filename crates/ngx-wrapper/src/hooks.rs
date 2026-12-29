@@ -7,6 +7,7 @@ use core::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use crate::exports::HOOKED;
 use crate::ring::{Record, API_D3D11, API_D3D12, API_VULKAN, KIND_END};
 use crate::rules;
 use crate::win::{log, logging, publish, target, trace_in, trace_out, tracing};
@@ -450,7 +451,6 @@ macro_rules! hooks {
     ($api:expr, $create:ident, $evaluate:ident, $release:ident) => {
         /// # Safety
         /// NGX's contract.
-        #[no_mangle]
         pub unsafe extern "C" fn $create(cmd: *mut c_void, feature: i32, p: *mut Parameter, out: *mut *mut NgxHandle) -> u32 {
             let t = trace_in(stringify!($create), &[cmd as usize, feature as usize, p as usize, out as usize]);
             let r = real::<CreateFn>(stringify!($create))(cmd, feature, p, out);
@@ -460,7 +460,6 @@ macro_rules! hooks {
         }
         /// # Safety
         /// NGX's contract.
-        #[no_mangle]
         pub unsafe extern "C" fn $evaluate(cmd: *mut c_void, handle: *const NgxHandle, p: *mut Parameter, callback: *mut c_void) -> u32 {
             let t = trace_in(stringify!($evaluate), &[cmd as usize, handle as usize, p as usize, callback as usize]);
             let rec = evaluate($api, handle, p);
@@ -471,7 +470,6 @@ macro_rules! hooks {
         }
         /// # Safety
         /// NGX's contract.
-        #[no_mangle]
         pub unsafe extern "C" fn $release(handle: *mut NgxHandle) -> u32 {
             let t = trace_in(stringify!($release), &[handle as usize]);
             release($api, handle);
@@ -482,23 +480,88 @@ macro_rules! hooks {
     };
 }
 
-hooks!(Api::D3D11, NVSDK_NGX_D3D11_CreateFeature, NVSDK_NGX_D3D11_EvaluateFeature, NVSDK_NGX_D3D11_ReleaseFeature);
-hooks!(Api::D3D12, NVSDK_NGX_D3D12_CreateFeature, NVSDK_NGX_D3D12_EvaluateFeature, NVSDK_NGX_D3D12_ReleaseFeature);
-hooks!(Api::Vulkan, NVSDK_NGX_VULKAN_CreateFeature, NVSDK_NGX_VULKAN_EvaluateFeature, NVSDK_NGX_VULKAN_ReleaseFeature);
+/// The hooks, entered through the exports' jumps ([`HOOK_JUMPS`]) with the game's arguments and return address.
+#[allow(non_snake_case)]
+mod hook {
+    use super::*;
 
-/// # Safety
-/// NGX's contract.
-#[no_mangle]
-pub unsafe extern "C" fn NVSDK_NGX_VULKAN_CreateFeature1(
-    device: *mut c_void,
-    cmd: *mut c_void,
-    feature: i32,
-    p: *mut Parameter,
-    out: *mut *mut NgxHandle,
-) -> u32 {
-    let t = trace_in("NVSDK_NGX_VULKAN_CreateFeature1", &[device as usize, cmd as usize, feature as usize, p as usize, out as usize]);
-    let r = real::<Create1Fn>("NVSDK_NGX_VULKAN_CreateFeature1")(device, cmd, feature, p, out);
-    trace_out("NVSDK_NGX_VULKAN_CreateFeature1", t, r);
-    create(Api::Vulkan, feature, p, out, r);
-    r
+    hooks!(Api::D3D11, NVSDK_NGX_D3D11_CreateFeature, NVSDK_NGX_D3D11_EvaluateFeature, NVSDK_NGX_D3D11_ReleaseFeature);
+    hooks!(Api::D3D12, NVSDK_NGX_D3D12_CreateFeature, NVSDK_NGX_D3D12_EvaluateFeature, NVSDK_NGX_D3D12_ReleaseFeature);
+    hooks!(Api::Vulkan, NVSDK_NGX_VULKAN_CreateFeature, NVSDK_NGX_VULKAN_EvaluateFeature, NVSDK_NGX_VULKAN_ReleaseFeature);
+
+    /// # Safety
+    /// NGX's contract.
+    pub unsafe extern "C" fn NVSDK_NGX_VULKAN_CreateFeature1(
+        device: *mut c_void,
+        cmd: *mut c_void,
+        feature: i32,
+        p: *mut Parameter,
+        out: *mut *mut NgxHandle,
+    ) -> u32 {
+        let t = trace_in("NVSDK_NGX_VULKAN_CreateFeature1", &[device as usize, cmd as usize, feature as usize, p as usize, out as usize]);
+        let r = real::<Create1Fn>("NVSDK_NGX_VULKAN_CreateFeature1")(device, cmd, feature, p, out);
+        trace_out("NVSDK_NGX_VULKAN_CreateFeature1", t, r);
+        create(Api::Vulkan, feature, p, out, r);
+        r
+    }
 }
+
+/// Where each hooked export jumps, in [`HOOKED`]'s order: its hook in [`hook`], or NVIDIA's function itself with
+/// `NEURAL_FORGE_NGX_FORWARD_ONLY=1` ([`rules::forward_only`]). Written once in `DllMain` (`win.rs`, `resolve`),
+/// before any export can be called.
+pub(crate) static mut HOOK_JUMPS: [usize; HOOKED.len()] = [0; HOOKED.len()];
+
+macro_rules! entries {
+    ($($i:literal $name:ident)*) => {
+        $(
+            /// The export: a jump through its [`HOOK_JUMPS`] entry, so the hook (or NVIDIA's function) gets the game's
+            /// arguments and return address unchanged.
+            ///
+            /// # Safety
+            /// NGX's contract for this function.
+            #[no_mangle]
+            #[unsafe(naked)]
+            pub unsafe extern "C" fn $name() {
+                core::arch::naked_asm!("jmp qword ptr [rip + {t} + {off}]", t = sym HOOK_JUMPS, off = const ($i * 8));
+            }
+        )*
+        /// The exports [`entries!`] made, in the order of their [`HOOK_JUMPS`] entries.
+        const ENTRY_NAMES: &[&str] = &[$(stringify!($name)),*];
+        /// The hooks, in [`HOOKED`]'s order.
+        pub(crate) fn hooks() -> [usize; HOOKED.len()] {
+            [$(hook::$name as *const () as usize),*]
+        }
+    };
+}
+
+entries! {
+    0 NVSDK_NGX_D3D11_CreateFeature 1 NVSDK_NGX_D3D11_EvaluateFeature 2 NVSDK_NGX_D3D11_ReleaseFeature
+    3 NVSDK_NGX_D3D12_CreateFeature 4 NVSDK_NGX_D3D12_EvaluateFeature 5 NVSDK_NGX_D3D12_ReleaseFeature
+    6 NVSDK_NGX_VULKAN_CreateFeature 7 NVSDK_NGX_VULKAN_CreateFeature1 8 NVSDK_NGX_VULKAN_EvaluateFeature
+    9 NVSDK_NGX_VULKAN_ReleaseFeature
+}
+
+/// Whether two name lists are the same, in order (a `const fn`: checked when the wrapper is built).
+const fn same_names(a: &[&str], b: &[&str]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let (x, y) = (a[i].as_bytes(), b[i].as_bytes());
+        if x.len() != y.len() {
+            return false;
+        }
+        let mut j = 0;
+        while j < x.len() {
+            if x[j] != y[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(same_names(ENTRY_NAMES, HOOKED), "entries! must list HOOKED's names in HOOKED's order");

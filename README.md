@@ -113,8 +113,8 @@ history controls. Every setting, the tested games, environment variables and the
 The Status tab shows the active game's readings and reports device loss, including during startup.
 
 Start with **Diagnose** on the Status tab (or `neural-forge-cli doctor`). It checks the install, the
-GPU and driver, video memory, GPU faults, the last game's log, the NGX hook and each game's Proton, and
-says what to do.
+GPU and driver, video memory, GPU faults, the last game's log, the NGX hook, each Neural Forge Proton copy's
+NGX wrapper and each game's Proton, and says what to do.
 
 - **"Preparing the network for this driver".** The first start on a new card or driver builds the network's programs. The game runs
   unchanged until it is done. If it fails, the Status tab and **Diagnose** say what to do.

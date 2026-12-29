@@ -1,6 +1,5 @@
-//! NVIDIA's `_nvngx.dll` exports (driver 620.70, 75 names; the ordinals are their alphabetical order, which the
-//! linker gives these too: `cargo xtask build-ngx-wrapper` checks both against the driver's DLL when it is installed).
-//! The ones Neural Forge watches are in `hooks.rs`; every other one is a jump through the pointer resolved from
+//! NVIDIA's `_nvngx.dll` exports ([`crate::core_exports`] lists them, with their ordinals, the hooked ones and the
+//! ones that read their caller). The ones Neural Forge watches are in `hooks.rs`; every other one is a jump through the pointer resolved from
 //! NVIDIA's core at load (`win.rs`, `resolve`), or to [`missing_export`] when the core lacks it
 //! ([`crate::rules::resolution`]).
 
@@ -75,19 +74,12 @@ passthrough! {
     NVSDK_NGX_VULKAN_Shutdown NVSDK_NGX_VULKAN_Shutdown1
 }
 
-/// Exports with a hook (`hooks.rs`).
-pub(crate) const HOOKED: &[&str] = &[
-    "NVSDK_NGX_D3D11_CreateFeature",
-    "NVSDK_NGX_D3D11_EvaluateFeature",
-    "NVSDK_NGX_D3D11_ReleaseFeature",
-    "NVSDK_NGX_D3D12_CreateFeature",
-    "NVSDK_NGX_D3D12_EvaluateFeature",
-    "NVSDK_NGX_D3D12_ReleaseFeature",
-    "NVSDK_NGX_VULKAN_CreateFeature",
-    "NVSDK_NGX_VULKAN_CreateFeature1",
-    "NVSDK_NGX_VULKAN_EvaluateFeature",
-    "NVSDK_NGX_VULKAN_ReleaseFeature",
-];
+pub use crate::core_exports::{HOOKED, READS_CALLER};
+
+/// Whether the export's code reads its caller's module ([`READS_CALLER`]).
+pub fn reads_caller(name: &str) -> bool {
+    READS_CALLER.contains(&name)
+}
 
 /// What a passthrough export NVIDIA's core lacks jumps to: `NVSDK_NGX_Result_Fail`, as NGX answers a call it cannot
 /// serve. (The export is also taken out of the export table at load, `win::hide_exports`, so only a caller that bound
@@ -107,12 +99,30 @@ mod tests {
         assert!(!crate::rules::ngx_succeeded(missing_export()));
     }
 
+    /// Every export that reads its caller is a passthrough one (a hook calls NVIDIA's function from the wrapper, so
+    /// the core would see the wrapper as its caller: none of the hooked ones reads it), and each is named once.
+    #[test]
+    fn the_caller_readers_are_passthrough_exports() {
+        for name in READS_CALLER {
+            assert!(PASSTHROUGH.contains(name), "{name}");
+            assert!(!HOOKED.contains(name), "{name}");
+        }
+        let mut names = READS_CALLER.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), READS_CALLER.len());
+        assert!(reads_caller("NVSDK_NGX_VULKAN_GetFeatureRequirements"));
+        assert!(!reads_caller("NVSDK_NGX_UpdateFeature"));
+        assert!(!reads_caller("NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements"));
+    }
+
+    /// The macro's names and the hooked ones are the core's, each once: the linker numbers the exports in that
+    /// order, so the wrapper's ordinals are the core's.
     #[test]
     fn every_export_once() {
         let mut all: Vec<&str> = PASSTHROUGH.iter().chain(HOOKED).copied().collect();
-        assert_eq!(all.len(), 75, "NVIDIA's core exports 75 names");
         all.sort_unstable();
-        all.dedup();
-        assert_eq!(all.len(), 75, "a name twice");
+        assert_eq!(all, crate::core_exports::CORE_EXPORTS, "PASSTHROUGH and HOOKED are not CORE_EXPORTS");
+        assert!(crate::core_exports::CORE_EXPORTS.windows(2).all(|w| w[0] < w[1]), "CORE_EXPORTS is not sorted, or names one twice");
     }
 }
