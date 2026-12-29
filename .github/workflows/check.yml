@@ -111,11 +111,11 @@ jobs:
       # Cargo's downloads and the third-party crates' build output, so a run does not download and
       # compile the whole dependency graph again. Only what cannot go stale is kept. The key is the
       # exact lockfiles, manifests (profiles, features; the workspace's and the layer framework's),
-      # toolchain, runner image and the system packages the -sys crates' build scripts and the C/C++
-      # builds read, with no fallback to an older key: any change is a cold build, never a partial
+      # toolchain, runner image and the system packages used by native dependencies and the linker,
+      # with no fallback to an older key: any change is a cold build, never a partial
       # restore. And the checkout's own crates (the workspace's and the layer framework's) are
       # removed before the cache is saved (the last steps), so every run compiles and tests this
-      # checkout's code from scratch, its build scripts included (crates/native's reads tools/native).
+      # checkout's code from scratch, its Rust kernel generators and embedded shaders included.
       # A release builds everything from nothing and leaves the cache alone.
       - name: Cargo cache key
         if: ${{ !inputs.release }}
@@ -234,7 +234,7 @@ jobs:
             && cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings)
           cargo xtask build-ngx-wrapper
 
-      # The framework's generated sources are what its generator gives from the pinned headers.
+      # The framework's generated sources match its generator over the committed Vulkan XML registry.
       - name: Layer framework's generated code matches its generator
         run: cargo xtask vk-layer-codegen --check
 

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Neural Forge's Rust neural graph, tensor layouts, scheduler and Vulkan launch records"
+description = "Neural Forge's Rust NVIDIA graph, tensor layouts, scheduler and Vulkan launch records"
 
 [lints]
 workspace = true

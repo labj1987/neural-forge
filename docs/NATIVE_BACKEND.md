@@ -21,18 +21,18 @@ and edit-cache behavior are unchanged. The same API supports the second GPU.
 
 RDNA 4 with RADV selects the accepted AMD Owner on the finished frame only.
 It resets history every frame, fixes its seed and uses no depth or motion;
-inside the upscaler remains NVIDIA only. Full-resolution capture, network and
+inside the upscaler remains NVIDIA only. Full and reduced-resolution capture, network and
 composition exchange device-local buffers with binary semaphore ordering.
-Reduced model resolution, frame hold and explicit pipelined mode retain host
-transport and are slower on AMD. Status separates GPU timestamp time from
-worker CPU time and reports initial pipeline preparation progress.
+Frame hold and explicit pipelined mode retain host
+transport and are slower on AMD. `shmctl status` separates GPU timestamp time from
+worker CPU time; the window reports initial pipeline preparation progress.
 
 The NVIDIA kernel border prefers `VK_NV_cuda_kernel_launch`, otherwise
-`VK_NVX_binary_import`. NVX uses source-keyed cubins prepared during Setup,
+`VK_NVX_binary_import`. NVX uses source-keyed cubins prepared during Setup or in the background on first start,
 the reference split-512 PTX weight layouts and device-limit choices for the
 ViT GEMM tile and C256 route. The native CUDA schedule/layout stays unchanged.
 NVX also supports a combined graphics/compute family, with the existing queue
-lock when sharing is necessary. Missing driver features appear in Doctor and
+lock when sharing is necessary. Missing driver features appear in Diagnose and
 Status. Stock versus patched NVK capabilities and the exact card proof are
 recorded in [NVK_DRIVER.md](NVK_DRIVER.md) and [the validation results](MEASURED_RESULTS.md).
 

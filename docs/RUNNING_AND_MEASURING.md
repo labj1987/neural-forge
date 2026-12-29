@@ -1,7 +1,7 @@
 # Running and measuring
 
 How to build Neural Forge, put a build on a test machine, measure it, and read what it reports.
-Everything here is how the numbers in [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) and
+The current game results are in [MEASURED_RESULTS.md](MEASURED_RESULTS.md). Dated procedures below explain the numbers in [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) and
 [PRE_UPSCALER_DESIGN.md](PRE_UPSCALER_DESIGN.md) were taken. The test machine in the examples is
 reached as `ssh <host>` (RTX 5070, NVIDIA 615.78.08, Steam with GTA V Enhanced and
 Proton-CachyOS); substitute your own host. Up to 2.0.10 the model ran in a Windows helper; sections
@@ -9,13 +9,20 @@ that measured it say so.
 
 ## 1. Build and test
 
+Use the pinned Rust toolchain in `rust-toolchain.toml` (Rust 1.100 minimum), on x86_64 Linux.
+The application and both networks are Rust. Normal builds embed SPIR-V and generate PTX in Rust;
+they need no C++ compiler, volk, vendor Vulkan headers or native-source download.
+The GUI build needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev` on Ubuntu;
+GUI tests also need `libglib2.0-dev`. The NGX wrapper uses the MinGW linker for its Rust Windows DLL.
+See the system-package step in `.github/workflows/check.yml` for the full CI tool list.
+
 Only for shader development, fetch the pinned GLSL compiler:
 
 ```bash
 cargo xtask fetch-shader-tools
 ```
 
-Every crate (protocol, layer, native, GUI, CLI, supervisor):
+Every workspace crate, including the NVIDIA and AMD networks:
 
 ```bash
 cargo build --release
@@ -37,7 +44,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 ```bash
-for task in release-notes bench-iq bench-report agreement gen-third-party-crates check-pins check-proton-scripts; do
+for task in pad release-notes gen-device-chain bench-iq bench-report agreement gen-third-party-crates check-pins check-proton-scripts; do
     cargo xtask $task --self-test
 done
 cargo xtask hdr-encode selftest
@@ -45,6 +52,7 @@ cargo xtask gta-bench --self-test
 cargo xtask build-ngx-wrapper --self-test && cargo xtask game-sweep --self-test && cargo xtask smoke-gui --self-test
 cargo xtask test-apprun && cargo xtask test-game-reg
 cargo xtask check-shaders && cargo xtask sync-appdata-releases --check
+cargo xtask check-amd-shaders && cargo xtask check-amd-shaders --self-test
 cargo xtask gen-third-party-crates --check && cargo xtask check-namespace
 cargo fmt --all --check && (cd third_party/vk-layer-for-rust && cargo fmt --all --check)
 cargo xtask cargo-deny
@@ -52,11 +60,19 @@ cargo xtask vk-layer-codegen --check
 cargo xtask smoke-test
 ```
 
-Then the AppImage (`bash build-appimage.sh`), its glibc baseline, and its layer installed with its
+The workflow also runs layer tests under Khronos validation (`--test-threads=1`, zero messages),
+the framework's tests and clippy in its own workspace, the NGX wrapper's tests and Windows-target
+clippy, and `bash build-appimage.sh --self-test`. Then the AppImage (`bash build-appimage.sh`),
+AppRun's GUI smoke test on a private X display, its glibc baseline, and its layer installed with its
 own CLI into scratch XDG directories and run through the Vulkan loader
 (`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). The shader check needs `spirv-val`.
 `cargo xtask` (the alias in `.cargo/config.toml`) runs the repository's development tasks, `crates/xtask`;
 `cargo xtask` alone lists them.
+
+AppStream metadata is validated with `appstreamcli validate --no-net
+data/io.github.labj1987.NeuralForge.appdata.xml`; desktop metadata with `desktop-file-validate`.
+For a documentation change, check relative Markdown links and heading anchors, and run the GUI tests
+when app wording changes. Current UI and runtime contracts are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - `cargo xtask smoke-test` runs `crates/layer/examples/smoke.rs` through the real Vulkan loader
   with the layer enabled, in a debug build. Run it after any change near device creation: it
@@ -78,7 +94,7 @@ own CLI into scratch XDG directories and run through the Vulkan loader
   `NEURAL_FORGE_NATIVE_CHAIN=0` for each kernel alone. Run them with `--test-threads=1 --nocapture`.
 - The ignored `the_rust_graph_matches_cpp_and_releases_its_allocations` test is the offscreen Rust
   migration check. It uses deterministic inputs and an explicit model directory, compares raw heads
-  with C++ in both chain modes, checks cleanup, and times 20 alternating pairs. For a failed size,
+  with the external frozen reference in both chain modes, checks cleanup, and times 20 alternating pairs. For a failed size,
   `NEURAL_FORGE_NATIVE_PROFILE_SIZE=960x540` selects that case and
   `NEURAL_FORGE_NATIVE_TRACE=<scratch directory>` records launch arguments and hashes of per-launch
   output readbacks from both backends through the same observing loader. Use

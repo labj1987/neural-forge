@@ -9,7 +9,7 @@
 - The network's C++ code is gone. The Rust version gives the same picture on NVIDIA's driver, compared at nine sizes from 640x360 to 4K with both networks, at the same speed.
 - Games that offer only one graphics queue now get the network too. The game never waits for the network there: a frame it is not ready for is shown unchanged.
 - The first start on a new driver or card prepares the network in the background and says so in the Status tab. Setup does it ahead of time on AMD.
-- The Status tab, Diagnose and `shmctl status` say which network runs, why it does not, and show GPU and CPU time separately.
+- The Status tab, Diagnose and `shmctl status` say which network runs and why it does not. `shmctl status` shows GPU and CPU time separately.
 - An unsupported second card no longer puts its error on the card the game runs on.
 - Captures and capture series work on every route.
 - Installing into another data folder leaves the Proton copies of your normal install alone.

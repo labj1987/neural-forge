@@ -25,7 +25,7 @@ updates:
     allow:
       - dependency-type: all
     # An ash minor release (0.39 after 0.38) changes its API, and the layer framework's generated
-    # hooks (third_party/vk-layer-for-rust) are written against one ash and the Vulkan headers it was
+    # hooks (third_party/vk-layer-for-rust) are written against one ash and the Vulkan XML registry they were
     # generated from: moving is a port and a regeneration, not a version bump. Only patch releases
     # come here.
     ignore:

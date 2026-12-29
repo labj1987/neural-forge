@@ -1782,7 +1782,7 @@ second device, the game's present copies its image into one of three host-memory
 thread uploads the newest slot and presents it through this same finished-frame path, run on the second device by a
 device record of its own (so the network's server is the local one there, never the round trip). Nothing comes back
 to the game's GPU and the game never waits; frames that find no slot, or are overtaken, are skipped. The design, the
-swapchain semantics and the fall-backs are in [SECOND_GPU_PRESENT_DESIGN.md](SECOND_GPU_PRESENT_DESIGN.md); the code
+swapchain semantics and the fall-backs are in [SECOND_GPU_PRESENT_DESIGN.md](../SECOND_GPU_PRESENT_DESIGN.md); the code
 is `crates/layer/src/gpu2_present.rs` and the `gpu2_*` parts of `device.rs`.
 
 ## Finished-frame pacing: the relay and the wait on the GPU (4.7.0, 2026-11-13)

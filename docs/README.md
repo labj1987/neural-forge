@@ -7,25 +7,26 @@ Every document in this folder, one line each. New to the project: read
 Older documents are kept as they were written, with a dated note at the top where something in
 them is no longer true. Up to 2.0.10 the model ran in a Windows helper under Wine through NVIDIA's
 NGX runtime; 3.0 removed the helper, so what older documents say about it, the runners, the
-Wine prefix or NGX is history (the NGX wrapper for Proton only watches NGX: PROTON_NGX.md). When a document and the code disagree, the code wins; when two documents
+Wine prefix or NGX is history (the NGX wrapper for Proton only watches NGX: PROTON_NGX.md).
+The former C++ backend and November measurements in `history/` are also historical, not current build
+instructions or measurements of this release. When a document and the code disagree, the code wins; when two documents
 disagree, the more recent measurement wins.
 
 ## For users
 
 - [USER_GUIDE.md](USER_GUIDE.md): how the model runs, every setting, the tested games and their setup
   notes, every environment variable, the CLI, the files and uninstalling.
-- [MEASURED_RESULTS.md](MEASURED_RESULTS.md): the newest release's frame rates, GPU time and video
-  memory in GTA V Enhanced, Crimson Desert and Hogwarts Legacy, and the network on its own.
+- [MEASURED_RESULTS.md](MEASURED_RESULTS.md): frame rates and available GPU/CPU times in four short
+  runs: Serious Sam Fusion 2017 on NVIDIA, NVK and RADV, and Shadow Warrior 3 under Proton.
 
 - [NVK_DRIVER.md](NVK_DRIVER.md): stock Mesa capabilities, the tested patched driver, kernel requirements and validation.
 
 ## How it works
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): the layer, the shared-memory channel (versions 1-20), both
-  frame paths step by step, the network the layer runs, and the timing of each stage.
-- [NATIVE_BACKEND.md](NATIVE_BACKEND.md): the Rust network in the layer (OpenDLSS-NR,
-  the model directory and its extractor, the device setup, the hold inside DLSS's buffer), and every
-  measurement against NVIDIA's runtime through the 2.x helper.
+- [ARCHITECTURE.md](ARCHITECTURE.md): the Rust source owners, device selection, shared-memory channel,
+  DLSS and finished-frame paths, resident queues, captures and failure handling.
+- [NATIVE_BACKEND.md](NATIVE_BACKEND.md): the Rust production facade, NVIDIA and AMD owners,
+  build contract and migration comparisons.
 - [PROTON_NGX.md](PROTON_NGX.md): the NGX wrapper for Proton (a builtin `_nvngx.dll` that forwards NVIDIA's core
   and records what the game gives DLSS), its ring, how the layer places and runs its holds from the records alone,
   the Proton copies the app makes, licences and maintenance.
@@ -109,6 +110,7 @@ disagree, the more recent measurement wins.
   licences.
 
 Historical native-port records: [C++ backend](history/native-backend-cpp.md),
-[OpenDLSS-NR adaptations](history/opendlss-native-adaptations.md).
+[OpenDLSS-NR adaptations](history/opendlss-native-adaptations.md),
+[November game measurements](history/measured-results-2026-11.md).
 
 - [RUST_SOURCE.md](RUST_SOURCE.md): Rust source ownership and the retained GPU/specification/metadata files.

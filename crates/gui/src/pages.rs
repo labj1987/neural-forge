@@ -1826,7 +1826,7 @@ impl MainView {
 
     // ── Setup ────────────────────────────────────────────────────────────────
 
-    /// The native backend's one setup step: point at NVIDIA's DLL once and extract the model from it; and which of
+    /// Shared network setup: extract the user's DLL and prepare model packs, kernels and local AMD pipelines; which of
     /// its networks runs (the Network setting, live).
     fn setup_model_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let present = self.pages.model_present;
@@ -3003,7 +3003,7 @@ pub(crate) fn show_about_dialog(window: &mut Window, cx: &mut App) {
                         .child(div().text_color(muted).child(label("version", env!("CARGO_PKG_VERSION"))))
                         .child(div().text_center().child(label(
                             "summary",
-                            "Vulkan layer and settings GUI for running NVIDIA DLSS 5 Neural Rendering natively in Linux/Proton games.",
+                            "Vulkan layer and settings GUI for DLSS 5 Neural Rendering in Linux and Proton games, on NVIDIA and AMD RDNA 4 cards.",
                         )))
                         .child(
                             h_flex()

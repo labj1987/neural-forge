@@ -15,6 +15,12 @@
       your copy of NVIDIA's DLL. A settings window sets it up, tunes it per game
       and shows what it does.
     </p>
+    <p>
+      NVIDIA's driver supports placement inside DLSS or on the finished frame.
+      Compatible NVK drivers on RTX 50 and Mesa RADV on AMD RDNA 4 use the finished
+      frame. Diagnose reports missing driver features. Stock NVK is not tested;
+      NVK validation uses PengVIn's patched driver.
+    </p>
   </description>
   <launchable type="desktop-id">io.github.labj1987.NeuralForge.desktop</launchable>
   <provides>

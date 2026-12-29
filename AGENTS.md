@@ -38,8 +38,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 
 - Normal builds embed committed SPIR-V and Rust-generated PTX without a C++ compiler,
   volk or Vulkan headers. The application's `crates/native` facade calls the Rust graph and device owners
-  in `crates/network`, transferred from the accepted Rust reference. C++ sources and the native
-  header/volk toolchain are retired after the frozen-oracle comparison. Shader development alone uses
+  in `crates/network`. The former native sources and header toolchain are removed; the Rust production
+  API passed frozen-reference comparison. Shader development alone uses
   `cargo xtask fetch-shader-tools` (pinned glslang); normal builds fetch nothing.
   OpenDLSS-NR's Rust source and shaders stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`,
   and `crates/ptx/LICENSE` and `NOTICE`).
@@ -55,7 +55,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   Reuse the reference runtime's compute-blit shader on spare compute queues, never a graphics
   blit on RADV's compute-only queue or a synchronous wait on the game's queue.
   Its shader assets are checked by `cargo xtask check-amd-shaders` (and `--self-test`).
-  Full-resolution AMD frames use `resident_frame` leases and binary semaphores between
+  Full and reduced-resolution AMD frames use `resident_frame` leases and binary semaphores between
   capture, compute and composition; SHM frame pointers are identities, never CPU-accessed
   frames. Keep HUD movement in compute. `server_gpu_ms` is timestamp time and
   `server_cpu_ms` is worker thread CPU time; `server_eval_ms` remains wall time.
@@ -93,7 +93,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 - The Rust device negotiation is in `crates/network/src/device_contract.rs`.
   Keep ash as the single Vulkan binding. `features.rs` defines the two required
   newer feature structures transcribed from Khronos, with fixed ABI assertions. Their size and layout
-  were compared with the pinned headers before those were retired; evidence is in the tracker.
+  were compared with the pinned headers before removal; keep the committed ABI assertions.
   `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs` regenerates the ash size queries,
   retaining the committed receipt for newer opaque nodes. Reuse the layer framework's loader layouts.
   Its loader ABI is frozen Rust; hook regeneration uses the committed XML registry, without headers or libclang.
@@ -362,7 +362,7 @@ shared memory, or Wine prefixes. Import DLLs explicitly into Neural Forge's data
 Target-process filtering and the kernel ownership lease must remain effective before
 any process can resize or write a channel. Preserve the GTA baseline: the model before the
 upscaler on the native backend, the network on every frame while the camera is still and on every
-second frame in motion with the edit cache carrying it between (docs/ARCHITECTURE.md 4.10;
+second frame in motion with the edit cache carrying it between (docs/ARCHITECTURE.md, "DLSS input and output on NVIDIA's driver";
 `NEURAL_FORGE_EDIT_CACHE=off` runs it every frame), model_resolution=1. Since 3.0 the network runs in
 the layer (`crates/native`, `crates/layer/src/preupscale/native.rs`; docs/NATIVE_BACKEND.md); the
 2.x Windows helper and everything around it (runners, Wine prefix, DMA-BUF, NGX) are removed and
@@ -375,9 +375,9 @@ works on: do not bring back rules that infer DLSS's images, jitter, units, reset
 kernels.
 
 Do not reapply the reverted capture/composition fence changes. Validate actual GPU
-operations and measure before and after every performance change. The matched comparator
-is the released 2.0.10 against the native backend (docs/NATIVE_BACKEND.md, Phase 3), taken with
-`cargo xtask gta-bench` and mods off. Keep the Rust implementation independent;
+operations and measure before and after every performance change. The historical matched comparison
+used release 2.0.10 against the former native backend (docs/history/native-backend-cpp.md, Phase 3), taken with
+`cargo xtask gta-bench` and mods off. Current results are in docs/MEASURED_RESULTS.md. Keep the Rust implementation independent;
 review licenses before source reuse.
 
 Current target-machine evidence and unresolved Vulkan errors are in
@@ -385,7 +385,7 @@ Current target-machine evidence and unresolved Vulkan errors are in
 
 ## Pre-upscaler path
 
-Since 2.0 the model runs **before** DLSS Super Resolution by default (`crates/layer/src/preupscale.rs`,
+On NVIDIA's driver the model runs **before** DLSS Super Resolution by default (`crates/layer/src/preupscale.rs`,
 docs/PRE_UPSCALER_DESIGN.md): on a device with `VK_NVX_image_view_handle`, the layer holds the game's DLSS submit,
 runs the network on the render-resolution frame (every frame while the camera is still, every second frame in motion
 with the edit cache carrying it between; with DLSS's motion vectors and the jitter for the history) and writes the

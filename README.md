@@ -11,11 +11,11 @@ Read [Legal](#legal) before you use it.
 
 | Model settings | Setup | Status |
 |---|---|---|
-| ![Model tab with the per-game Settings for bar, the switch, style, strength preset and its values](screenshots/settings.png) | ![Setup tab with the model, the network choice and the Steam games with a switch each and where each was tested](screenshots/setup.png) | ![Status tab while Cyberpunk 2077 runs: the model before the upscaler, the frame rate, the graph of frame time and the model's GPU time, and the layer and placement rows](screenshots/status.png) |
+| ![Model tab in a fresh setup: settings scope, switch, style and strength controls](screenshots/settings.png) | ![Setup before extraction: model, network choice and manual Steam launch option](screenshots/setup.png) | ![Status before a game attaches: idle telemetry, layer, placement and settings in use](screenshots/status.png) |
 
 | Composition | Debug | Setup: Proton copies and Uninstall |
 |---|---|---|
-| ![Composition tab: detail and colour strength, highlight guard, transfer mode, colour trust, ratio smoothing, ghost guard, apply model edit and hold frame](screenshots/composition.png) | ![Debug tab: compare mode, split, zoom and swap, the debug view, the edit cache and scene cuts, and Captures](screenshots/debug.png) | ![End of the Setup tab: installed Protons with Make copy (and why Proton 8 and 9 cannot be copied), and Uninstall Neural Forge](screenshots/setup-proton.png) |
+| ![Composition tab: edit blending, colour trust, ratio smoothing and ghost guard](screenshots/composition.png) | ![Debug tab: comparison controls, edit-cache state and captures](screenshots/debug.png) | ![Lower Setup tab: Proton information and Uninstall, with no Steam installation in the scratch session](screenshots/setup-proton.png) |
 
 ## Which cards and drivers work
 
@@ -64,35 +64,35 @@ With two NVIDIA cards, the network can run on the second one while the game rend
 
 1. Download the AppImage from [Releases](https://github.com/labj1987/neural-forge/releases), then
    `chmod +x neural-forge-*-x86_64.AppImage` and run it. Nothing needs root.
-2. Setup tab: **Extract from DLL** and pick your `nvngx_dlssnr.dll`. This also prepares the network for your card. The DLL
-   is not needed after that.
+2. Setup tab: **Extract from DLL** and pick your `nvngx_dlssnr.dll`. This prepares AMD model packs and, on a compatible
+   card, AMD pipelines or NVK kernels too. NVK may download a compiler. Check the result; keep the DLL to prepare again.
 3. Close Steam, then switch your games on in the Setup tab's Steam games list. Start Steam again.
 4. Play. The model starts after 5 seconds of steady rendering. The first start on a new card or driver can take longer
    while the network is prepared; the Status tab shows it. Settings apply live, and the app can be opened or closed at any
    time.
 
-**F11** switches the model off and on. It reads the keyboard through evdev, which needs your user in
+**F11** switches the model off and on. Keyboard input uses evdev, with an X11 fallback. For evdev, add your user to
 the `input` group (log out and in again afterwards): `sudo usermod -aG input "$USER"`. Some games use F11 themselves, for
 example to leave full screen.
 
-**Updating:** run the new AppImage and install from it. Your settings, the model and your games' switches stay, and the
-Proton copies are brought up to date.
+**Updating:** run the new AppImage; it installs the update automatically. Your settings, the model and your games'
+switches stay. It updates the wrapper in Proton copies owned by this install.
 
 ## How it works
 
 A Vulkan layer inside the game runs the network on the game's own graphics card.
 
 **Games without DLSS, and every game on AMD or NVK:** the layer takes the finished frame, runs the network on it and shows
-the result. Nothing in the game or in Proton is changed.
+the result. This route needs no DLSS inputs or NGX records.
 
 **DLSS games on NVIDIA's driver:** the network runs on DLSS's input and DLSS upscales the result (with Ray Reconstruction
 it runs right after DLSS). For that the layer needs to know exactly what the game hands DLSS, so Neural Forge makes a copy
 of your Proton (`GE-Proton11-12-NeuralForge`, next to the original, no extra space on the same drive) with a small hook in
 the NGX module that reports it. Switching a game on sets its Proton to the copy automatically, which needs Steam closed;
-switching it off puts the old one back. Your own Proton is not changed. A DLSS game that is not on the Neural Forge Proton
-gets no model, and the Status tab says why.
+switching it off puts the old one back. Your own Proton is not changed. A DLSS game without that copy keeps Auto placement
+off; the Status tab says why. Choose Finished frame to run without it.
 
-Games with HDR work too, and the Status tab shows an HDR verdict. In detail:
+HDR10 works too; float16 (scRGB) frames pass through unchanged. The Status tab shows an HDR verdict. In detail:
 [docs/USER_GUIDE.md](docs/USER_GUIDE.md#how-it-works).
 
 **Online and anti-cheat games:** anti-cheat may refuse the hook or the layer and ban the account. Use Neural Forge in
@@ -104,7 +104,8 @@ supported.
 The Model tab holds the switch, style and strength presets, passes, where the model runs and the colour
 and sharpening groups. The Setup tab picks the full network (the default) or the small one, which takes
 about half the GPU time and changes the picture less. Settings can be set per game (**Settings for**
-under the tabs). On AMD and NVK the settings for running before the upscaler have no effect. Every setting, the tested games, environment variables and the CLI:
+under the tabs). On AMD and NVK, DLSS placement, brightness and depth/motion masks have no effect; AMD also ignores
+history controls. Every setting, the tested games, environment variables and the CLI:
 [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## Troubleshooting
@@ -113,10 +114,10 @@ Start with **Diagnose** on the Status tab (or `neural-forge-cli doctor`). It che
 GPU and driver, video memory, GPU faults, the last game's log, the NGX hook and each game's Proton, and
 says what to do.
 
-- **"preparing the network".** The first start on a new card or driver builds the network's programs. The game runs
+- **"Preparing the network for this driver".** The first start on a new card or driver builds the network's programs. The game runs
   unchanged until it is done. If it fails, the Status tab and **Diagnose** say what to do.
 - **AMD: the network does not start.** It needs an RDNA 4 card and Mesa's RADV driver. **Diagnose** names what is missing.
-- **NVK: "the driver does not offer ...".** Your Mesa lacks something the network needs
+- **NVK: Diagnose says "cannot run the NVIDIA network".** Your Mesa lacks something the network needs
   ([docs/NVK_DRIVER.md](docs/NVK_DRIVER.md)). NVIDIA's own driver works.
 - **"off: this game uses DLSS but isn't on the Neural Forge Proton".** Close Steam, switch the game
   off and on again in the Setup tab (or **Make copy** under **Proton with DLSS parameters**), and
@@ -135,7 +136,7 @@ says what to do.
   resolution counts as not); the model runs on the finished frame.
 - **"DLSS input identified, not holding".** The reason follows on the same line; the model runs on
   the finished frame. Attach the Save report zip to an issue.
-- **"The network is paused: too little video memory".** The model resumes once there is room. A 12 GB
+- **"the network is paused: too little video memory for it (VRAM guard)".** The model resumes once there is room. A 12 GB
   card is at its limit at 4K: close programs that hold video memory (browsers with hardware
   acceleration).
 - **Neural Forge does not open.** If a system library is missing (the X11 or Wayland client libraries, a Vulkan
@@ -174,7 +175,7 @@ More: [docs/USER_GUIDE.md](docs/USER_GUIDE.md#more-known-issues).
 ## Uninstall
 
 Use **Uninstall…** at the bottom of the Setup tab (Steam closed). It removes the layer, the model,
-the settings, Neural Forge's Proton copies (each game gets its earlier Proton back), its entries in
+the settings, Neural Forge's Proton copies (each game gets its recorded earlier Proton, otherwise Steam's default), its entries in
 your games' launch options and the AppImage. Deleting only the AppImage leaves the layer installed.
 From a terminal: `~/.local/share/neural-forge/bin/neural-forge-cli uninstall --purge`.
 

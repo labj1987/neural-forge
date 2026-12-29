@@ -244,8 +244,8 @@ pub(crate) fn uninstall_body(steam_running: bool, appimage: Option<&std::path::P
     }
     s.push_str(
         "\nDeleting only the AppImage file does not uninstall Neural Forge: the layer it installed stays, and the games \
-         switched on keep loading it. Games using a Neural Forge Proton build need another Proton chosen in their \
-         Properties afterwards.",
+         switched on keep loading it. Games using a Neural Forge Proton build return to their earlier Proton, \
+         or Steam's default if none was recorded.",
     );
     s
 }

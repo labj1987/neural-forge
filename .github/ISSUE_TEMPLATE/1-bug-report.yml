@@ -64,10 +64,11 @@ body:
   id: neural-forge-proton
   attributes:
     label: The game is set to the Neural Forge Proton (Status tab shows it)
-    description: The game's Properties > Compatibility in Steam names the Proton it runs with; Neural Forge's own end in "-NeuralForge". The Status tab says so while the game runs ("isn't on the Neural Forge Proton" when it is not), and Save report lists every game's.
+    description: Needed for placement inside DLSS on NVIDIA's driver. AMD and NVK use the finished frame. Steam's Properties > Compatibility names the Proton; Neural Forge's copies end in "-NeuralForge". Save report lists every game's.
     options:
     - Yes, a -NeuralForge Proton
     - No (another Proton, or the game is not on Steam)
+    - Not needed (AMD/NVK finished frame, or a native Linux game)
     - I don't know
   validations:
     required: true
@@ -111,15 +112,16 @@ body:
 - type: input
   id: gpu
   attributes:
-    label: Graphics card and NVIDIA driver version
-    placeholder: RTX 5070 12 GB, NVIDIA 620.70.06
+    label: Graphics card, driver and driver version
+    description: Name the driver (NVIDIA, NVK or RADV) and its version. For NVK or RADV, include the Mesa version and whether it is patched.
+    placeholder: Radeon AI PRO R9700, RADV Mesa 26.2.4; or RTX 5070 12 GB, NVIDIA 620.85.02
   validations:
     required: true
 - type: input
   id: proton
   attributes:
     label: Proton version and how the game starts
-    description: Proton build, and gamescope, HDR or anything else in the launch options.
+    description: Proton build, or "native Linux"; include gamescope, HDR or anything else in the launch options.
     placeholder: Proton Experimental 11.0-20261027b, no gamescope
   validations:
     required: true

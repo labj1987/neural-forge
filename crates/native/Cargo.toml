@@ -6,7 +6,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Rust native network on the application's Vulkan device"
+description = "Rust NVIDIA network facade on the application's Vulkan device"
 
 [lints]
 workspace = true
