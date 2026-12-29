@@ -628,8 +628,14 @@ pub enum VulkanCommand {
 
 impl TryFrom<&str> for VulkanCommand {
     type Error = TryFromVulkanCommandError;
-
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl core::str::FromStr for VulkanCommand {
+    type Err = TryFromVulkanCommandError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "vkCreateInstance" => Ok(VulkanCommand::CreateInstance),
             "vkGetPhysicalDeviceFeatures" => Ok(VulkanCommand::GetPhysicalDeviceFeatures),

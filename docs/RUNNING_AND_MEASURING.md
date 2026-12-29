@@ -23,6 +23,31 @@ cargo xtask fetch-shader-tools
 cargo xtask fetch-spirv-tools
 ```
 
+The weekly pin job (`.github/workflows/pin-check.yml`, with `pin-bump.yml`) checks the
+pins Dependabot cannot see. Locally, `cargo xtask check-pins` reports them and
+`cargo xtask check-pins --bump` updates every outdated pin, including archive hashes.
+Use `--bump --only "Rust toolchain"` (or another pin's report name) to isolate one pin;
+unrelated upstream outages do not prevent that check.
+
+The pin report marks ptxas 12.9.86 and AMD glslang 16.5.0 as `held: needs card proof`.
+They are reported without querying upstream, are never bumped, and do not fail the job.
+Their numerical programs require renewed card proof before these holds can be removed.
+
+The scheduled job attempts each pin separately from the latest branch head, runs the full
+`check.yml`, and fast-forwards every passing bump. A failed bump does not hold up the others.
+If a Rust toolchain bump stops only at Clippy, the job first applies
+`cargo clippy --fix`, formats, and repeats the full check. Remaining failures appear in the
+run summary and fail the run; they are tried again the next week. The job never reads or
+changes an issue and always removes its temporary `pin-bump` branch. Dispatching it on
+another branch follows the same rules and lands passing bumps on that branch.
+
+AMD shader updates require their separately tested glslang 16.5.0, rather than the
+shared NVIDIA shader compiler. With that compiler available explicitly:
+
+```bash
+cargo xtask check-amd-shaders --update --compiler /path/to/glslang-16.5.0
+```
+
 Every workspace crate, including the NVIDIA and AMD networks:
 
 ```bash

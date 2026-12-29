@@ -135,10 +135,17 @@ impl CommandDispatchInfo {
         .map(str::to_owned)
         .to_vec();
         let mut extension_enum_try_from_lines: Vec<String> = [
+            // Modified for Neural Forge: provide standard string parsing while retaining TryFrom callers.
             "impl TryFrom<&str> for Extension {",
             "    type Error = TryFromExtensionError;",
-            "",
             "    fn try_from(value: &str) -> Result<Self, Self::Error> {",
+            "        value.parse()",
+            "    }",
+            "}",
+            "",
+            "impl core::str::FromStr for Extension {",
+            "    type Err = TryFromExtensionError;",
+            "    fn from_str(value: &str) -> Result<Self, Self::Err> {",
             "        match value {",
         ]
         .map(str::to_owned)

@@ -17,6 +17,17 @@ on:
         type: string
         default: ""
 
+      pin_trial:
+        description: "Report failure through outputs so the pin job can repair Clippy or continue with other pins"
+        type: boolean
+        default: false
+    outputs:
+      passed:
+        value: ${{ jobs.build.outputs.passed }}
+      clippy_failure:
+        description: "The check stopped only at Clippy; a toolchain bump may try automatic fixes"
+        value: ${{ jobs.build.outputs.clippy_failure }}
+
 permissions:
   contents: read
 
@@ -30,6 +41,10 @@ jobs:
   build:
     # Ubuntu 24.04 is the release baseline the README states.
     runs-on: ubuntu-24.04
+    continue-on-error: ${{ inputs.pin_trial }}
+    outputs:
+      passed: ${{ steps.result.outputs.passed }}
+      clippy_failure: ${{ steps.clippy.outcome == 'failure' || steps.framework_clippy.outcome == 'failure' || steps.wrapper_clippy.outcome == 'failure' }}
     timeout-minutes: 90
     env:
       # A GPU test that finds no Vulkan device panics instead of skipping, so a broken
@@ -223,6 +238,7 @@ jobs:
           fi
 
       - name: Clippy (warnings are errors)
+        id: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # rustfmt.toml for the workspace; the layer framework keeps its own config.
@@ -234,24 +250,36 @@ jobs:
       # The layer framework is its own workspace (third_party/vk-layer-for-rust/UPSTREAM.md): clippy
       # with and without its features, and its tests, one at a time (several share mock expectations
       # held in statics). Its build output goes to the workspace's target directory, which is cached.
-      - name: Layer framework clippy and tests
+      - name: Layer framework clippy
+        id: framework_clippy
         working-directory: third_party/vk-layer-for-rust
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-          cargo test --locked --workspace --all-features -- --test-threads=1
+
+      - name: Layer framework tests
+        working-directory: third_party/vk-layer-for-rust
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo test --locked --workspace --all-features -- --test-threads=1
 
       # The NGX wrapper for Proton is its own workspace too (docs/PROTON_NGX.md): its record layout's tests on Linux,
       # clippy for its Windows target, and the stamped DLL the AppImage ships (cargo xtask build-ngx-wrapper).
-      - name: NGX wrapper clippy, tests and build
+      - name: NGX wrapper tests and build
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          (cd crates/ngx-wrapper && cargo fmt --check && cargo test --locked \
-            && cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings)
+          (cd crates/ngx-wrapper && cargo fmt --check && cargo test --locked)
           cargo xtask build-ngx-wrapper
+
+      - name: NGX wrapper clippy
+        id: wrapper_clippy
+        working-directory: crates/ngx-wrapper
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
       # The framework's generated sources match its generator over the committed Vulkan XML registry.
       - name: Layer framework's generated code matches its generator
@@ -432,3 +460,8 @@ jobs:
             ~/.cargo/git/db
             target
           key: ${{ steps.cargo-key.outputs.key }}
+
+      - name: Report check outcome
+        id: result
+        if: always()
+        run: echo "passed=${{ job.status == 'success' }}" >> "$GITHUB_OUTPUT"

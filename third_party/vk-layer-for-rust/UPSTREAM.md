@@ -146,3 +146,7 @@ this project's own code: upstream is no longer tracked.
     output and layout assertions are frozen as ordinary Rust source, without ABI
     changes. The hook generator retains the exact XML specification it used before;
     bindgen, libclang discovery, header downloads and symlinks are removed.
+
+11. **Standard string parsing** (2026-12-29). The generators implement `FromStr`
+    for `Extension` and `VulkanCommand`, retaining `TryFrom<&str>` as a delegate
+    for existing callers. This resolves Rust 1.101 Clippy without suppressing a lint.

@@ -343,7 +343,7 @@ fn frame_generation_ratio(samples: &[Sample], want: u32) -> Option<f64> {
             evaluates += n;
         }
     }
-    let ratio = (evaluates > 0).then(|| frames as f64 / evaluates as f64)?;
+    let ratio = (evaluates > 0).then_some(frames as f64 / evaluates as f64)?;
     (ratio <= FG_MAX_RATIO).then_some(ratio)
 }
 
