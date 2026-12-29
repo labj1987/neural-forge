@@ -753,6 +753,69 @@ fn device_extend_copies_the_applications_chain() {
     }
 }
 
+/// The finished-frame sink chains `VkPhysicalDeviceTimelineSemaphoreFeatures` (with the present-id feature
+/// behind it, exactly as `Offload::create` does): `device_extend` copies that node node by node, keeps the
+/// application's flag, sets the network's flags in separate feature nodes rather than in the
+/// timeline struct (the nodes stay distinct by sType), and creates the device with the result.
+#[test]
+fn device_extend_copies_a_chained_timeline_semaphore_feature() {
+    if std::env::var_os("NEURAL_FORGE_NATIVE_RIG").is_none() {
+        eprintln!("NEURAL_FORGE_NATIVE_RIG unset: skipped");
+        return;
+    }
+    let _one = one_at_a_time();
+    let g = gpu();
+    let gipa = g._entry.static_fn().get_instance_proc_addr;
+    let priorities = [1.0f32];
+    let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(g.family).queue_priorities(&priorities)];
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+    let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+    timeline.p_next = std::ptr::from_mut(&mut present_id).cast();
+    let ext =
+        [c"VK_KHR_timeline_semaphore".as_ptr(), c"VK_KHR_present_id".as_ptr(), c"VK_KHR_external_memory_fd".as_ptr(), c"VK_KHR_external_semaphore_fd".as_ptr()];
+    let original_timeline = std::ptr::from_ref(&timeline).cast::<vk::BaseInStructure>();
+    let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext).push_next(&mut timeline);
+    // SAFETY: valid create info, outliving the extension; the chain is only read.
+    let extension = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &info) }.expect("extend");
+    let (mut copied_timeline, mut copied_present_id, mut copied_bda) = (None, None, None);
+    // SAFETY: the extended chain is valid while `extension` lives; every node starts with sType and pNext.
+    unsafe {
+        let mut node = extension.info.p_next.cast::<vk::BaseInStructure>();
+        while !node.is_null() {
+            assert_ne!(node, original_timeline, "not the application's own");
+            match (*node).s_type {
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => copied_timeline = Some(node),
+                vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR => copied_present_id = Some(node),
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
+                    copied_bda = Some(*node.cast::<vk::PhysicalDeviceBufferDeviceAddressFeatures>())
+                }
+                _ => {}
+            }
+            node = (*node).p_next;
+        }
+    }
+    let copied_timeline = copied_timeline.expect("the timeline feature's copy is in the chain");
+    let copied_present_id = copied_present_id.expect("and so is the present-id feature's copy behind it");
+    assert_eq!(unsafe { *copied_timeline.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures>() }.timeline_semaphore, 1, "the application's flag is kept");
+    assert!(std::ptr::eq(unsafe { (*copied_timeline).p_next }, copied_present_id), "the copy chains the copied present-id node, not the application's");
+    assert_ne!(unsafe { (*copied_timeline).p_next }.cast::<vk::PhysicalDevicePresentIdFeaturesKHR>(), &present_id);
+    // The Rust copier adds individual required features when no aggregate was supplied.
+    let bda = copied_bda.expect("the network's buffer address feature");
+    assert_eq!(bda.buffer_device_address, 1);
+    // SAFETY: the extended create info is valid while `extension` lives.
+    let device = unsafe { g.instance.create_device(g.physical, &extension.info, None) }.expect("vkCreateDevice with the copied chain");
+    drop(extension);
+    // The application's own structures are untouched, chain and all.
+    assert_eq!(timeline.timeline_semaphore, 1);
+    assert!(std::ptr::eq(timeline.p_next.cast::<vk::PhysicalDevicePresentIdFeaturesKHR>(), &present_id), "and so is their chain");
+    // SAFETY: nothing of either device is in use.
+    unsafe {
+        device.destroy_device(None);
+        g.device.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}
+
 /// The chain a layer gets from the loader: its link node (`VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO`,
 /// 48) is copied like any other, and a structure this build does not know is kept, as the application's,
 /// at the end of the chain instead of failing the call. A structure the network sets after such a one

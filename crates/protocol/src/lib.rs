@@ -37,6 +37,7 @@ pub mod cube;
 mod deferred;
 pub mod enums;
 pub mod env;
+pub mod finished_frame;
 pub mod games;
 mod header;
 pub mod history;

@@ -12,8 +12,12 @@ publish.workspace = true
 neural-forge-amd-network = { path = "../amd-network" }
 # The virtual controller task reuses the maintained Linux evdev/uinput API.
 evdev = "=0.13.2"
-libc = "0.2"
+ash = "0.38.0"
+# The finished-frame consumer speaks the layer's own wire (`--sink`): one copy of the packet
+# types, the handshake and the listener checks, not a second one here.
 neural-forge-protocol = { path = "../protocol" }
+rustix = { version = "1.1.6", features = ["net", "event"] }
+libc = "0.2"
 png = "0.18"
 roxmltree = "0.21"
 regex = "1"

@@ -551,7 +551,7 @@ thread_local! {
 
 /// A device-local storage buffer of the layer's own (the auto-exposure histogram: it takes
 /// atomics from every workgroup, which must not cross the bus to host memory).
-pub(super) struct DeviceBuffer {
+pub(crate) struct DeviceBuffer {
     pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
 }
@@ -562,7 +562,7 @@ impl DeviceBuffer {
     pub(super) unsafe fn new(device: &ash::Device, instance: &ash::Instance, physical_device: vk::PhysicalDevice, bytes: u64) -> Option<Self> {
         let info = vk::BufferCreateInfo::default()
             .size(bytes)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid create info.
         let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
@@ -801,12 +801,12 @@ pub(crate) struct HdrPass {
     height: u32,
     padded_width: u32,
     padded_height: u32,
-    set_layout: vk::DescriptorSetLayout,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     encode: vk::Pipeline,
     decode: vk::Pipeline,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    pub(crate) set: vk::DescriptorSet,
     /// What the capture sent (padded): copied to the proxy region, read by the decode.
     encoded: OwnImage,
     /// The answer, copied in from the answer region (padded).
@@ -835,7 +835,7 @@ pub(crate) struct HdrPass {
     transfer: u32,
     /// The apply before Ray Reconstruction (`NEURAL_FORGE_PRE_RR=1`), built on the first such hold
     /// ([`Self::ensure_pre_rr`]); `None` otherwise, and the decode runs.
-    pre_rr: Option<super::pre_rr::Gpu>,
+    pub(crate) pre_rr: Option<super::pre_rr::Gpu>,
 }
 
 // SAFETY: plain handles and the layer's own mapped allocation, only used behind the device's

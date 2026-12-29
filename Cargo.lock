@@ -4008,6 +4008,9 @@ name = "neural-forge-protocol"
 version = "5.0.2"
 dependencies = [
  "libc",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8417,6 +8420,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "xtask"
 version = "5.0.2"
 dependencies = [
+ "ash",
  "evdev",
  "libc",
  "neural-forge-amd-network",
@@ -8424,6 +8428,7 @@ dependencies = [
  "png 0.18.1",
  "regex",
  "roxmltree 0.21.3",
+ "rustix",
  "serde_json",
  "sha2 0.11.3",
  "similar 3.3.0",

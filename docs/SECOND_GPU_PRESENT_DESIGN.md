@@ -88,7 +88,11 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
 
 - `second_gpu_present` (0/1, GUI: Model tab, "Second GPU shows the frame"), with `NEURAL_FORGE_OFFLOAD_GPU` and
   every pass at Placement "Finished frame".
-- Status: "second GPU shows the frames: <GPU>; N shown, M skipped (P%), copy X ms" or why not.
+- Status: "second GPU shows the frames: <GPU>; game G fps, shown S fps, T ms a frame there, copy C ms, waiting W ms"
+  over the last second (and, when the shown rate is clearly below the game's and the cause is measured, two or three words:
+  "the viewer is slow", "waiting for the game's GPU" or "the second GPU is the limit"), or why not. The totals since the
+  swapchain started go to the log line every 3600 shown frames. With a viewer: "sent to the viewer: game G fps, sent
+  S fps, M with the model" (the frames that carried its edit) and the same reasons.
 
 ## Tests (lavapipe)
 
@@ -127,3 +131,11 @@ picture (its recording starts in the game's own black loading screen).
 Not tested: two different cards (the copy over a real link, a monitor on the second card,
 `vkGetPhysicalDeviceSurfaceSupportKHR` refusing the surface), X11/Xwayland surfaces, scRGB swapchains, a resize
 while it runs.
+
+Every present the game makes on the virtual swapchain gets a number (1 for the first, skipped frames included). It
+travels with the frame in the staging slot it was copied into, and when the second device offers `VK_KHR_present_id`
+and its feature, the second GPU's present chains `VkPresentIdKHR` with it, so a program below the layer can tell which
+game frame is on screen. The numbers keep increasing across a swapchain recreation only where the game passes its old
+swapchain as `oldSwapchain` (the new ring then starts where the old one stopped); a game that destroys the old swapchain
+first gets a fresh count from 1, which Vulkan allows because present ids belong to one swapchain -- a consumer must
+treat a new swapchain as a new count. Without the extension the present is exactly as before.

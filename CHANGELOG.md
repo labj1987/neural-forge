@@ -1,5 +1,24 @@
 # Neural Forge changelog
 
+## Test build
+
+- The finished frame can go to a viewer program on the second GPU instead of a screen (#63). Set
+  `NEURAL_FORGE_SECOND_GPU_SINK=/path/to/viewer.sock` together with the second GPU showing the frame itself; the viewer
+  listens on that socket and reads each frame straight from the second GPU's memory, with the game's frame number. It
+  can be closed and started again while the game runs. 8-bit SDR only for now, and the game's own window stays black.
+  `cargo xtask finished-frame-probe --sink` is a small test viewer, and the example for writing one.
+- New, experimental and off by default: `NEURAL_FORGE_PRE_RR=1` runs the model before DLSS Ray Reconstruction instead
+  of after it, without flicker or trails in our tests (#63). It is slow: in Cyberpunk 2077 at 4K on an RTX 4090 it cost
+  12 ms a frame. The method that keeps it steady comes from SpatialHub Neural 0.5.29 by the-cave-dweller, with thanks.
+- With a second GPU, Neural Forge tests once whether your game's own GPU would run the model faster. It now repeats that
+  test when you change where the model runs, the DLSS quality or the resolution, instead of keeping the first answer
+  until the game restarts. It remembers each answer and tests at most four times per game. Thanks to the-cave-dweller
+  for the report (#63).
+- That test could pick the wrong GPU: it also timed frames shown while the model was still loading. It now times only
+  frames the model worked on.
+- When the second GPU shows the frames, the Status tab now says how many frames a second the game makes, how many you
+  see, and what holds it back if you see clearly fewer (#63).
+
 ## 5.0.2 — 2026-12-31
 
 - The Status tab keeps the current game's readings when two parts of the layer open the same session. It also keeps device loss visible if it happens during startup.
