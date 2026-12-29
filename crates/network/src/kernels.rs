@@ -11,6 +11,10 @@ use std::{
     sync::OnceLock,
 };
 pub const PTXAS_VERSION: &str = "12.9.86";
+/// Lower-case hexadecimal, as cache names and receipts are written.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 pub fn identity() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -22,7 +26,7 @@ pub fn identity() -> &'static str {
             h.update(source.as_bytes());
             h.update([0]);
         }
-        format!("{:x}", h.finalize())
+        hex(&h.finalize())
     })
 }
 pub fn directory(root: &Path) -> PathBuf {
@@ -41,7 +45,7 @@ pub fn verified(folder: &Path) -> bool {
     manifest.len() == SOURCES.len()
         && SOURCES.iter().all(|(name, _)| {
             std::fs::read(folder.join(format!("{name}.cubin")))
-                .is_ok_and(|b| !b.is_empty() && manifest.get(*name).is_some_and(|digest| *digest == format!("{:x}", Sha256::digest(&b))))
+                .is_ok_and(|b| !b.is_empty() && manifest.get(*name).is_some_and(|digest| *digest == hex(&Sha256::digest(&b))))
         })
 }
 fn seal(folder: &Path) -> Result<(), String> {
@@ -52,7 +56,7 @@ fn seal(folder: &Path) -> Result<(), String> {
             if b.is_empty() {
                 return Err(format!("empty compiled kernel {name}"));
             }
-            Ok((name.to_string(), format!("{:x}", Sha256::digest(b))))
+            Ok((name.to_string(), hex(&Sha256::digest(b))))
         })
         .collect::<Result<_, String>>()?;
     let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;

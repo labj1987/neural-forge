@@ -212,7 +212,7 @@ mod tests {
         let manifest = serde_json::json!({
             "totals": {"blockCount": 31},
             "stages": [{"id": "test", "file": "weights.bin", "packedByteLength": bytes.len(),
-                "sha256": format!("{:x}", Sha256::digest(&bytes))}],
+                "sha256": crate::kernels::hex(&Sha256::digest(&bytes))}],
             "tensors": [{"name": "block0.layer0.layer", "block": 0, "layer": 0,
                 "parameter": "layer", "stage": "test", "stageOffset": 16, "byteLength": 1024}]
         });
