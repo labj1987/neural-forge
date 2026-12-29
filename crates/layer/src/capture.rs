@@ -2081,7 +2081,9 @@ fn poll_or_submit_capture(
         // imported, rounded up to the driver's import alignment (as the answer import is),
         // not the whole region: every imported page may be pinned. `run` only chooses
         // `use_direct` when that alignment query succeeded and the region is aligned to it.
-        let resident_model = model.filter(|(w, h, ..)| crate::resident_frame::active(device.handle()) && (*w, *h) != (width, height));
+        let resident_model = model.filter(|(w, h, ..)| {
+            crate::resident_frame::active(device.handle()) && ((*w, *h) != (width, height) || crate::resident_frame::encode(device.handle()))
+        });
         let proxy_bytes = resident_model.map_or(frame_bytes, |(w, h, ..)| u64::from(w) * u64::from(h) * 4);
         let import_bytes = exchange_alignment(device, instance, physical_device)
             .map_or(capacity as u64, |alignment| proxy_bytes.div_ceil(alignment) * alignment)
@@ -2578,6 +2580,21 @@ pub unsafe fn run(
             })
         });
     let settings = shm.composition_settings()?;
+    let shared = crate::resident_frame::shared(device.handle());
+    if shared {
+        if settings.hold_frame || pipelined_present() || crate::preupscale::offload::active() {
+            shm.set_layer_reason("Finished frame unavailable on a shared queue: frame hold, pipelined mode and a second GPU require a spare queue");
+            return untouched(reason::NOT_COMPOSED);
+        }
+        if shm.layer_reason().starts_with("Finished frame unavailable on a shared queue:") {
+            shm.set_layer_reason("");
+        }
+        if crate::resident_frame::busy(device.handle()) {
+            shm.publish_frame_timing(std::time::Duration::ZERO, false);
+            return untouched(reason::NO_ANSWER);
+        }
+        crate::resident_frame::set_present_queue(device.handle(), queue, !host_direct);
+    }
     // SAFETY: the device's own compose and captures.
     if !unsafe { compose_for_family(gpu_compose, direct, device, queue_family) } {
         return None;
@@ -2619,6 +2636,10 @@ pub unsafe fn run(
     // its answer.  This is deliberately one request per process, never a hidden
     // rendering loop while NR is switched off.
     if disabled {
+        if shared {
+            *bootstrap_complete = true;
+            return None;
+        }
         // The one-shot bootstrap only ever needs one wire slot -- deliberately always
         // slot 0, so it never depends on protocol v3's second slot existing at all.
         const SLOT: Slot = Slot::Primary;
@@ -3159,6 +3180,7 @@ pub unsafe fn run(
                     // Nothing is in flight and nothing will be: waiting out the budget would
                     // only cost this frame (and every later one) the whole budget for nothing.
                     CaptureStep::Failed => break,
+                    CaptureStep::Pending if shared => return untouched(reason::NO_ANSWER),
                     CaptureStep::Pending => {}
                 }
                 if std::time::Instant::now() >= deadline {
@@ -3210,7 +3232,9 @@ pub unsafe fn run(
                 }
             }
             let t_metered = std::time::Instant::now();
+            crate::resident_frame::set_busy(device.handle(), true);
             if !answer_region_free(gpu_compose, device) || !shm.begin_async_request(SLOT) {
+                crate::resident_frame::set_busy(device.handle(), false);
                 shm.publish_frame_timing(pipeline_start.elapsed(), false);
                 return None;
             }
@@ -3675,7 +3699,10 @@ fn record_capture_commands(
             );
             let copy = [vk::BufferCopy::default().size(u64::from(w) * u64::from(h) * 4)];
             device.cmd_copy_buffer(cmd, scratch_buffer, buffer, &copy);
-            if let Some(target) = extra_dst {
+            // At full size the compositor needs the original frame, already
+            // copied above. Replacing it with the encoded proxy would encode
+            // that proxy a second time in mode 2's ratio comparison.
+            if let Some(target) = extra_dst.filter(|_| (w, h) != (width, height)) {
                 device.cmd_copy_buffer(cmd, scratch_buffer, target, &copy);
             }
             device.cmd_pipeline_barrier(
@@ -4055,6 +4082,9 @@ pub fn wait_in_flight(pipeline: Option<&CapturePipeline>, direct: &[Option<Direc
     if fences.is_empty() {
         return true;
     }
+    if crate::resident_frame::shared(device.handle()) && crate::shared_queue::presenting() {
+        return fences.into_iter().all(|f| unsafe { device.get_fence_status(f) } == Ok(true));
+    }
     // SAFETY: every fence is the layer's own and was submitted (a slot is only `pending`
     // after a successful submit), so the wait cannot hang on a never-submitted fence.
     let wait = unsafe { device.wait_for_fences(&fences, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) };
@@ -4221,6 +4251,9 @@ unsafe fn ensure_direct_capture(
         // family than the command pool serves, needs the same drain-before-destroy
         // care: never touch a slot that might still be in flight.
         if d.pending.is_some() {
+            if crate::resident_frame::shared(device.handle()) && unsafe { device.get_fence_status(d.buf.fence) } != Ok(true) {
+                return false;
+            }
             // SAFETY: `d.buf.fence` is this slot's own fence; waiting for it before
             // any destroy below touches the resources it guards is exactly what makes
             // that destroy sound. Bounded, like every other rebuild wait in this
@@ -4374,7 +4407,7 @@ fn submit_direct_capture(
     if prior.is_some() {
         submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
     }
-    if direct.buf.resident.is_some() {
+    if direct.buf.resident.is_some() && !crate::resident_frame::same_queue(device.handle()) {
         submit = submit.signal_semaphores(&signals);
     }
     // SAFETY: `direct.buf.cmd` was just recorded and ended above. Deliberately not

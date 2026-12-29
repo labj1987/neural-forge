@@ -445,6 +445,12 @@ impl Sharpen {
         if fences.is_empty() {
             return true;
         }
+        if crate::resident_frame::shared(device.handle())
+            && crate::shared_queue::presenting()
+            && !fences.iter().all(|&f| unsafe { device.get_fence_status(f) } == Ok(true))
+        {
+            return false;
+        }
         // SAFETY: the slots' own fences.
         let r = unsafe { device.wait_for_fences(&fences, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) };
         if crate::note_fence_wait(device.handle(), r, "sharpen::wait_idle").is_err() {
@@ -520,6 +526,10 @@ impl Sharpen {
         let idx = self.next;
         let slot = &mut self.slots[idx];
         if slot.submitted {
+            if crate::resident_frame::shared(device.handle()) && crate::shared_queue::presenting() && unsafe { device.get_fence_status(slot.fence) } != Ok(true)
+            {
+                return None;
+            }
             // SAFETY: the slot's own fence.
             let r = unsafe { device.wait_for_fences(&[slot.fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) };
             if crate::note_fence_wait(device.handle(), r, "sharpen::apply slot reuse").is_err() {

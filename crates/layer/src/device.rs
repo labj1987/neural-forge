@@ -1801,7 +1801,7 @@ impl NeuralForgeDeviceInfo {
         // process is the game (`create_device` adds their queues only then too).
         let native_setup = crate::take_native(handle);
         let amd = native_setup.as_ref().is_some_and(|setup| setup.amd);
-        if amd {
+        if amd || native_setup.as_ref().is_some_and(|setup| setup.shared.is_some()) {
             let families = instance.as_ref().map_or_else(Vec::new, |instance| {
                 // The framework has already retired parts of create_info here.
                 // Query physical families instead of retaining its queue array.
@@ -1809,6 +1809,9 @@ impl NeuralForgeDeviceInfo {
                 (0..count as u32).collect()
             });
             crate::resident_frame::enable(handle, families);
+        }
+        if let Some(setup) = native_setup.as_ref().filter(|setup| setup.shared.is_some()) {
+            crate::resident_frame::enable_shared(handle, unsafe { device.get_device_queue(setup.family, setup.post_index) }, !setup.amd);
         }
         let active = crate::layer_enabled() && crate::ownership::eligible();
         // The holds recorded into DLSS's buffers that may still run: the network keeps the build they use.

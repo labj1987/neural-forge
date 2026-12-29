@@ -188,7 +188,7 @@ hdr = "hdr10"
 hdr_route = "The game's HDR setting on its Vulkan renderer, with PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 (Proton-GE) or in gamescope with HDR on."
 notes = [
   "It runs on Vulkan (Settings > Graphics > Advanced > Graphics API); start it through Steam as usual (its Rockstar launcher checks Steam).",
-  "The model runs only before the upscaler there (it shares a compute queue with the game), so turn DLSS on.",
+  "The verified placement is before the upscaler with DLSS on; the model shares a compute queue with the game.",
 ]
 verified = "3.14.0"
 verified_on = "2026-11-10"

@@ -76,8 +76,13 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   run no compiler and fetch nothing. `check-pins` covers the compiler URL, SHA and
   cache version together. Preserve GPL-3.0-or-later for PengVIn import/setup code
   (`crates/network/LICENSE-GPL`, `NOTICE-PENGVIN`) alongside the numerical MIT code.
-  A shared presenting queue runs the normal finished-frame path: lock each queue call, never the
-  whole present or its answer/fence waits. AMD uses the same reserve-or-share queue selection.
+  A shared presenting queue uses resident frames: publish the answer after the network submit,
+  compose behind it on the GPU and leave completion/reset to the worker. Try-poll busy resources
+  and present untouched when none is free; never wait for GPU completion in the present call.
+  Same-queue opening barriers replace redundant resident binary waits; distinct queues retain
+  semaphores. Do not read timestamp queries on the shared present thread (lavapipe can flush
+  later queued work even without WAIT). Lock each queue call only. Prefer even one unused compute
+  queue over sharing. AMD uses the same reserve-or-share selection.
   Physical features and successful create inputs decide admission, not a driver name.
   See `.tracker/NVK-CAPABILITIES.md` for the stock/patched-driver distinction and
   the current report for actual hardware proof. No older NVIDIA or AMD card path

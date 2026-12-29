@@ -249,6 +249,14 @@ after it while the game sends DLSS nothing at all (`PAUSE_HAND_BACK`). Loading s
 does not run, are presented untouched instead of switching paths (see [LESSONS.md](LESSONS.md), "The stuck NGX
 feature").
 
+On a queue shared with the application, finished-frame capture, network submission and composition
+stay on the GPU. The model worker publishes its answer after submission; completion and command-buffer
+retirement remain on that worker. The present hook only polls older resource fences and skips a frame
+when its slot is busy. It never waits for GPU completion. On the same queue, opening memory barriers
+order the stages; different queues retain their binary semaphore dependencies. Resident NVIDIA frames
+keep the normal proxy encode, scene-cut decisions, history and seeds. Timestamp query readback stays
+off the shared present thread: even a query without `WAIT` can flush later work in a driver.
+
 ## 4. Before the upscaler (2.0)
 
 `crates/layer/src/preupscale.rs`, `crates/layer/src/preupscale/hdr.rs`,

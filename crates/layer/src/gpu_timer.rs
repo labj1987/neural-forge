@@ -98,6 +98,13 @@ impl GpuTimer {
         if !std::mem::take(&mut self.pending) {
             return;
         }
+        if crate::resident_frame::shared(device.handle()) && crate::shared_queue::presenting() {
+            // Some drivers synchronize later queued query resets even without
+            // WAIT. On a shared presenting queue those may depend on a host
+            // timeline signal after this present. Worker network timestamps are
+            // still collected; never read queries on this present thread.
+            return;
+        }
         let mut ticks = [0u64; 2];
         // SAFETY: `self.pool` holds exactly two queries, `ticks` two u64 slots, and `TYPE_64`
         // makes each result 8 bytes at an 8-byte stride (ash passes `size_of::<u64>()`).

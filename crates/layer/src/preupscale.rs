@@ -4226,10 +4226,10 @@ pub(crate) fn writeback_region(width: u32, height: u32) -> vk::BufferImageCopy {
 /// A buffer the GPU copies into or out of, readable and writable by the CPU at `ptr`: either the
 /// SHM region itself, imported (`VK_EXT_external_memory_host`, zero-copy), or a mapped host-visible
 /// allocation of the layer's own that the CPU copies to or from the region (`staged`).
-struct HostBuffer {
-    buffer: vk::Buffer,
+pub(crate) struct HostBuffer {
+    pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    ptr: *mut u8,
+    pub(crate) ptr: *mut u8,
     staged: bool,
     resident: Option<std::sync::Arc<crate::resident_frame::Buffer>>,
 }
@@ -4237,7 +4237,7 @@ struct HostBuffer {
 impl HostBuffer {
     /// # Safety
     /// Nothing submitted may still use the buffer.
-    unsafe fn destroy(&self, device: &ash::Device) {
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded; freeing imported memory never unmaps the host pointer.
         unsafe {
             if self.resident.is_none() {
@@ -4254,7 +4254,7 @@ fn own_host_buffer(device: &ash::Device, instance: &ash::Instance, physical_devi
 }
 
 /// [`own_host_buffer`] with the given usage.
-fn own_host_buffer_with(
+pub(crate) fn own_host_buffer_with(
     device: &ash::Device,
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -4729,6 +4729,12 @@ impl Resources {
                 return true;
             }
         };
+        if crate::resident_frame::shared(device.handle())
+            && crate::shared_queue::presenting()
+            && !fences.iter().all(|&f| unsafe { device.get_fence_status(f) } == Ok(true))
+        {
+            return false;
+        }
         // SAFETY: the layer's own fences, each submitted (only `pending` after a successful submit).
         let wait = unsafe { device.wait_for_fences(fences, true, CLEANUP_WAIT.as_nanos() as u64) };
         if crate::note_fence_wait(device.handle(), wait, "preupscale::wait_idle").is_err() {
@@ -7113,6 +7119,11 @@ impl Session {
                 shm.set_layer_reason(&line);
             }
         }
+        if self.native.as_ref().is_some_and(|l| l.setup().shared.is_some())
+            && (self.post_stalled || self.post_server.as_ref().is_some_and(|s| s.status() == native_post::Status::Stalled))
+        {
+            shm.set_layer_reason("Finished frame unavailable: the network worker stalled on the shared queue; restart the game to retry");
+        }
         // The model on another GPU's state, on the Status tab's line and for `doctor` (`layer_reason`).
         #[cfg(target_arch = "x86_64")]
         // Only while the offload is what runs (serving at the finished-frame placement, or a hold sending
@@ -7266,20 +7277,13 @@ impl Session {
                 }
             }
 
-            // The network's queue is the application's, shared (`crate::shared_queue`): no after-the-upscaler server.
-            // Its frames are waited for at the present, and on that queue they run behind the application's own work,
-            // which can wait on what the application does only after that present: Red Dead Redemption 2 froze at its
-            // loading screen. The holds before the upscaler record into DLSS's buffer and never wait there.
-            if loader.setup().shared.is_some() {
-                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::log!(
-                        "[native] no model on the finished frame on this device: its queue is shared with the application, and a frame waited for there could wait on the application itself; the model runs before the upscaler only"
-                    );
-                }
-                return;
-            }
+            // Shared queues use the resident exchange: the answer is published
+            // after submission, before completion. Only the worker waits for the
+            // GPU; capture/composition on the present thread only try-poll reuse.
             self.post_server = native_post::PostServer::start(device.clone(), instance.clone(), physical_device, loader.setup(), import, loader, view);
+            if self.post_server.is_none() {
+                shm.set_layer_reason("Finished frame unavailable: the model worker thread could not start");
+            }
             // The game's GPU serves the finished frame: a trial waiting for a hand-over (the other GPU's server ended
             // another way, or this device is new) has it now.
             offload_trial::handed_over();

@@ -804,6 +804,10 @@ impl Loader {
         loader
     }
     #[cfg(test)]
+    pub(crate) fn for_card_nvidia(setup: Setup, built: Built, network: nn::Network) -> Self {
+        Self::for_card(setup, built, Network::Nvidia(Box::new(network)))
+    }
+    #[cfg(test)]
     pub(super) fn take_card_network(&self) -> Network {
         self.shared.0.lock().unwrap().network.take().unwrap()
     }

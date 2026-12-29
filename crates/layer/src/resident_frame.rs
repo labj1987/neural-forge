@@ -12,6 +12,14 @@ struct Exchange {
     devices: HashMap<vk::Device, Vec<u32>>,
     active: HashMap<vk::Device, bool>,
     buffers: HashMap<(vk::Device, usize, u64), Weak<Buffer>>,
+    shared: HashMap<vk::Device, Shared>,
+}
+struct Shared {
+    busy: bool,
+    queue: vk::Queue,
+    same_queue: bool,
+    encode_allowed: bool,
+    encode: bool,
 }
 static EXCHANGE: LazyLock<Mutex<Exchange>> = LazyLock::new(|| Mutex::new(Exchange::default()));
 
@@ -29,7 +37,7 @@ impl Buffer {
         self.ready
     }
     pub(crate) fn signalled(&self) {
-        self.pending.store(true, Ordering::Release);
+        self.pending.store(!same_queue(self.device.handle()), Ordering::Release);
     }
     /// The next submitted consumer takes the signal exactly once. Call only
     /// after recording succeeds, immediately before its externally synchronized
@@ -49,7 +57,7 @@ impl Drop for Buffer {
     }
 }
 
-/// Called only for the successfully admitted AMD device. Queue families are
+/// Called for an admitted AMD or shared-queue device. Queue families are
 /// valid physical families, including capture and compute.
 pub(crate) fn enable(device: vk::Device, families: Vec<u32>) {
     let mut families = families;
@@ -59,6 +67,35 @@ pub(crate) fn enable(device: vk::Device, families: Vec<u32>) {
 }
 pub(crate) fn enabled(device: vk::Device) -> bool {
     EXCHANGE.lock().unwrap().devices.contains_key(&device)
+}
+/// Shared-queue frames cannot wait for completion in the present call. One
+/// request owns the worker until its recordings have completed and retired.
+pub(crate) fn enable_shared(device: vk::Device, queue: vk::Queue, encode_allowed: bool) {
+    EXCHANGE.lock().unwrap().shared.insert(device, Shared { busy: false, queue, same_queue: false, encode_allowed, encode: false });
+}
+pub(crate) fn set_present_queue(device: vk::Device, queue: vk::Queue, encode: bool) {
+    let mut exchange = EXCHANGE.lock().unwrap();
+    if let Some(shared) = exchange.shared.get_mut(&device) {
+        shared.same_queue = shared.queue == queue;
+        shared.encode = shared.encode_allowed && encode;
+    }
+}
+pub(crate) fn same_queue(device: vk::Device) -> bool {
+    EXCHANGE.lock().unwrap().shared.get(&device).is_some_and(|s| s.same_queue)
+}
+pub(crate) fn encode(device: vk::Device) -> bool {
+    EXCHANGE.lock().unwrap().shared.get(&device).is_some_and(|s| s.encode)
+}
+pub(crate) fn shared(device: vk::Device) -> bool {
+    EXCHANGE.lock().unwrap().shared.contains_key(&device)
+}
+pub(crate) fn busy(device: vk::Device) -> bool {
+    EXCHANGE.lock().unwrap().shared.get(&device).is_some_and(|s| s.busy)
+}
+pub(crate) fn set_busy(device: vk::Device, busy: bool) {
+    if let Some(pending) = EXCHANGE.lock().unwrap().shared.get_mut(&device) {
+        pending.busy = busy;
+    }
 }
 pub(crate) fn active(device: vk::Device) -> bool {
     EXCHANGE.lock().unwrap().active.get(&device).copied().unwrap_or(false)
@@ -73,6 +110,7 @@ pub(crate) fn forget(device: vk::Device) {
     let mut exchange = EXCHANGE.lock().unwrap();
     exchange.devices.remove(&device);
     exchange.active.remove(&device);
+    exchange.shared.remove(&device);
     exchange.buffers.retain(|(d, _, _), _| *d != device);
 }
 

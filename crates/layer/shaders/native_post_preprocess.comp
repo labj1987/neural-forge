@@ -13,6 +13,9 @@
 // never ghosts). The reprojected value and whether it was kept go to the composite (`Reproj`), which blends
 // toward it.
 layout(local_size_x = 8, local_size_y = 8) in;
+// Spare queues retain the previous shader instruction path. Only the shared
+// resident path needs an on-GPU scene-cut decision.
+layout(constant_id = 0) const bool RESIDENT_CUT = false;
 
 // The pass's input: one packed RGBA8 (or BGRA8) texel per pixel, rows of the valid width (the frame's proxy,
 // or the previous pass's answer for every pass after the first).
@@ -33,6 +36,9 @@ layout(set = 0, binding = 6, std430) readonly buffer Previous { uint texel[]; } 
 layout(set = 0, binding = 7, std430) readonly buffer Flow { uint v[]; } u_flow;
 // The HUD's scale of the edit per pixel (native_post_hud.comp; read only with p.more.z).
 layout(set = 0, binding = 9, std430) readonly buffer Hud { float s[]; } u_hud;
+// Resident exchange's scene-cut result, produced before preprocess. Unused
+// on the existing host exchange (p.more.w == 0).
+layout(set = 0, binding = 10, std430) readonly buffer Summary { uint v[]; } u_summary;
 
 layout(push_constant) uniform Params {
   uvec4 dims;      // field width, field height, valid width, valid height
@@ -195,14 +201,15 @@ void main() {
   vec3 proxy = p.frame.y != 0u ? texel.bgr : texel.rgb;
   vec3 centered = centre(proxy);
   uint base = (id.y * p.dims.x + id.x) * 4u;
-  u_features.features[base + 0u] = vec4(gaussian3(id.x, id.y, p.frame.x), 1.0);
+  bool cut = RESIDENT_CUT && p.more.w > 0.0 && u_summary.v[uint(p.more.w)] != 0;
+  u_features.features[base + 0u] = vec4(gaussian3(id.x, id.y, cut ? 0u : p.frame.x), 1.0);
   float autoMask = p.more.x;
   float structure = p.control.z;
   float skin = p.control.w;
   vec3 history = centered;
   if (p.frame.z != 0u) {
     // The padding mirrors the history as it mirrors the proxy; the composite reads the valid extent.
-    vec4 kept = previous(source);
+    vec4 kept = cut ? vec4(0.0) : previous(source);
     if (kept.a > 0.0) history = centre(kept.rgb);
     if (id.x < p.dims.z && id.y < p.dims.w) u_reproj.texel[id.y * p.dims.z + id.x] = uvec2(packHalf2x16(kept.rg), packHalf2x16(kept.ba));
   }

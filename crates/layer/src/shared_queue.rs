@@ -115,6 +115,10 @@ impl Drop for PresentScope {
     }
 }
 
+pub(crate) fn presenting() -> bool {
+    PRESENT_QUEUE.get().is_some()
+}
+
 /// Submit from the present path. Release the queue before any fence or server wait.
 ///
 /// # Safety

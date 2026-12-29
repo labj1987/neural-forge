@@ -854,6 +854,11 @@ unsafe fn submit_copy(device: &ash::Device, queue: vk::Queue, r: &Readback, imag
 /// next one. Through [`crate::note_fence_wait`], like every bounded wait of the layer: a timeout
 /// leaves its trail, and a lost device latches the layer inert on it.
 unsafe fn wait_and_reset(device: &ash::Device, r: &Readback) -> bool {
+    if crate::resident_frame::shared(device.handle()) && crate::shared_queue::presenting() && unsafe { device.get_fence_status(r.fence) } != Ok(true) {
+        // The normal failed-readback path retains this recording and buffer
+        // until completion. Never stall the game's future timeline signal.
+        return false;
+    }
     #[cfg(test)]
     if TEST_READBACK_STALLS.with(std::cell::Cell::get) {
         return false;

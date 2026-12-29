@@ -636,6 +636,7 @@ struct ExtraQueues<'a> {
     _priorities: Vec<f32>,
 }
 
+#[cfg(test)]
 fn extra_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], n: u32) -> Option<ExtraQueues<'a>> {
     extra_queues_in(families, infos, n, false)
 }
@@ -712,11 +713,18 @@ fn shared_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Device
 /// policy; these backends can use spare combined queues, or the existing
 /// externally synchronized shared queue when the application requested them all.
 fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], allow_combined: bool) -> Option<ExtraQueues<'a>> {
-    extra_queues(families, infos, 2).or_else(|| shared_queues(families, infos)).or_else(|| {
+    let spare = |graphics| {
+        extra_queues_in(families, infos, 2, graphics).or_else(|| {
+            let mut queues = extra_queues_in(families, infos, 1, graphics)?;
+            queues.post_index = queues.index;
+            Some(queues)
+        })
+    };
+    spare(false).or_else(|| allow_combined.then(|| spare(true)).flatten()).or_else(|| shared_queues(families, infos)).or_else(|| {
         if !allow_combined {
             return None;
         }
-        extra_queues_in(families, infos, 2, true).or_else(|| {
+        {
             if !shared_queue::allowed() {
                 return None;
             }
@@ -741,7 +749,7 @@ fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Devic
                 infos: infos.to_vec(),
                 _priorities: Vec::new(),
             })
-        })
+        }
     })
 }
 
@@ -2017,6 +2025,14 @@ mod extra_queue_tests {
         assert!(network_queues(&families, &app, false).is_none());
         let own = network_queues(&families, &app, true).unwrap();
         assert_eq!((own.family, own.index, own.post_index), (0, 1, 2));
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 2), family(COMPUTE, 1)];
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (1, 0, 0), "an unrequested single compute queue beats sharing");
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 2)];
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (0, 1, 1), "one spare combined queue also beats sharing");
         assert!(own.shared.is_none());
         let families = [family(GRAPHICS, 1)];
         let shared = network_queues(&families, &app, true).unwrap();

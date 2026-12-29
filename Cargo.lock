@@ -3950,6 +3950,7 @@ dependencies = [
  "neural-forge-amd-network",
  "neural-forge-native",
  "neural-forge-protocol",
+ "neural-forge-supervisor",
  "png 0.18.1",
  "vulkan-layer",
 ]

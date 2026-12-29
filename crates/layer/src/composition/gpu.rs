@@ -660,6 +660,11 @@ fn wait_armed(device: &ash::Device, fences: &[Option<vk::Fence>], site: &'static
     if fences.is_empty() {
         return true;
     }
+    if crate::resident_frame::shared(device.handle()) && crate::shared_queue::presenting() {
+        // App work can wait on a timeline value signalled only after present
+        // returns. A busy slot drops this frame; it must never wait here.
+        return fences.into_iter().all(|f| unsafe { device.get_fence_status(f) } == Ok(true));
+    }
     // SAFETY: the callers' own fences. Bounded: see `crate::FENCE_WAIT_TIMEOUT`.
     let wait = unsafe { device.wait_for_fences(&fences, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) };
     crate::note_fence_wait(device.handle(), wait, site).is_ok()
