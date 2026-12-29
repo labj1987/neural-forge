@@ -219,8 +219,12 @@ fn one_presenting_queue_edits_resizes_and_closes() {
         let mut results = Vec::new();
         // Recreate at a different extent, then repeat without sharing. Exact pixels
         // must agree; the same capture/compose functions serve both queue routes.
-        for (size, sharing, amd) in [(64, true, false), (96, true, true), (96, false, true), (96, false, false)] {
-            let built = *builds.iter().find(|b| b.width == size).unwrap();
+        for (size, sharing, amd, scale) in
+            [(64, true, false, 1.0f32), (96, true, true, 1.0), (96, false, true, 1.0), (96, false, false, 1.0), (128, true, true, 0.5), (128, true, false, 0.5)]
+        {
+            let model_size = (size as f32 * scale) as u32;
+            hdr.working_scale_bits.store(scale.to_bits(), Ordering::Relaxed);
+            let built = *builds.iter().find(|b| b.width == model_size).unwrap();
             let loader = Arc::new(crate::preupscale::native::Loader::for_test(setup, vec![built], Default::default(), Box::new(|_, _| {})));
             info.hold.lock().unwrap().preupscale.native = Some(loader);
             crate::resident_frame::enable(device.handle(), vec![0]);
@@ -420,6 +424,7 @@ fn one_presenting_queue_edits_resizes_and_closes() {
         }
         assert_eq!(results[1], results[2], "sharing changes no pixels");
         assert_eq!(results[2], results[3], "both admitted backends use the same present path");
+        assert_eq!(results[4], results[5], "scaled resident answers use the model raster on both admitted backends");
         destroy_private_resources(device.handle());
         device.destroy_command_pool(pool, None);
         for buffer in buffers {

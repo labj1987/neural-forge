@@ -129,7 +129,7 @@ const NEEDS: &[Need] = &[
     extension!("shaderFloat8CooperativeMatrix", shader_float8_cooperative_matrix, PhysicalDeviceShaderFloat8FeaturesEXT, c"VK_EXT_shader_float8"),
 ];
 #[cfg(test)]
-const EXTENSIONS: &[&CStr] = &[c"VK_NV_cuda_kernel_launch"];
+const EXTENSIONS: &[&CStr] = &[c"VK_NV_cuda_kernel_launch", c"VK_NV_shader_sm_builtins"];
 const BDA_EXT: &CStr = c"VK_EXT_buffer_device_address";
 
 /// Select by advertised launch capabilities, never driver name.
@@ -137,8 +137,11 @@ fn launch_requirements(extensions: &[std::ffi::CString]) -> Result<(super::launc
     let has = |name: &CStr| extensions.iter().any(|e| e.as_c_str() == name);
     let kind = super::launch::Kind::choose(has(c"VK_NV_cuda_kernel_launch"), has(c"VK_NVX_binary_import"))?;
     let needs = NEEDS.iter().filter(|n| kind == super::launch::Kind::Cuda || n.aggregate.is_some()).copied().collect();
-    let required =
-        if kind == super::launch::Kind::Cuda { vec![c"VK_NV_cuda_kernel_launch"] } else { vec![c"VK_NVX_binary_import", c"VK_NV_shader_sm_builtins"] };
+    let required = if kind == super::launch::Kind::Cuda {
+        vec![c"VK_NV_cuda_kernel_launch", c"VK_NV_shader_sm_builtins"]
+    } else {
+        vec![c"VK_NVX_binary_import", c"VK_NV_shader_sm_builtins"]
+    };
     Ok((kind, needs, required))
 }
 
@@ -205,7 +208,7 @@ unsafe fn load_instance(gipa: vk::PFN_vkGetInstanceProcAddr, instance: vk::Insta
     {
         return Err("the device lacks vkGetPhysicalDeviceFeatures2 (or its KHR name)".into());
     }
-    for name in [c"vkGetPhysicalDeviceProperties", c"vkEnumerateDeviceExtensionProperties"] {
+    for name in [c"vkGetPhysicalDeviceProperties", c"vkGetPhysicalDeviceProperties2", c"vkEnumerateDeviceExtensionProperties"] {
         if unsafe { gipa(instance, name.as_ptr()) }.is_none() {
             return Err(format!("the device lacks {}", name.to_string_lossy()));
         }
@@ -248,6 +251,12 @@ unsafe fn check(instance: &ash::Instance, physical: vk::PhysicalDevice, extensio
         if !extensions.iter().any(|e| e.as_c_str() == name) {
             return Err(format!("the device lacks {}", name.to_string_lossy()));
         }
+    }
+    let mut sm = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut sm);
+    unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+    if sm.shader_sm_count == 0 {
+        return Err("the device lacks a nonzero neural SM count".into());
     }
     let mut storage: Vec<Node> = Vec::new();
     let mut features = vk::PhysicalDeviceFeatures2::default();
@@ -467,6 +476,58 @@ mod tests {
         let (kind, needs, _) = launch_requirements(&both).unwrap();
         assert_eq!(kind, super::super::launch::Kind::Cuda);
         assert!(needs.iter().any(|n| n.extension == c"VK_EXT_shader_float8"));
+    }
+
+    #[test]
+    fn both_launch_routes_require_sm_builtins() {
+        for launch in [c"VK_NV_cuda_kernel_launch", c"VK_NVX_binary_import"] {
+            let (_, _, required) = launch_requirements(&[launch.to_owned()]).unwrap();
+            assert!(required.contains(&c"VK_NV_shader_sm_builtins"));
+        }
+    }
+    #[test]
+    fn admission_refuses_zero_sms_before_opening_a_network() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SMS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn properties(_: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties) {
+            unsafe {
+                (*out).api_version = vk::API_VERSION_1_3;
+                (*out).device_id = 0x2b80;
+            }
+        }
+        unsafe extern "system" fn properties2(_: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties2<'_>) {
+            unsafe {
+                (*(*out).p_next.cast::<vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV>()).shader_sm_count = SMS.load(Ordering::Relaxed);
+            }
+        }
+        unsafe extern "system" fn features2(_: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceFeatures2<'_>) {
+            unsafe {
+                (*out).features.shader_int16 = vk::TRUE;
+                (*out).features.shader_int64 = vk::TRUE;
+                for need in NEEDS {
+                    let p = find((*out).p_next, need.single);
+                    if !p.is_null() {
+                        *flag(p, need.offset) = vk::TRUE;
+                    }
+                }
+            }
+        }
+        let instance = unsafe {
+            ash::Instance::load_with(
+                |n| match n.to_bytes() {
+                    b"vkGetPhysicalDeviceProperties" => properties as *const () as *const _,
+                    b"vkGetPhysicalDeviceProperties2" => properties2 as *const () as *const _,
+                    b"vkGetPhysicalDeviceFeatures2" => features2 as *const () as *const _,
+                    _ => std::ptr::null(),
+                },
+                vk::Instance::null(),
+            )
+        };
+        let physical = vk::PhysicalDevice::null();
+        let extensions = extensions();
+        assert!(unsafe { check(&instance, physical, &extensions) }.unwrap_err().contains("nonzero neural SM count"));
+        SMS.store(48, Ordering::Relaxed);
+        unsafe { check(&instance, physical, &extensions) }.unwrap();
     }
 
     #[test]

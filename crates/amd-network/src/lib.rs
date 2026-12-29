@@ -2,8 +2,8 @@
 //!
 //! Device admission, Vulkan resources, pipelines, CPU plans and shader data,
 //! graph recording and a single-feature decoded-colour temporal frame owner.
-//! Card parity and broader frame adapters remain unverified/in progress;
-//! this crate must not yet be selected as a layer backend.
+//! The layer selects this backend on RDNA 4/RADV for finished frames only.
+//! Motion and depth are absent; history resets and the seed is fixed each frame.
 //! See UPSTREAM.md and LICENSE-MIT for provenance and the retained MIT notice.
 
 pub mod arena;

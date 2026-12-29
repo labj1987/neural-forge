@@ -318,10 +318,10 @@ pub(crate) fn note_fence_wait(device: vk::Device, result: ash::prelude::VkResult
     note_vk(device, result)
 }
 
-/// Why this process's device cannot run the network (`neural_forge_native::device_extend`'s refusal),
-/// once one was refused: the Status tab's line (`layer_reason`, published when the channel opens,
-/// `shm::ShmClient::open`) and the state log's. Set at device creation, never per frame.
-static NATIVE_UNAVAILABLE: Mutex<Option<String>> = Mutex::new(None);
+/// Admission refusals by physical device. Each logical device snapshots its own
+/// result into its SHM client; probing another card cannot change its status.
+static NATIVE_UNAVAILABLE: std::sync::LazyLock<Mutex<std::collections::HashMap<vk::PhysicalDevice, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Default::default()));
 
 /// `device cannot run the network: <first missing>` from `device_extend`'s message ("the device lacks
 /// X", or an exception's text).
@@ -330,19 +330,19 @@ fn cannot_run_line(why: &str) -> String {
     format!("{}{first}", neural_forge_protocol::state_log::CANNOT_RUN_PREFIX)
 }
 
-fn note_native_unavailable(why: &str) {
+fn note_native_unavailable(physical: vk::PhysicalDevice, why: &str) {
     let line = cannot_run_line(why);
     let mut said = NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // A launcher can create several devices on the same GPU: one line per different reason.
-    if said.as_deref() != Some(line.as_str()) {
+    if said.get(&physical).map(String::as_str) != Some(line.as_str()) {
         crate::event!(neural_forge_protocol::state_log::NATIVE_UNAVAILABLE, "{line}");
-        *said = Some(line);
+        said.insert(physical, line);
     }
 }
 
-/// The status line for a device that cannot run the network, if this process created one.
-pub(crate) fn native_unavailable() -> Option<String> {
-    NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+/// The refusal for this physical device only; successful logical admission overrides it.
+pub(crate) fn native_unavailable(physical: vk::PhysicalDevice) -> Option<String> {
+    NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&physical).cloned()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -1138,11 +1138,11 @@ impl NeuralForgeInstanceHooks {
                         }
                         Err(why) => {
                             log!("[native] AMD device cannot run the network: {why}");
-                            note_native_unavailable(&why);
+                            note_native_unavailable(physical_device, &why);
                         }
                     }
                 } else {
-                    note_native_unavailable("AMD finished frames require a compute queue to reserve or share (queue sharing may be disabled)");
+                    note_native_unavailable(physical_device, "AMD finished frames require a compute queue to reserve or share (queue sharing may be disabled)");
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -1156,7 +1156,7 @@ impl NeuralForgeInstanceHooks {
                     None if launch.is_err() => {
                         let why = launch.unwrap_err();
                         *no_offload.borrow_mut() = why.clone();
-                        note_native_unavailable(&why);
+                        note_native_unavailable(physical_device, &why);
                         log!("[native] the device cannot run the network: {why}; native backend off on this device");
                     }
                     None => {
@@ -1206,7 +1206,7 @@ impl NeuralForgeInstanceHooks {
                             Err(why) => {
                                 *no_offload.borrow_mut() = format!("the game's device cannot run the network ({why})");
                                 log!("[native] the device cannot run the network: {why}; native backend off on this device");
-                                note_native_unavailable(&why);
+                                note_native_unavailable(physical_device, &why);
                             }
                             Ok(extension) => {
                                 // NEURAL_FORGE_POST_MOTION=flow: the optical flow's extension, feature and queue on
@@ -1759,9 +1759,13 @@ mod device_lost_tests {
     fn the_cannot_run_line_names_the_first_missing_requirement() {
         assert_eq!(cannot_run_line("the device lacks VK_EXT_shader_float8"), "device cannot run the network: VK_EXT_shader_float8");
         assert_eq!(cannot_run_line("Vulkan 1.3 (the device reports 1.2)"), "device cannot run the network: Vulkan 1.3 (the device reports 1.2)");
-        note_native_unavailable("the device lacks shaderInt64");
-        assert_eq!(native_unavailable().as_deref(), Some("device cannot run the network: shaderInt64"));
-        *NATIVE_UNAVAILABLE.lock().unwrap() = None;
+        use ash::vk::Handle;
+        let unsupported = vk::PhysicalDevice::from_raw(0x1002);
+        let supported = vk::PhysicalDevice::from_raw(0x10de);
+        note_native_unavailable(unsupported, "the device lacks shaderInt64");
+        assert_eq!(native_unavailable(unsupported).as_deref(), Some("device cannot run the network: shaderInt64"));
+        assert!(native_unavailable(supported).is_none());
+        NATIVE_UNAVAILABLE.lock().unwrap().remove(&unsupported);
     }
 }
 

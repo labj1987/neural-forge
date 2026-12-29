@@ -62,7 +62,8 @@ fn seal(folder: &Path) -> Result<(), String> {
 /// content receipts and complete-generation publication. Setup and first-start
 /// background preparation share this operation; no frame compiles a kernel.
 /// The caller supplies Neural Forge-owned output/scratch and an explicit compiler.
-pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(usize, usize)) -> Result<PathBuf, String> {
+/// Publication stages beside output; the scratch argument is retained for callers.
+pub fn prepare(root: &Path, _scratch: &Path, compiler: &Path, progress: impl Fn(usize, usize)) -> Result<PathBuf, String> {
     let output = directory(root);
     if verified(&output) {
         return Ok(output);
@@ -71,19 +72,14 @@ pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(u
     if !version.status.success() || !String::from_utf8_lossy(&version.stdout).contains(&format!("V{PTXAS_VERSION}")) {
         return Err(format!("NVX setup requires the pinned ptxas {PTXAS_VERSION} compiler"));
     }
-    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
-    let work = scratch.join(format!("nvx-kernels-{}", std::process::id()));
-    std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    struct Work(PathBuf);
-    impl Drop for Work {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let work = Work(work);
+    // Atomic publication requires staging on the destination filesystem even
+    // when the caller's compiler scratch lives on another mount.
+    let parent = output.parent().unwrap();
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let work = tempfile::Builder::new().prefix("nvx-kernels-").tempdir_in(parent).map_err(|e| e.to_string())?;
     for (i, (name, source)) in SOURCES.iter().enumerate() {
-        let ptx = work.0.join(format!("{name}.ptx"));
-        let cubin = work.0.join(format!("{name}.cubin"));
+        let ptx = work.path().join(format!("{name}.ptx"));
+        let cubin = work.path().join(format!("{name}.cubin"));
         std::fs::write(&ptx, source).map_err(|e| e.to_string())?;
         let out = std::process::Command::new(compiler)
             .args(["-m64", "-O3", "-arch=sm_120", "--set-texmode-raw=true"])
@@ -98,7 +94,7 @@ pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(u
         }
         progress(i + 1, SOURCES.len());
     }
-    seal(&work.0)?;
+    seal(work.path())?;
     std::fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     if output.exists() {
         if verified(&output) {
@@ -108,12 +104,38 @@ pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(u
         // may use it. Setup names the exact Neural Forge cache to remove.
         return Err(format!("{} contains an incomplete NVX generation; close the game, remove that directory and prepare again", output.display()));
     }
-    std::fs::rename(&work.0, &output).map_err(|e| e.to_string())?;
+    std::fs::rename(work.path(), &output).map_err(|e| e.to_string())?;
     Ok(output)
 }
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    #[test]
+    fn publication_stages_beside_output_even_with_unusable_scratch() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let compiler = root.path().join("ptxas");
+        std::fs::write(
+            &compiler,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = --version ]; then echo V{PTXAS_VERSION}; exit 0; fi
+while [ "$1" != -o ]; do shift; done
+shift
+printf fixture > "$1"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // This file cannot contain a work directory; publication has to use the
+        // destination filesystem rather than relying on compiler scratch.
+        let scratch = root.path().join("scratch-file");
+        std::fs::write(&scratch, b"not a directory").unwrap();
+        let output = prepare(&root.path().join("cache"), &scratch, &compiler, |_, _| {}).unwrap();
+        assert!(verified(&output));
+        assert_eq!(std::fs::read_dir(output.parent().unwrap()).unwrap().count(), 1, "staging removed after publication");
+    }
     #[test]
     fn cache_requires_complete_source_keyed_generation_and_exact_contents() {
         let root = std::env::temp_dir().join(format!("neural-forge-nvx-cache-{}", std::process::id()));

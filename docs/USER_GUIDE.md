@@ -845,9 +845,8 @@ The model extraction operation also prepares the four AMD model packs when the
 supplied DLL matches the supported AMD source. Preparation writes only below
 Neural Forge's model directory and reports a reason if it cannot prepare them.
 On RDNA 4 with RADV, the layer uses the AMD network on the finished frame only,
-without temporal history. Full-resolution frames stay on the GPU. Reduced model
-resolution, frame hold and explicit pipelined mode use host transport and are
-slower on AMD. Setup and `extract-model` warm the disk pipeline cache when an RDNA 4/RADV card is present.
+without temporal history. Full and reduced-resolution frames stay on the GPU.
+Frame hold and explicit pipelined mode use host transport and are slower on AMD. Setup and `extract-model` warm the disk pipeline cache when an RDNA 4/RADV card is present.
 If a game still needs to build pipelines, Status shows preparation progress; this can take about a minute,
 and frames pass through untouched while it works in the background. Inside the upscaler is NVIDIA only. The diagnosis shows
 exact missing driver features, and Status names the network that actually ran.

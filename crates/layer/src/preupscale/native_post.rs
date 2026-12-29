@@ -493,7 +493,14 @@ fn work(
         super::offload::note_state(super::offload::State::FellBack(why));
     }
     end(status);
-    if !offload && gpu.stalled {
+    let stalled = gpu.stalled;
+    if stalled {
+        crate::resident_frame::retain_stalled(device.handle());
+        // Arc leases and any nested owners must survive along with the handles
+        // intentionally retained by destroy on an uncompleted submission.
+        std::mem::forget(gpu);
+    }
+    if !offload && stalled {
         Ended::Leaked
     } else {
         ended
@@ -910,6 +917,7 @@ impl Gpu {
     /// Nothing of it is pending.
     unsafe fn destroy(&mut self, device: &ash::Device) {
         if self.stalled {
+            crate::resident_frame::retain_stalled(device.handle());
             return;
         }
         // SAFETY: forwarded.
@@ -2193,10 +2201,11 @@ unsafe fn evaluate(
     // On another GPU: this submission, the frame's last, writes the answer region itself (imported; not when it is
     // staged and copied after) and signals the exportable semaphore, whose sync fd goes to the game's present.
     let publish = gpu.publish_for.take().filter(|_| !b.answer.staged && gpu.export.is_some());
+    let signal_resident = !crate::resident_frame::same_queue(device.handle());
     let signals: Vec<_> = publish
         .iter()
         .filter_map(|_| gpu.export.as_ref().map(|e| e.done))
-        .chain(b.answer.resident.as_ref().filter(|_| !crate::resident_frame::same_queue(device.handle())).map(|b| b.semaphore()))
+        .chain(b.answer.resident.as_ref().filter(|_| signal_resident).map(|b| b.semaphore()))
         .collect();
     if !signals.is_empty() {
         submit = submit.signal_semaphores(&signals);
@@ -2212,7 +2221,7 @@ unsafe fn evaluate(
     if crate::note_vk(device.handle(), submitted).is_err() {
         for buffer in [b.proxy.resident.as_ref(), b.answer.resident.as_ref()].into_iter().flatten() {
             if all_waits.contains(&buffer.semaphore()) {
-                buffer.signalled();
+                buffer.signalled(true);
             }
         }
         if resident || loader.is_some_and(|l| l.setup().amd) {
@@ -2232,7 +2241,7 @@ unsafe fn evaluate(
         timer.mark_submitted();
     }
     if let Some(buffer) = &b.answer.resident {
-        buffer.signalled();
+        buffer.signalled(signal_resident);
     }
     if let Some((view, slot, seq, w, h)) = gpu.resident_reply.take().filter(|_| resident) {
         // The output's signal is already submitted. The game can compose and

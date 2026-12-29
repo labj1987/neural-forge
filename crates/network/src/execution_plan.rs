@@ -32,7 +32,7 @@ pub fn with_chaining(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, 
     let mut schedule = super::schedule::launches(g, blocks, sm)?;
     let activations = activations::plan(g, blocks, sm)?;
     let resources = resources::plan(g, blocks, &schedule, aux)?;
-    let mut scratch_bytes = 0;
+    let scratch_bytes = scratch_requirement(&schedule);
     let mut cursor = 0u32;
     for (index, launch) in schedule.iter_mut().enumerate() {
         let mut values = launch.arguments.values();
@@ -63,9 +63,6 @@ pub fn with_chaining(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, 
                 let splits = launch.grid[2];
                 if splits > 1 {
                     let partial = u64::from(splits) * u64::from(launch.grid[1]) * u64::from(launch.grid[0]) * u64::from(launch.block[0] / 32) * 48 * 128;
-                    if scratch_bytes == 0 {
-                        scratch_bytes = (16 << 20).max(4 * partial);
-                    }
                     if partial > scratch_bytes {
                         return Err("split-K partials exceed graph scratch".into());
                     }
@@ -83,9 +80,6 @@ pub fn with_chaining(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, 
             }
             Arguments::GemmTall(a) if launch.grid[2] > 1 => {
                 let bytes = u64::from(launch.grid[2]) * u64::from(a.rows.next_multiple_of(64)) * u64::from(a.nmatrix) * 2;
-                if scratch_bytes == 0 {
-                    scratch_bytes = 16 << 20;
-                }
                 if bytes > scratch_bytes {
                     return Err("tall split-K partials exceed graph scratch".into());
                 }
@@ -107,4 +101,48 @@ pub fn with_chaining(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, 
     }
     let barriers = if chained { super::chaining::apply(g, blocks, sm, addresses.counters, &mut schedule)? } else { vec![true; schedule.len()] };
     Ok(Plan { launches: schedule, barriers, scratch_bytes, counter_bytes: cursor })
+}
+
+// Size before binding any launch: split-K launches share this arena but each
+// must fit, irrespective of the order in which the graph uses the kernels.
+fn scratch_requirement(schedule: &[Launch]) -> u64 {
+    schedule
+        .iter()
+        .map(|launch| match &launch.arguments {
+            Arguments::GemmVit(_) if launch.grid[2] > 1 => {
+                let [x, y, z] = launch.grid.map(u64::from);
+                (16 << 20).max(4 * z * y * x * u64::from(launch.block[0] / 32) * 48 * 128)
+            }
+            Arguments::GemmTall(a) if launch.grid[2] > 1 => {
+                (16 << 20).max(u64::from(launch.grid[2]) * u64::from(a.rows.next_multiple_of(64)) * u64::from(a.nmatrix) * 2)
+            }
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_split_launch_fits_scratch_even_when_the_largest_is_last() {
+        let g = Geometry::new(2560, 1440).unwrap();
+        let launches = super::super::schedule::launches(&g, 71, 48).unwrap();
+        let mut split: Vec<_> =
+            launches.into_iter().filter(|l| matches!(l.arguments, Arguments::GemmVit(_) | Arguments::GemmTall(_)) && l.grid[2] > 1).collect();
+        assert!(!split.is_empty());
+        split.sort_by_key(|l| scratch_requirement(std::slice::from_ref(l)));
+        let mut larger = split.iter().find(|l| matches!(l.arguments, Arguments::GemmVit(_))).unwrap().clone();
+        larger.grid[1] = 1_000_000;
+        let required = scratch_requirement(std::slice::from_ref(&larger));
+        split.push(larger);
+        let bytes = scratch_requirement(&split);
+        assert_eq!(bytes, required);
+        split.reverse();
+        assert_eq!(scratch_requirement(&split), bytes);
+        for launch in split {
+            assert!(bytes >= scratch_requirement(&[launch]));
+        }
+    }
 }

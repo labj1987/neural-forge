@@ -22,10 +22,5 @@ serde_json = "1.0.157"
 [dev-dependencies]
 # Test-only ORIGINAL C++ host loading in the card comparison example.
 libloading = "0.8.9"
-# Compile the real layer record reader with the unregistered ingress module in
-# a headless test harness; neither dependency is used by the AMD product host.
-libc = "0.2"
-neural-forge-protocol = { path = "../protocol" }
-
 [lints]
 workspace = true

@@ -356,11 +356,13 @@ impl DeviceBuffer {
     }
 }
 
-/// The frame-sized device-local buffers of the zero-copy compose, all `frame_bytes` long.
+/// Device-local capture and generation buffers. The pair also fits odd model rasters rounded up.
 struct ZeroCopyFrames {
     frame_bytes: u64,
+    pair_bytes: u64,
     /// Written by `capture::DirectCapture` in the same submission as the proxy region: the
-    /// frame the model is shown, kept on the GPU instead of copied out to the CPU.
+    /// full frame, or the encoded model raster in its prefix when scaled. Kept
+    /// on the GPU instead of copied out to the CPU.
     capture_target: DeviceBuffer,
     /// The current generation's base and answer, copied from `capture_target` and the imported
     /// answer region by the present that received it. Everything after that reads these, so
@@ -1095,9 +1097,9 @@ impl ComposeSlot {
                 // this read; submission made the model server's host writes to the answer region
                 // visible. The barriers after the copies cover this slot's reads below and every
                 // later submission's (the other slot's carried frames).
-                let copy = vk::BufferCopy::default().src_offset(0).dst_offset(0).size(frame_bytes);
-                for (src, dst) in copies {
-                    device.cmd_copy_buffer(self.cmd, src, dst, &[copy]);
+                for (i, (src, dst)) in copies.into_iter().enumerate() {
+                    let bytes = if i == 1 || small_proxy { u64::from(answer_width) * u64::from(answer_height) * 4 } else { frame_bytes };
+                    device.cmd_copy_buffer(self.cmd, src, dst, &[vk::BufferCopy::default().size(bytes)]);
                 }
                 let ready = copies.map(|(_, dst)| {
                     vk::BufferMemoryBarrier::default()
@@ -1107,7 +1109,7 @@ impl ComposeSlot {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .buffer(dst)
                         .offset(0)
-                        .size(frame_bytes)
+                        .size(vk::WHOLE_SIZE)
                 });
                 device.cmd_pipeline_barrier(
                     self.cmd,
@@ -1165,10 +1167,10 @@ impl ComposeSlot {
                     );
                     device.cmd_copy_buffer_to_image(
                         self.cmd,
-                        s.staging_buffer,
+                        base_src,
                         sp.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[image_copy_region(answer_width, answer_height, 0)],
+                        &[image_copy_region(answer_width, answer_height, base_offset)],
                     );
                     let sp_to_src = image_barrier(
                         sp.image,
@@ -1255,10 +1257,10 @@ impl ComposeSlot {
                     );
                     device.cmd_copy_buffer_to_image(
                         self.cmd,
-                        s.staging_buffer,
+                        answer_src,
                         small.image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[image_copy_region(answer_width, answer_height, frame_bytes)],
+                        &[image_copy_region(answer_width, answer_height, answer_offset)],
                     );
                     let small_to_src = image_barrier(
                         small.image,
@@ -1758,23 +1760,14 @@ impl GpuCompose {
         })
     }
 
-    /// `answer_width`/`answer_height` are the answer's own resolution -- pass
-    /// `(width, height)` for the pre-`working_scale` behavior (a CPU `answer` must then be
-    /// exactly `width*height*4` bytes, same as always); a smaller pair triggers the
-    /// GPU-blit upscale in `record_temporal_delta_into_image`. Deliberately does not
-    /// support `answer_width*answer_height > width*height` (a `working_scale` above
-    /// `1.0`, supersampling): the shared staging buffer this function uploads into is
-    /// sized from `(width, height)` alone (`ensure_sized`, unchanged), so a genuinely
-    /// larger answer would overflow it -- caught below and treated as "nothing to
-    /// composite this frame" rather than risking that. `working_scale` below `1.0` is
-    /// unaffected; only the above-`1.0` (supersampling) direction is out of scope for
-    /// this compose-side path tonight.
+    /// `answer_width`/`answer_height` describe the model raster. Scaled proxy
+    /// and answer images use the existing GPU blits before composition. CPU
+    /// inputs cannot exceed the full-frame staging segment; resident generation
+    /// buffers explicitly fit both rasters. HDR10 requires full-size answers.
     ///
-    /// `inputs` says where the answer pair comes from (see [`ComposeInputs`]). The zero-copy
-    /// inputs are refused (`None`) unless the answer is full size and `gen_*` can serve this
-    /// `generation`: a fresh present needs the capture target and the answer import, a later one
-    /// needs `gen_*` to already hold `generation` -- never a read of the shared regions after
-    /// the present that received the answer.
+    /// A fresh zero-copy present copies the captured proxy and imported answer
+    /// into `gen_*`. Carried presents use only their retained generation, never
+    /// shared regions that a later request may have overwritten.
     #[allow(clippy::too_many_arguments)]
     pub fn present_temporal_delta_async(
         &mut self,
@@ -1807,16 +1800,17 @@ impl GpuCompose {
         if compose.pq10.is_some() && (self.hdr_pipeline == vk::Pipeline::null() || (answer_width, answer_height) != (width, height)) {
             return None;
         }
+        let scaled = (answer_width, answer_height) != (width, height);
         // The zero-copy sources, `(capture_target, gen_base, gen_answer, fresh_source)`, resolved
         // before a slot is taken.
         let zero_copy = match inputs {
             ComposeInputs::Gpu { fresh } => {
                 let frames = self.zc.frames.as_ref()?;
-                if generation == 0 || (answer_width, answer_height) != (width, height) || frames.frame_bytes != bytes as u64 {
+                if generation == 0 || frames.frame_bytes != bytes as u64 || frames.pair_bytes < answer_bytes as u64 {
                     return None;
                 }
                 let fresh_source = if fresh {
-                    let import = self.zc.answer_import.as_ref().filter(|a| a.bytes >= bytes as u64)?;
+                    let import = self.zc.answer_import.as_ref().filter(|a| a.bytes >= answer_bytes as u64)?;
                     Some(import.buffer)
                 } else if self.zc.generation != generation {
                     return None;
@@ -1872,7 +1866,7 @@ impl GpuCompose {
         }) {
             self.compose_gpu_ms = Some(ms);
         }
-        if generation == 0 || answer_bytes > bytes {
+        if generation == 0 || (matches!(inputs, ComposeInputs::Cpu { .. }) && answer_bytes > bytes) {
             return None;
         }
         let props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
@@ -1923,7 +1917,13 @@ impl GpuCompose {
                 if !slot.slot.ensure_sized(device, &props, width, height) {
                     return None;
                 }
-                ((gen_base, 0, gen_answer, 0), fresh_source.map(|answer| [(capture_target, gen_base), (answer, gen_answer)]), false, false)
+                if scaled
+                    && (!slot.slot.ensure_small_answer(device, &props, answer_width, answer_height)
+                        || !slot.slot.ensure_small_proxy(device, &props, answer_width, answer_height))
+                {
+                    return None;
+                }
+                ((gen_base, 0, gen_answer, 0), fresh_source.map(|answer| [(capture_target, gen_base), (answer, gen_answer)]), scaled, false)
             }
         };
         let update = slot.slot.cached_generation != generation;
@@ -2000,7 +2000,7 @@ impl GpuCompose {
         }
         if !slot.slot.submit(device, queue, submit) {
             if resident.is_some() {
-                self.zc.answer_import.as_ref().and_then(|a| a.resident.as_ref()).unwrap().signalled();
+                self.zc.answer_import.as_ref().and_then(|a| a.resident.as_ref()).unwrap().signalled(true);
             }
             #[cfg(target_arch = "x86_64")]
             if let (Some(semaphore), Some(p)) = (gate, self.zc.paced.as_mut()) {
@@ -2109,7 +2109,7 @@ impl GpuCompose {
     }
 
     /// The device-local capture target `capture::DirectCapture` copies the frame into for the
-    /// zero-copy compose, (re)building it and `gen_*` at `frame_bytes`. A rebuild needs
+    /// zero-copy compose. The generation buffers fit the larger of the frame and model rasters. A rebuild needs
     /// `capture_idle` (no direct capture pending, since it may be writing the old target) and
     /// every async slot waited (a compose may be reading any of the three); without those this
     /// present gets `None` and takes the CPU path. On a queue other than the last zero-copy
@@ -2123,6 +2123,7 @@ impl GpuCompose {
         physical_device: vk::PhysicalDevice,
         queue: vk::Queue,
         frame_bytes: u64,
+        answer_bytes: u64,
         capture_idle: bool,
     ) -> Option<vk::Buffer> {
         if self.zc.last_queue.is_some_and(|q| q != queue) {
@@ -2131,7 +2132,8 @@ impl GpuCompose {
             }
             self.zc.last_queue = Some(queue);
         }
-        if let Some(f) = self.zc.frames.as_ref().filter(|f| f.frame_bytes == frame_bytes) {
+        let pair_bytes = frame_bytes.max(answer_bytes);
+        if let Some(f) = self.zc.frames.as_ref().filter(|f| f.frame_bytes == frame_bytes && f.pair_bytes >= pair_bytes) {
             return Some(f.capture_target.buffer);
         }
         if !capture_idle || !self.wait_async_slots(device) {
@@ -2149,13 +2151,13 @@ impl GpuCompose {
         self.zc.generation = 0;
         // SAFETY: `physical_device` is the device this instance was created against.
         let props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        let capture_target = DeviceBuffer::new(device, &props, frame_bytes)?;
-        let Some(gen_base) = DeviceBuffer::new(device, &props, frame_bytes) else {
+        let capture_target = DeviceBuffer::new(device, &props, pair_bytes)?;
+        let Some(gen_base) = DeviceBuffer::new(device, &props, pair_bytes) else {
             // SAFETY: nothing has used it yet.
             unsafe { capture_target.destroy(device) };
             return None;
         };
-        let Some(gen_answer) = DeviceBuffer::new(device, &props, frame_bytes) else {
+        let Some(gen_answer) = DeviceBuffer::new(device, &props, pair_bytes) else {
             // SAFETY: nothing has used either yet.
             unsafe {
                 capture_target.destroy(device);
@@ -2164,7 +2166,7 @@ impl GpuCompose {
             return None;
         };
         let target = capture_target.buffer;
-        self.zc.frames = Some(ZeroCopyFrames { frame_bytes, capture_target, gen_base, gen_answer });
+        self.zc.frames = Some(ZeroCopyFrames { frame_bytes, pair_bytes, capture_target, gen_base, gen_answer });
         Some(target)
     }
 
@@ -4571,11 +4573,24 @@ mod tests {
     /// the picture. A generation `gen_*` do not hold is refused rather than read from shm.
     #[test]
     fn gpu_inputs_compose_identically_to_cpu_inputs() {
+        gpu_inputs_case(16, 16, 16, 16, 0);
+    }
+
+    #[test]
+    fn scaled_resident_inputs_compose_identically_to_cpu_inputs() {
+        for transfer in 0..=2 {
+            gpu_inputs_case(16, 16, 8, 8, transfer);
+            gpu_inputs_case(15, 13, 16, 14, transfer);
+        }
+    }
+
+    fn gpu_inputs_case(width: u32, height: u32, answer_width: u32, answer_height: u32, transfer: u32) {
         let Some((_entry, instance, physical_device, device, queue, queue_family)) = test_device_with_external_memory_host() else {
             eprintln!("gpu_inputs_compose_identically_to_cpu_inputs: no Vulkan device with VK_EXT_external_memory_host, skipping");
             return;
         };
-        let (width, height) = (16u32, 16u32);
+        let scaled = (width, height) != (answer_width, answer_height);
+        let answer_bytes = u64::from(answer_width * answer_height * 4);
         let frame_bytes = u64::from(width * height * 4);
         let current: Vec<u8> = (0..width * height)
             .flat_map(|i| {
@@ -4589,12 +4604,16 @@ mod tests {
                 [t + 30, 220 - t, t + 5, 255]
             })
             .collect();
-        let answer: Vec<u8> = (0..width * height)
+        let answer: Vec<u8> = (0..answer_width * answer_height)
             .flat_map(|i| {
                 let t = (i * 53 % 200) as u8;
                 [t + 40, t, 180 - t / 2, 255]
             })
             .collect();
+        // Uniform proxy/answer also give an independent 1x1 CPU reference for
+        // odd swapchains rounded UP by capture, without a full-frame upload.
+        let proxy = [64, 64, 64, 255].repeat((answer_width * answer_height) as usize);
+        let answer = if answer_bytes > frame_bytes { [128, 128, 128, 255].repeat((answer_width * answer_height) as usize) } else { answer };
         let params = ComposeParams {
             colour_strength: 0.8,
             transfer_strength: 1.0,
@@ -4603,19 +4622,26 @@ mod tests {
             compare: Compare::default(),
             colour_trust: 2.0,
             ratio_smooth: 0.5,
-            transfer: 0,
+            transfer,
             model_small: false,
             white_point: 1.0,
             debug_view: 0,
             debug_scale: 1.0,
-            proxy_encoded: false,
+            proxy_encoded: scaled,
             reversible_mode: 0,
             pq10: None,
         };
-        let expected = compose_once(width, height, &current, &base, &answer, params).expect("the CPU reference composes");
+        let expected = if !scaled {
+            compose_once(width, height, &current, &base, &answer, params)
+        } else if answer_bytes > frame_bytes {
+            compose_once_scaled(width, height, &current, &base, &[128, 128, 128, 255], (1, 1), Some(&[64, 64, 64, 255]), None, params)
+        } else {
+            compose_once_scaled(width, height, &current, &base, &answer, (answer_width, answer_height), Some(&proxy), None, params)
+        }
+        .expect("the CPU reference composes");
 
         let alignment = crate::capture::min_imported_host_pointer_alignment(&instance, physical_device).expect("alignment query");
-        let region_len = frame_bytes.div_ceil(alignment) * alignment;
+        let region_len = frame_bytes.max(answer_bytes).div_ceil(alignment) * alignment;
         // SAFETY: a plain anonymous mapping standing in for the answer region, unmapped at the end.
         let region = unsafe {
             libc::mmap(std::ptr::null_mut(), region_len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
@@ -4627,14 +4653,18 @@ mod tests {
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.create_command_pool(&pool_info, None) }.unwrap();
+        if scaled {
+            crate::resident_frame::enable(device.handle(), vec![queue_family]);
+            crate::resident_frame::set_active(device.handle(), true);
+        }
         let mut gpu = GpuCompose::new(&device, queue_family).expect("GpuCompose::new");
         assert!(gpu.ensure_answer_import(&device, &instance, physical_device, region, region_len), "lavapipe imports anonymous host memory");
-        let capture_target = gpu.zero_copy_capture_target(&device, &instance, physical_device, queue, frame_bytes, true).expect("capture target");
+        let capture_target = gpu.zero_copy_capture_target(&device, &instance, physical_device, queue, frame_bytes, answer_bytes, true).expect("capture target");
         let target = make_target_image(&device, &mem_props, width, height);
 
         // One-shot uploads: `bytes` into the capture target (what the direct capture's second copy
         // does), or into the target image (the live frame the compose reads).
-        let upload = |bytes: &[u8], into_image: bool| {
+        let upload_to = |bytes: &[u8], into_image: bool, destination: Option<vk::Buffer>| {
             let staging = build_upload_staging(&device, &mem_props, bytes);
             let cmd = unsafe {
                 device.allocate_command_buffers(
@@ -4686,15 +4716,15 @@ mod tests {
                         &[to_present],
                     );
                 } else {
-                    device.cmd_copy_buffer(cmd, staging.0, capture_target, &[vk::BufferCopy::default().size(frame_bytes)]);
+                    device.cmd_copy_buffer(cmd, staging.0, destination.unwrap_or(capture_target), &[vk::BufferCopy::default().size(bytes.len() as u64)]);
                     let ready = vk::BufferMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .buffer(capture_target)
+                        .buffer(destination.unwrap_or(capture_target))
                         .offset(0)
-                        .size(frame_bytes);
+                        .size(bytes.len() as u64);
                     device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::TRANSFER,
@@ -4714,6 +4744,7 @@ mod tests {
                 device.free_memory(staging.1, None);
             }
         };
+        let upload = |bytes: &[u8], into_image: bool| upload_to(bytes, into_image, None);
         let present = |gpu: &mut GpuCompose, inputs: ComposeInputs, generation: u64| -> Option<Vec<u8>> {
             let sem = gpu.present_temporal_delta_async(
                 &device,
@@ -4722,8 +4753,8 @@ mod tests {
                 queue,
                 width,
                 height,
-                width,
-                height,
+                answer_width,
+                answer_height,
                 inputs,
                 generation,
                 false,
@@ -4746,7 +4777,10 @@ mod tests {
             Some(read_back_image(&device, &mem_props, queue, pool, target.image, width, height))
         };
 
-        upload(&base, false);
+        if scaled {
+            upload_to(&answer, false, Some(gpu.zc.answer_import.as_ref().unwrap().buffer));
+        }
+        upload(if scaled { &proxy } else { &base }, false);
         upload(&current, true);
         assert!(!gpu.holds_generation(1));
         let fresh = present(&mut gpu, ComposeInputs::Gpu { fresh: true }, 1).expect("the fresh zero-copy present composes");
@@ -4759,12 +4793,29 @@ mod tests {
         // seen this generation) must still compose the pair it was given.
         unsafe { std::ptr::write_bytes(region, 0x5a, region_len as usize) };
         upload(&vec![7u8; frame_bytes as usize], false);
+        if scaled {
+            upload_to(&vec![0x5a; answer_bytes as usize], false, Some(gpu.zc.answer_import.as_ref().unwrap().buffer));
+        }
         upload(&current, true);
         let carried = present(&mut gpu, ComposeInputs::Gpu { fresh: false }, 1).expect("a carried zero-copy present composes");
         assert_eq!(carried, expected, "a carried present reads the generation's own copy, not the shared regions");
 
         assert!(present(&mut gpu, ComposeInputs::Gpu { fresh: false }, 2).is_none(), "a generation gen_* do not hold must be refused, not read from shm");
 
+        if scaled {
+            unsafe {
+                device.device_wait_idle().unwrap();
+                target.destroy(&device);
+                gpu.destroy(&device);
+                drop(gpu);
+                crate::resident_frame::forget(device.handle());
+                device.destroy_command_pool(pool, None);
+                device.destroy_device(None);
+                instance.destroy_instance(None);
+                libc::munmap(region.cast(), region_len as usize);
+            }
+            return;
+        }
         // The delayed present (the model on a second GPU, `capture::delayed_present`): frame A and the proxy it was
         // sent as are kept, then the live image and the capture target move on to frame B. The answer to A composes
         // onto A, not B, and replaces the live image: frame A as it would have been shown, one present late.
@@ -4951,11 +5002,12 @@ mod tests {
         assert!(gpu.wait_in_flight(&device));
         assert!(gpu.release_delayed(&device));
         assert!(present(&mut gpu, ComposeInputs::Delayed { parity: 1, gate: None }, 5).is_none(), "released pairs are gone");
-
         unsafe {
             device.device_wait_idle().unwrap();
             target.destroy(&device);
             gpu.destroy(&device);
+            drop(gpu);
+            crate::resident_frame::forget(device.handle());
             device.destroy_command_pool(pool, None);
             device.destroy_device(None);
             instance.destroy_instance(None);

@@ -892,7 +892,7 @@ unsafe fn delayed_present(
         // once that answer is in, and takes it in turn.)
         let ready = gpu.ensure_paced(device, instance, || port.map(|p| Box::new(p) as Box<dyn crate::composition::pace::Port>))
             && (gate.is_some() || relay_idle(gpu, shm, None))
-            && gpu.zero_copy_capture_target(device, instance, physical_device, queue, frame_bytes, true).is_some();
+            && gpu.zero_copy_capture_target(device, instance, physical_device, queue, frame_bytes, frame_bytes, true).is_some();
         let mut done = None;
         if ready {
             shm.set_frame_info(SLOT, width, height, proxy_format, (width, height));
@@ -966,7 +966,7 @@ unsafe fn delayed_present(
     let mut gpu_original = false;
     if can_send {
         let capture_idle = direct[SLOT.index()].as_ref().is_none_or(|d| d.pending.is_none());
-        if let Some(zc_target) = gpu.zero_copy_capture_target(device, instance, physical_device, queue, frame_bytes, capture_idle) {
+        if let Some(zc_target) = gpu.zero_copy_capture_target(device, instance, physical_device, queue, frame_bytes, frame_bytes, capture_idle) {
             let t_start = std::time::Instant::now();
             loop {
                 match poll_or_submit_capture(
@@ -1999,12 +1999,9 @@ pub struct ScratchSource {
 ///
 /// `model`, when `Some((model_width, model_height, format))`, additionally requests a
 /// scaled proxy at that resolution (`working_scale`) -- see [`ModelScratch`]'s own doc
-/// comment for the mechanism. Only the [`CapturePipeline`] (non-`use_direct`) branch
-/// implements it; `use_direct` (the `VK_EXT_external_memory_host` zero-copy path)
-/// ignores `model` and always sends the full-resolution proxy, same as before
-/// `working_scale` existed -- that path is unverified to even be live on real hardware
-/// (alignment checks fail it back to `CapturePipeline` on every device tested so far,
-/// see `docs/HARDWARE_VALIDATION.md`), so it is not worth the same surgery until it is.
+/// comment for the mechanism. CapturePipeline and resident DirectCapture both
+/// implement the resize/encode on the GPU. Imported-host DirectCapture stays at
+/// the full raster; `run` selects it only when the requested sizes agree.
 /// `original_scratch` is always the full-resolution capture regardless of `model` --
 /// callers still swap it into `inflight[slot.index()].original` unchanged; `model_scratch`
 /// receives the scaled bytes only when `model` was requested and actually available
@@ -2730,11 +2727,8 @@ pub unsafe fn run(
     // itself cannot be scratched at all, which is the same condition as before.
     let model_request =
         model_scratch_format(proxy_format, bgr_order, scratch_source.srgb).map(|format| (model_width, model_height, format, scratch_source.extended_usage));
-    // Direct capture writes the whole frame straight into shared memory: no resize, no encode.
-    // It is only correct when the model works on exactly the frame, which rules it out for any
-    // working_scale, the model pixel cap, and odd-sized frames (rounded to even above). Missing
-    // this sent full-size and odd-size frames past every one of those limits on devices that
-    // support host-memory import, and the model server rejected them.
+    // Imported host capture needs the frame's exact raster. Resident capture
+    // can resize and encode with its model scratch entirely on the GPU.
     let use_direct = crate::resident_frame::active(device.handle()) || (host_direct && (model_width, model_height) == (width, height));
     // A 10-bit frame, HDR10 (docs/NATIVE_BACKEND.md, "HDR on the finished frame (3.10.0)") or 10-bit SDR, is sent raw at the frame's
     // own size, and its answer composed at that size: a working scale below 1, the model pixel cap and an odd
@@ -3109,7 +3103,15 @@ pub unsafe fn run(
                 if let Some(gpu) = gpu_compose.as_mut() {
                     if gpu.ensure_answer_import(device, instance, physical_device, answer_ptr, import_bytes) {
                         let capture_idle = direct[SLOT.index()].as_ref().is_none_or(|d| d.pending.is_none());
-                        zc_target = gpu.zero_copy_capture_target(device, instance, physical_device, queue, frame_bytes, capture_idle);
+                        zc_target = gpu.zero_copy_capture_target(
+                            device,
+                            instance,
+                            physical_device,
+                            queue,
+                            frame_bytes,
+                            u64::from(model_width) * u64::from(model_height) * 4,
+                            capture_idle,
+                        );
                     }
                 }
             }
@@ -4239,6 +4241,7 @@ unsafe fn ensure_direct_capture(
     }
     if let Some(d) = existing.as_ref() {
         if d.buf.capacity >= capacity
+            && (d.buf.resident.is_none() || d.buf.capacity.div_ceil(65536) == capacity.div_ceil(65536))
             && d.buf.ptr == host_ptr
             && d.queue_family == queue_family
             && d.buf.resident.is_some() == crate::resident_frame::active(device.handle())
@@ -4407,19 +4410,20 @@ fn submit_direct_capture(
     if prior.is_some() {
         submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
     }
-    if direct.buf.resident.is_some() && !crate::resident_frame::same_queue(device.handle()) {
+    let signal_resident = direct.buf.resident.is_some() && !crate::resident_frame::same_queue(device.handle());
+    if signal_resident {
         submit = submit.signal_semaphores(&signals);
     }
     // SAFETY: `direct.buf.cmd` was just recorded and ended above. Deliberately not
     // waited on -- same reasoning as `submit_pipeline_capture`.
     if crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], direct.buf.fence) }).is_err() {
         if prior.is_some() {
-            direct.buf.resident.as_ref().unwrap().signalled();
+            direct.buf.resident.as_ref().unwrap().signalled(true);
         }
         return false;
     }
     if let Some(buffer) = &direct.buf.resident {
-        buffer.signalled();
+        buffer.signalled(signal_resident);
     }
     direct.pending = Some((width, height, proxy_format, original_dst, std::time::Instant::now()));
     if let Some(timer) = direct.timer.as_mut() {
@@ -4639,6 +4643,29 @@ pub(crate) use tests::{read_back_present_src, upload_present_src};
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resident_capture_shrink_uses_the_workers_exact_allocation_key() {
+        let Some((_entry, instance, physical, device, _queue, family)) = test_device() else { return };
+        crate::resident_frame::enable(device.handle(), vec![family]);
+        crate::resident_frame::set_active(device.handle(), true);
+        let identity = std::ptr::dangling_mut::<u8>();
+        let mut direct = None;
+        unsafe {
+            assert!(ensure_direct_capture(&mut direct, &device, &instance, physical, family, identity, 131072));
+            let old = direct.as_ref().unwrap().buf.resident.as_ref().unwrap().clone();
+            assert!(ensure_direct_capture(&mut direct, &device, &instance, physical, family, identity, 65536));
+            let worker = crate::resident_frame::acquire(&device, &instance, physical, identity, 65536).unwrap().unwrap();
+            assert!(std::sync::Arc::ptr_eq(direct.as_ref().unwrap().buf.resident.as_ref().unwrap(), &worker));
+            assert!(!std::sync::Arc::ptr_eq(&old, &worker));
+            destroy_direct_capture(direct.take(), &device);
+            drop(old);
+            drop(worker);
+            crate::resident_frame::forget(device.handle());
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
 
     /// A held frame is shown again only to a present of the same device and frame: the same size alone (another
     /// swapchain's format, or the same format's other channel order) would read its bytes as another layout.
@@ -5122,7 +5149,7 @@ mod tests {
                 ensure_direct_capture(&mut direct[0], &device, &instance, physical_device, queue_family, host_ptr, region_len as vk::DeviceSize)
             });
             // A capture in flight that also writes the compose's capture target.
-            let target = gpu.as_mut().unwrap().zero_copy_capture_target(&device, &instance, physical_device, queue, frame_bytes, true);
+            let target = gpu.as_mut().unwrap().zero_copy_capture_target(&device, &instance, physical_device, queue, frame_bytes, frame_bytes, true);
             assert!(target.is_some(), "the zero-copy capture target");
             let d = direct[0].as_mut().unwrap();
             assert!(submit_direct_capture(

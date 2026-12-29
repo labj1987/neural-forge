@@ -901,6 +901,7 @@ pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
                 }
                 Err(error) => {
                     idle = false;
+                    crate::resident_frame::retain_stalled(handle);
                     crate::log!("[layer] teardown wait failed: {:?}; cannot safely free pending resources (the network is left open)", error);
                     // Its buffers may still be in use: leaked rather than closed.
                     if let Some(loader) = hold.preupscale.native.take() {
@@ -1803,6 +1804,8 @@ impl NeuralForgeDeviceInfo {
         // process is the game (`create_device` adds their queues only then too).
         let native_setup = crate::take_native(handle);
         let amd = native_setup.as_ref().is_some_and(|setup| setup.amd);
+        state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm = ShmClient::for_device(physical_device, native_setup.is_some());
+        hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm = ShmClient::for_device(physical_device, native_setup.is_some());
         if amd || native_setup.as_ref().is_some_and(|setup| setup.shared.is_some()) {
             let families = instance.as_ref().map_or_else(Vec::new, |instance| {
                 // The framework has already retired parts of create_info here.

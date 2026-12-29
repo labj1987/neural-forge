@@ -317,6 +317,8 @@ fn state_session(hdr: &neural_forge_protocol::ShmHeader, lost: bool, cannot_run:
     hdr.device_lost_at.store(if lost { unix_now() } else { 0 }, Ordering::Relaxed);
     if let Some(line) = cannot_run {
         hdr.set_layer_reason(line);
+    } else if hdr.layer_reason().starts_with(neural_forge_protocol::state_log::CANNOT_RUN_PREFIX) {
+        hdr.set_layer_reason("");
     }
 }
 
@@ -336,6 +338,7 @@ fn stamp_device_lost(hdr: &neural_forge_protocol::ShmHeader) {
 /// One process's connection to the mapping. Not `Clone` — there is exactly one of these
 /// per device, guarded by a `Mutex` in [`crate::device::NeuralForgeDeviceInfo`].
 pub struct ShmClient {
+    cannot_run: Option<String>,
     header: *mut neural_forge_protocol::ShmHeader,
     /// Opened through [`Self::open`], the real channel: usable only while this process holds its lease.
     leased: bool,
@@ -389,6 +392,7 @@ unsafe impl Send for ShmClient {}
 impl Default for ShmClient {
     fn default() -> Self {
         Self {
+            cannot_run: None,
             header: std::ptr::null_mut(),
             leased: false,
             reserved: [0; Slot::COUNT],
@@ -413,6 +417,10 @@ impl Default for ShmClient {
 }
 
 impl ShmClient {
+    pub(crate) fn for_device(physical: ash::vk::PhysicalDevice, admitted: bool) -> Self {
+        Self { cannot_run: if admitted { None } else { crate::native_unavailable(physical) }, ..Self::default() }
+    }
+
     /// Cross-module test access to the raw header pointer -- `capture::tests` needs
     /// to poke `server_state`/`seq_resp` directly to stand in for a fake model server, the
     /// same way this module's own tests do, but `header` is private to this module
@@ -961,7 +969,7 @@ impl ShmClient {
             // Leased again after another process held the channel: a new session on it.
             if let Some(hdr) = self.header() {
                 if SESSION_GENERATION.load(Ordering::Acquire) != crate::ownership::generation() {
-                    note_channel_open(hdr, crate::any_device_lost(), crate::native_unavailable().as_deref());
+                    note_channel_open(hdr, crate::any_device_lost(), self.cannot_run.as_deref());
                     start_session(hdr);
                 }
             }
@@ -997,7 +1005,7 @@ impl ShmClient {
         if let Some(hdr) = self.header() {
             // Where the network runs is read at record time, outside the hold's state.
             crate::preupscale::placement::watch(hdr);
-            note_channel_open(hdr, crate::any_device_lost(), crate::native_unavailable().as_deref());
+            note_channel_open(hdr, crate::any_device_lost(), self.cannot_run.as_deref());
             start_session(hdr);
         }
         true
@@ -1661,6 +1669,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!ensure_private_parent_dir(&format!("{dir}/shm.bin")));
+    }
+
+    #[test]
+    fn an_unsupported_other_gpu_cannot_poison_the_presenting_devices_status() {
+        use ash::vk::Handle;
+        let other = ash::vk::PhysicalDevice::from_raw(0xf1002);
+        let present = ash::vk::PhysicalDevice::from_raw(0xf10de);
+        crate::note_native_unavailable(other, "AMD network requires an AMD RDNA 4 discrete GPU");
+        let refused = ShmClient::for_device(other, false);
+        let active = ShmClient::for_device(present, true);
+        let h = neural_forge_protocol::ShmHeader::default();
+        h.init_defaults();
+        state_session(&h, false, refused.cannot_run.as_deref());
+        assert!(h.layer_reason().starts_with("device cannot run"));
+        state_session(&h, false, active.cannot_run.as_deref());
+        assert_eq!(h.layer_reason(), "");
+        assert!(ShmClient::for_device(other, true).cannot_run.is_none(), "successful admission overrides a previous refusal on that GPU");
+        crate::NATIVE_UNAVAILABLE.lock().unwrap().remove(&other);
     }
 
     #[test]

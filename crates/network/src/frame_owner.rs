@@ -10,6 +10,27 @@ use super::{
 use ash::vk;
 use std::sync::Arc;
 
+#[derive(Default)]
+struct FrameState {
+    initialized: bool,
+    reset: bool,
+}
+impl FrameState {
+    fn begin(&mut self, reset: bool) -> bool {
+        self.reset = reset || !self.initialized;
+        self.reset
+    }
+    fn history_weight(&self, reset: bool, motion: bool) -> f32 {
+        if reset || self.reset {
+            0.0
+        } else if motion {
+            0.9
+        } else {
+            0.6
+        }
+    }
+}
+
 /// Resources survive all recorded work; callers drain before dropping or resizing.
 /// Fields release descriptor sets before their images/buffers.
 pub struct Owner {
@@ -20,7 +41,7 @@ pub struct Owner {
     device: ash::Device,
     field: [u32; 2],
     features: u64,
-    initialized: bool,
+    state: FrameState,
     parity: bool,
     source_format: vk::Format,
     temporal: [f32; 6],
@@ -43,7 +64,7 @@ impl Owner {
             device: ctx.device.clone(),
             field: [graph.field_width, graph.field_height],
             features,
-            initialized: false,
+            state: FrameState::default(),
             parity: false,
             source_format: vk::Format::UNDEFINED,
             temporal: [0.; 6],
@@ -90,7 +111,7 @@ impl Owner {
                 return Err("NR input format cannot round-trip through the HDR staging image".into());
             }
         }
-        let reset = reset || !self.initialized;
+        let reset = self.state.begin(reset);
         self.source_format = format;
         self.motion = motion != vk::Image::null();
         self.temporal = *temporal;
@@ -101,7 +122,7 @@ impl Owner {
         // range and NVX argument is retained by this owner through completion.
         unsafe {
             memory(&self.device, cmd, Barrier::BeforeTransfer);
-            if !self.initialized {
+            if !self.state.initialized {
                 for id in [I::Colour, I::Encoded, I::Answer, I::HistoryA, I::HistoryB] {
                     image_barrier(&self.device, cmd, self.image(id), vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
                 }
@@ -174,13 +195,14 @@ impl Owner {
             self.ctx.launch.record(cmd, self.noise.function, &launch, &args)?;
             memory(&self.device, cmd, Barrier::Compute);
         }
-        self.initialized = true;
+        self.state.initialized = true;
         Ok(())
     }
     /// # Safety
     /// begin and graph execution precede this in cmd; its external image and all
     /// resources remain live. reset is the same flag supplied to begin.
     pub unsafe fn end(&mut self, cmd: vk::CommandBuffer, input: vk::Image, reset: bool) {
+        let history_weight = self.state.history_weight(reset, self.motion);
         let [w, h] = self.size();
         let [pw, ph] = self.padded();
         // SAFETY: caller's recording contract; all internal ranges match the
@@ -201,14 +223,7 @@ impl Owner {
                 1,
                 0,
                 u32::from(self.parity),
-                if reset {
-                    0f32
-                } else if self.motion {
-                    0.9
-                } else {
-                    0.6
-                }
-                .to_bits(),
+                history_weight.to_bits(),
                 0,
                 self.temporal[4].to_bits(),
                 self.temporal[5].to_bits(),
@@ -318,5 +333,26 @@ unsafe fn image_barrier(device: &ash::Device, cmd: vk::CommandBuffer, image: vk:
             &[],
             &b,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn implicit_first_frame_reset_survives_begin_for_end() {
+        let mut state = FrameState::default();
+        assert!(state.begin(false));
+        state.initialized = true;
+        for motion in [false, true] {
+            assert_eq!(state.history_weight(false, motion), 0.0);
+        }
+        assert!(!state.begin(false));
+        assert_eq!(state.history_weight(false, false), 0.6);
+        assert_eq!(state.history_weight(false, true), 0.9);
+        assert!(state.begin(true));
+        assert_eq!(state.history_weight(false, true), 0.0);
+        assert!(!state.begin(false));
+        assert_eq!(state.history_weight(true, true), 0.0);
     }
 }

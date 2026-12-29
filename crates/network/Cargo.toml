@@ -20,6 +20,7 @@ neural-forge-ptx = { path = "../ptx" }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
 tracing = "0.1"
+tempfile = "3.27.0"
 # Reuse the layer framework's loader-private chain node layouts.
 vulkan-layer = { path = "../../third_party/vk-layer-for-rust/vulkan-layer" }
 

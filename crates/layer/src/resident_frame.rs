@@ -31,13 +31,14 @@ pub(crate) struct Buffer {
     pub(crate) bytes: u64,
     ready: vk::Semaphore,
     pending: AtomicBool,
+    stalled: AtomicBool,
 }
 impl Buffer {
     pub(crate) fn semaphore(&self) -> vk::Semaphore {
         self.ready
     }
-    pub(crate) fn signalled(&self) {
-        self.pending.store(!same_queue(self.device.handle()), Ordering::Release);
+    pub(crate) fn signalled(&self, pending: bool) {
+        self.pending.store(pending, Ordering::Release);
     }
     /// The next submitted consumer takes the signal exactly once. Call only
     /// after recording succeeds, immediately before its externally synchronized
@@ -48,6 +49,9 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.stalled.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: every holder retires its GPU work and recordings before
         // dropping its lease; the final holder therefore owns idle resources.
         unsafe {
@@ -105,6 +109,19 @@ pub(crate) fn active(device: vk::Device) -> bool {
 pub(crate) fn set_active(device: vk::Device, active: bool) {
     EXCHANGE.lock().unwrap().active.insert(device, active);
 }
+/// Completion could not be proved. Every outstanding lease keeps its Vulkan
+/// handles until the driver tears down the device, even after the weak map is removed.
+pub(crate) fn retain_stalled(device: vk::Device) {
+    let exchange = EXCHANGE.lock().unwrap();
+    for ((d, _, _), buffer) in &exchange.buffers {
+        if *d == device {
+            if let Some(buffer) = buffer.upgrade() {
+                buffer.stalled.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Device teardown, after capture, worker and composition have been retired.
 pub(crate) fn forget(device: vk::Device) {
     let mut exchange = EXCHANGE.lock().unwrap();
@@ -161,6 +178,7 @@ pub(crate) fn acquire(
                 bytes,
                 ready,
                 pending: AtomicBool::new(false),
+                stalled: AtomicBool::new(false),
             }))
         })()
     };
@@ -169,4 +187,79 @@ pub(crate) fn acquire(
         exchange.buffers.insert(key, Arc::downgrade(buffer));
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+    thread_local! { static DESTROYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    unsafe extern "system" fn semaphore(_: vk::Device, _: vk::Semaphore, _: *const vk::AllocationCallbacks<'_>) {
+        DESTROYED.with(|n| n.set(n.get() + 1));
+    }
+    unsafe extern "system" fn buffer(_: vk::Device, _: vk::Buffer, _: *const vk::AllocationCallbacks<'_>) {
+        DESTROYED.with(|n| n.set(n.get() + 1));
+    }
+    unsafe extern "system" fn memory(_: vk::Device, _: vk::DeviceMemory, _: *const vk::AllocationCallbacks<'_>) {
+        DESTROYED.with(|n| n.set(n.get() + 1));
+    }
+    fn lease(handle: vk::Device) -> Arc<Buffer> {
+        // Mock dispatch only; no command buffer records stand-in handles.
+        let device = unsafe {
+            ash::Device::load_with(
+                |n| match n.to_bytes() {
+                    b"vkDestroySemaphore" => semaphore as *const () as *const _,
+                    b"vkDestroyBuffer" => buffer as *const () as *const _,
+                    b"vkFreeMemory" => memory as *const () as *const _,
+                    _ => std::ptr::null(),
+                },
+                handle,
+            )
+        };
+        Arc::new(Buffer {
+            device: device.clone(),
+            allocation: crate::preupscale::native::OwnBuffer { buffer: vk::Buffer::from_raw(1), memory: vk::DeviceMemory::from_raw(2) },
+            raw: vk::Buffer::from_raw(1),
+            memory: vk::DeviceMemory::from_raw(2),
+            bytes: 65536,
+            ready: vk::Semaphore::from_raw(3),
+            pending: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn stalled_leases_keep_handles_after_the_exchange_and_last_owner_go_away() {
+        DESTROYED.with(|n| n.set(0));
+        let b = lease(vk::Device::from_raw(0xf001));
+        let device = b.device.clone();
+        EXCHANGE.lock().unwrap().buffers.insert((device.handle(), 1, b.bytes), Arc::downgrade(&b));
+        let other_owner = b.clone();
+        retain_stalled(device.handle());
+        forget(device.handle());
+        drop(b);
+        drop(other_owner);
+        assert_eq!(DESTROYED.with(std::cell::Cell::get), 0, "unproved completion retains all three Vulkan handles");
+        drop(lease(device.handle()));
+        assert_eq!(DESTROYED.with(std::cell::Cell::get), 3, "normal completion still releases all handles");
+    }
+
+    #[test]
+    fn submission_signal_decision_survives_a_present_queue_change() {
+        let device = vk::Device::from_raw(0xf002);
+        let queue = vk::Queue::from_raw(1);
+        enable_shared(device, queue, false);
+        set_present_queue(device, queue, false);
+        let signal = !same_queue(device);
+        set_present_queue(device, vk::Queue::from_raw(2), false);
+        let buffer = lease(device);
+        buffer.signalled(signal);
+        assert_eq!(buffer.take_ready(), None);
+        let signal = !same_queue(device);
+        set_present_queue(device, queue, false);
+        buffer.signalled(signal);
+        assert_eq!(buffer.take_ready(), Some(buffer.semaphore()));
+        assert_eq!(buffer.take_ready(), None);
+        forget(device);
+    }
 }

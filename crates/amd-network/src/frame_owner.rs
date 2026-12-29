@@ -142,10 +142,21 @@ impl State {
         } else {
             next.plain_seed = 0;
         }
+        if !temporal {
+            next.latch = false;
+            next.estimated_previous = false;
+        }
         next.initialized = true;
         Decision { next, seed, gate, temporal }
     }
 }
+fn validate_depth(enabled: bool, engine: bool, format: vk::Format) -> Result<(), String> {
+    if !enabled || !engine || !matches!(format, vk::Format::R16_SFLOAT | vk::Format::R32_SFLOAT) {
+        return Err("AMD depth requires an enabled depth owner, engine motion and float colour-aspect depth".into());
+    }
+    Ok(())
+}
+
 struct Pair {
     pre: Kernel,
     post: [Kernel; 3],
@@ -173,6 +184,7 @@ pub struct Owner {
     pre_params: Arc<Buffer>,
     history: [Arc<Image>; 2],
     depth: Arc<Image>,
+    depth_enabled: bool,
     luma: [Vec<Arc<Image>>; 2],
     flow: Vec<Arc<Image>>,
     graph: Graph,
@@ -207,6 +219,7 @@ impl Owner {
         let history = [0, 1].map(|_| ctx.image_with_sampling(size, precision.format(), Some(Sampling::Temporal), true).map(Arc::new));
         let [a, b] = history;
         let history = [a?, b?];
+        let depth_enabled = depth;
         let depth = Arc::new(ctx.image_with_sampling(if depth { size } else { [1, 1] }, vk::Format::R32_SFLOAT, Some(Sampling::Temporal), false)?);
         let mut extents = Vec::new();
         let mut level = size.map(|v| v.div_ceil(4));
@@ -287,6 +300,7 @@ impl Owner {
             pre_params,
             history,
             depth,
+            depth_enabled,
             luma,
             flow,
             graph,
@@ -429,9 +443,7 @@ impl Owner {
             frame_image::validate_transfer(ctx, source, private(&self.flow[0]), vk::Filter::LINEAR)?;
         }
         if let Some(depth) = temporal.depth {
-            if engine.is_none() || self.depth.extent != self.graph.source || !matches!(depth.source.format, vk::Format::R16_SFLOAT | vk::Format::R32_SFLOAT) {
-                return Err("AMD depth requires an enabled depth owner, engine motion and float colour-aspect depth".into());
-            }
+            validate_depth(self.depth_enabled, engine.is_some(), depth.source.format)?;
             if depth.source.image == frame.colour.image || depth.source.image == output.image || self.images().any(|i| i.raw == depth.source.image) {
                 return Err("AMD depth aliases frame resources".into());
             }
@@ -604,6 +616,17 @@ unsafe fn memory(
 mod tests {
     use super::*;
     #[test]
+    fn a_placeholder_depth_image_never_enables_depth() {
+        // A 1x1 source and the disabled placeholder have identical extents;
+        // admission depends on the explicit construction choice instead.
+        for format in [vk::Format::R16_SFLOAT, vk::Format::R32_SFLOAT] {
+            assert!(validate_depth(false, true, format).is_err());
+            assert!(validate_depth(true, false, format).is_err());
+            assert!(validate_depth(true, true, format).is_ok());
+        }
+        assert!(validate_depth(true, true, vk::Format::D32_SFLOAT).is_err());
+    }
+    #[test]
     fn history_reset_closes_gate_and_restarts_seed_without_clearing_latch() {
         let input = Temporal::default();
         let first = State::default().decide(&input);
@@ -640,6 +663,20 @@ mod tests {
         assert_eq!(next_plain.next.decide(&Temporal { noise_every_frame: false, ..plain }).next.plain_seed, 0);
         let wrap = State { seed: u32::MAX, ..second.next }.decide(&Temporal::default());
         assert_eq!((wrap.seed, wrap.next.seed), (u32::MAX, 0));
+    }
+    #[test]
+    fn a_non_temporal_gap_invalidates_history_and_estimator() {
+        for reset in [false, true] {
+            let input = Temporal::default();
+            let first = State::default().decide(&input);
+            assert!(first.next.decide(&input).gate);
+            let gap = first.next.decide(&Temporal { motion: Motion::None, reset, ..input });
+            assert!(!gap.next.latch && !gap.next.estimated_previous);
+            let resumed = gap.next.decide(&input);
+            assert!(!resumed.gate);
+            assert_eq!(resumed.seed, 0);
+            assert!(resumed.next.decide(&input).gate);
+        }
     }
     #[test]
     fn estimator_cannot_consume_an_engine_frame_as_its_previous_pyramid() {

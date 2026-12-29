@@ -17,9 +17,8 @@ full network (F11 and the picture checked):
 | RTX 5070, tested patched NVK | 54 fps | 15.3 ms | — |
 | Radeon AI PRO R9700, RADV Mesa 26.2.4 | 65 fps | 13.6 ms | 0.6 ms |
 
-AMD runs at the finished frame only, without history. Its full-resolution frames
-stay on the GPU; reduced resolution, frame hold and explicit pipelined mode are
-slower. Setup warms its disk pipeline cache; any remaining first-start pipeline
+AMD runs at the finished frame only, without history. Its full and reduced-resolution frames
+stay on the GPU; frame hold and explicit pipelined mode are slower. Setup warms its disk pipeline cache; any remaining first-start pipeline
 build runs in the background and reports progress in Status.
 A distribution's stock NVK is untested and lacks the support listed in
 [the capability inventory](../.tracker/NVK-CAPABILITIES.md).

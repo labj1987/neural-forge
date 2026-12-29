@@ -6,7 +6,7 @@ networks on NVIDIA's driver and the tested patched NVK driver. NVK prepares miss
 kernels in the background on first start and reports preparation or failures in
 Status and diagnosis. RDNA 4 with RADV
 runs on the finished frame without history; full-resolution frames stay on the
-GPU. Reduced resolution, frame hold and pipelined mode are slower on AMD.
+GPU at full and reduced model resolutions. Frame hold and pipelined mode are slower on AMD.
 Status reports GPU and CPU time separately and shows initial network preparation
 progress. Private installs leave other installs' Proton copies untouched and
 explain skipped copies. Games that present on the only queue available to the
@@ -15,6 +15,9 @@ The model starts on shared queues without waiting for GPU completion in the game
 present call; a frame passes through untouched while its network slot is busy.
 Shared-queue captures and series read back in the background after the GPU finishes.
 Setup warms the AMD pipeline cache for the local RDNA 4/RADV card.
+Reduced model resolutions also compose on shared queues. Resize and stalled-frame
+teardown retain the correct GPU resources, and an unsupported second card no longer
+puts its error on the running card's status.
 
 Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
 2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;

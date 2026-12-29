@@ -150,7 +150,8 @@ impl ModelFile {
     }
 
     pub fn blend_scale(&self) -> Result<f32, String> {
-        let bytes = self.tensor_bytes(&format!("block{}.layer0.blend_scale", self.block_count - 1))?;
+        let last = self.block_count.checked_sub(1).ok_or("the model has no blocks")?;
+        let bytes = self.tensor_bytes(&format!("block{last}.layer0.blend_scale"))?;
         Ok(if bytes.len() >= 2 { half::f16::from_le_bytes(bytes[..2].try_into().unwrap()).to_f32().clamp(0.0, 1.0) } else { 1.0 })
     }
 
@@ -200,6 +201,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("model")).unwrap();
         Dir(dir)
+    }
+
+    #[test]
+    fn zero_blocks_has_no_blend_scale() {
+        let model = ModelFile { block_count: 0, stages: vec![], records: vec![] };
+        assert_eq!(model.blend_scale().unwrap_err(), "the model has no blocks");
     }
 
     /// Two stages and three records, as `extract-model` lays them out.

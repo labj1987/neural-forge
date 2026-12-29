@@ -160,6 +160,17 @@ impl Support {
     /// physical is live on instance; entry dispatches that same instance. For a
     /// Vulkan layer these must be the next dispatch and inner physical handle.
     pub unsafe fn query(entry: &ash::Entry, instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self, String> {
+        // A Vulkan 1.0 application may reach this hook even when the GPU itself
+        // supports 1.3. Never call ash's unloaded core-query panic stubs.
+        let basic = unsafe { instance.get_physical_device_properties(physical) };
+        if basic.api_version < vk::API_VERSION_1_3 {
+            return Err("AMD network requires Vulkan 1.3".into());
+        }
+        for name in [c"vkGetPhysicalDeviceProperties2", c"vkGetPhysicalDeviceFeatures2", c"vkGetPhysicalDeviceMemoryProperties2"] {
+            if unsafe { entry.get_instance_proc_addr(instance.handle(), name.as_ptr()) }.is_none() {
+                return Err(format!("AMD network requires {} on the application's instance", name.to_string_lossy()));
+            }
+        }
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut operations = vk::PhysicalDeviceSubgroupProperties::default();
@@ -316,6 +327,26 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_vulkan10_instance_refuses_before_any_unloaded_query() {
+        unsafe extern "system" fn properties(_: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceProperties) {
+            unsafe { (*out).api_version = vk::API_VERSION_1_3 };
+        }
+        unsafe extern "system" fn gipa(_: vk::Instance, _: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+            None
+        }
+        // Only the 1.0 query is loaded. Calling either core 1.1 stub aborts,
+        // making this a regression for the actual Support::query entry point.
+        let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
+        let instance = unsafe {
+            ash::Instance::load_with(
+                |n| if n == c"vkGetPhysicalDeviceProperties" { properties as *const () as *const _ } else { std::ptr::null() },
+                vk::Instance::null(),
+            )
+        };
+        let error = unsafe { Support::query(&entry, &instance, vk::PhysicalDevice::null()) }.err().unwrap();
+        assert!(error.contains("vkGetPhysicalDeviceProperties2"), "{error}");
+    }
     #[test]
     fn refuses_unsupported_or_disabled_features() {
         assert!(Features::required().validate().is_ok());

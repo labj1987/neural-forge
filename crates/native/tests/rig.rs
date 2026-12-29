@@ -39,8 +39,30 @@ const HEIGHT: u32 = 836;
 /// Held by every test for its whole run: one network (and one rig device) at a time.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+struct RigGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+impl Drop for RigGuard {
+    fn drop(&mut self) {
+        let cache = rig_cache_path(false);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+fn one_at_a_time() -> RigGuard {
+    RigGuard { _guard: ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+}
+
+fn rig_cache_path(heads: bool) -> PathBuf {
+    std::env::temp_dir().join(format!("neural-forge-native-rig-{}{}", if heads { "heads-" } else { "" }, std::process::id()))
+}
+
+#[test]
+fn frozen_heads_can_start_after_another_native_test_used_the_cache() {
+    let _one = one_at_a_time();
+    std::fs::create_dir_all(rig_cache_path(false)).unwrap();
+    let heads = rig_cache_path(true);
+    std::fs::create_dir(&heads).expect("exclusive frozen-head scratch after an ordinary network cache");
+    std::fs::remove_dir(heads).unwrap();
 }
 
 /// An instance kept for the whole process, never destroyed. Without it the loader unloads the NVIDIA
@@ -172,7 +194,7 @@ impl std::ops::DerefMut for Drained<'_> {
 
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
-    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
+    let cache = rig_cache_path(false);
     let open = OpenInfo {
         gipa: network_loader(g),
         instance: g.instance.handle(),
@@ -196,7 +218,7 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
 
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_cpp_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> cpp_golden::Network<'a> {
-    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
+    let cache = rig_cache_path(false);
     let open = OpenInfo {
         gipa: network_loader(g),
         instance: g.instance.handle(),
@@ -1792,7 +1814,7 @@ fn the_native_facade_matches_saved_heads_on_either_kernel_interface() {
     let _one = one_at_a_time();
     let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path");
     let heads = std::env::var_os("NEURAL_FORGE_NATIVE_HEADS").map(PathBuf::from).expect("explicit read-only frozen heads");
-    let cache = std::env::temp_dir().join(format!("neural-forge-native-rig-{}", std::process::id()));
+    let cache = rig_cache_path(true);
     std::fs::create_dir(&cache).expect("exclusive scratch cache");
     struct Cache(PathBuf);
     impl Drop for Cache {

@@ -412,8 +412,19 @@ mod lavapipe_tests {
             }
         }
     }
+    fn lavapipe_files(paths: &str) -> bool {
+        paths.split(':').all(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("lvp_icd") && n.ends_with(".json")))
+    }
+    #[test]
+    fn lavapipe_manifest_names_match_multiarch_and_ci_lists() {
+        assert!(lavapipe_files("/usr/share/vulkan/icd.d/lvp_icd.json"));
+        assert!(lavapipe_files("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.aarch64.json"));
+        for paths in ["", "/x/nouveau_icd.json", "/x/lvp_icd.json:/x/nvidia_icd.json"] {
+            assert!(!lavapipe_files(paths));
+        }
+    }
     fn fixture() -> Fixture {
-        assert!(std::env::var("VK_DRIVER_FILES").is_ok_and(|p| p.ends_with("/lvp_icd.json")), "this ignored test requires VK_DRIVER_FILES at lavapipe only");
+        assert!(std::env::var("VK_DRIVER_FILES").is_ok_and(|p| lavapipe_files(&p)), "this ignored test requires VK_DRIVER_FILES at lavapipe only");
         // SAFETY: loads the system Vulkan loader; the test's explicit ICD restricts enumeration.
         let entry = unsafe { ash::Entry::load() }.unwrap();
         let app = vk::ApplicationInfo::default().application_name(c"Neural Forge AMD resource test").api_version(vk::API_VERSION_1_3);
