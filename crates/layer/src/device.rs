@@ -1630,7 +1630,7 @@ unsafe fn relay_app_waits(
     let submit = vk::SubmitInfo::default().wait_semaphores(app_waits).wait_dst_stage_mask(&stages).signal_semaphores(std::slice::from_ref(&relay));
     // SAFETY: the batch references only live handles; `stages` and `app_waits` outlive
     // the call.
-    crate::note_vk(device.handle(), unsafe { device.queue_submit(queue, &[submit], vk::Fence::null()) }).ok()?;
+    crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], vk::Fence::null()) }).ok()?;
     Some(relay)
 }
 
@@ -4533,16 +4533,9 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
         if let Some(result) = self.gpu2_present(queue, present_info) {
             return LayerResult::Handled(result);
         }
-        // A present on the queue the network shares: forwarded under its lock with nothing of the layer's (its work
-        // here would wait on the network, which waits on the lock). Never seen: games present on their graphics queue.
-        if let Some(_shared) = crate::shared_queue::guard_if(self.shared_queue, queue) {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::log!("[layer] the application presents on the queue the network shares: those presents go out untouched");
-            }
-            // SAFETY: the application's own arguments, forwarded unchanged to the next layer, under the queue's lock.
-            return LayerResult::Handled(unsafe { next_present(queue, present_info) }.result());
-        }
+        // Only the individual queue calls take the shared lock. The post server must be able to
+        // submit while capture::run waits for its answer on this thread.
+        let _present_queue = crate::shared_queue::PresentScope::enter(self.shared_queue);
         // Set by `capture::run` only when `composition::gpu::GpuCompose::present_temporal_delta_async`
         // wrote this frame's composited result asynchronously -- see that function's
         // own doc comment. When `Some`, the real present call below *must* wait on it,
@@ -4792,6 +4785,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     break;
                 }
                 let Some(queue_family) = self.queue_family(queue) else {
+                    state.shm.set_layer_reason("Finished frame unavailable: presenting queue family is unknown");
                     // We've never seen this queue via a hooked `vkGetDeviceQueue`/
                     // `vkGetDeviceQueue2` call (e.g. an app using `VK_KHR_synchronization2`
                     // queue submission paths this layer doesn't intercept) -- no family
@@ -5056,6 +5050,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     match unsafe { relay_app_waits(&self.device, queue, relay_semaphores, image, app_waits) } {
                         Some(relay) => relay_semaphore = Some(relay),
                         None => {
+                            shm.set_layer_reason("Finished frame unavailable: could not synchronize the application's present waits");
                             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                                 crate::log!(
@@ -5264,7 +5259,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     let fenced = vk::PresentInfoKHR { p_next: std::ptr::from_ref(&fences.info).cast(), ..modified_info };
                     // SAFETY: as below; `fences` outlives the call, and the device has
                     // `swapchainMaintenance1` enabled (`State::present_fences`).
-                    let result = unsafe { next_present(queue, &fenced) };
+                    let result = unsafe {
+                        let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                        next_present(queue, &fenced)
+                    };
                     let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let ticket = if crate::present_sync::present_fence_signals(result, crate::present_sync::gamescope_wsi()) {
                         state.present_tickets.submitted(fence)
@@ -5283,7 +5281,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     // SAFETY: `modified_info` is valid for the duration of this call --
                     // `combined` (which it borrows from) outlives it; `next_present` was
                     // resolved from the next layer/driver's own proc-addr table.
-                    unsafe { next_present(queue, &modified_info) }
+                    unsafe {
+                        let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                        next_present(queue, &modified_info)
+                    }
                 }
             }
         } else {
@@ -5299,7 +5300,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             // SAFETY: `present_info` is valid for the duration of this call;
             // `next_present` was resolved from the next layer/driver's own
             // proc-addr table.
-            unsafe { next_present(queue, present_info) }
+            unsafe {
+                let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                next_present(queue, present_info)
+            }
         };
         LayerResult::Handled(result.result())
     }
@@ -6113,3 +6117,6 @@ mod submit_order_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shared_present_tests;

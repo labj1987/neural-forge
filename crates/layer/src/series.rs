@@ -846,7 +846,7 @@ unsafe fn submit_copy(device: &ash::Device, queue: vk::Queue, r: &Readback, imag
         let stage = [vk::PipelineStageFlags::TRANSFER];
         let waits: Vec<vk::Semaphore> = wait.into_iter().collect();
         let submit = vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stage[..waits.len()]).command_buffers(std::slice::from_ref(&r.cmd));
-        device.queue_submit(queue, &[submit], r.fence).is_ok()
+        crate::shared_queue::submit(device, queue, &[submit], r.fence).is_ok()
     }
 }
 
@@ -881,7 +881,7 @@ unsafe fn signal_after_submitted(device: &ash::Device, queue: vk::Queue) -> Opti
     unsafe {
         let semaphore = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).ok()?;
         let submit = vk::SubmitInfo::default().signal_semaphores(std::slice::from_ref(&semaphore));
-        if crate::note_vk(device.handle(), device.queue_submit(queue, &[submit], vk::Fence::null())).is_err() {
+        if crate::note_vk(device.handle(), crate::shared_queue::submit(device, queue, &[submit], vk::Fence::null())).is_err() {
             device.destroy_semaphore(semaphore, None);
             return None;
         }

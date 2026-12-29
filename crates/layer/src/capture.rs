@@ -4030,7 +4030,7 @@ fn submit_pipeline_capture(
     // `poll_pipeline_capture` call picks up the result once this fence actually
     // signals, exactly like `vkQueuePresentKHR` itself never waits on the work it
     // submits either.
-    if crate::note_vk(device.handle(), unsafe { device.queue_submit(queue, &[submit], slot.buf.fence) }).is_err() {
+    if crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], slot.buf.fence) }).is_err() {
         return false;
     }
     slot.pending = Some((width, height, proxy_format, model_dims.map(|(_, _, w, h)| (w, h)), std::time::Instant::now()));
@@ -4379,7 +4379,7 @@ fn submit_direct_capture(
     }
     // SAFETY: `direct.buf.cmd` was just recorded and ended above. Deliberately not
     // waited on -- same reasoning as `submit_pipeline_capture`.
-    if crate::note_vk(device.handle(), unsafe { device.queue_submit(queue, &[submit], direct.buf.fence) }).is_err() {
+    if crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], direct.buf.fence) }).is_err() {
         if prior.is_some() {
             direct.buf.resident.as_ref().unwrap().signalled();
         }
@@ -4600,6 +4600,9 @@ pub(crate) unsafe fn import_host_buffer(
 
     Some((buffer, memory))
 }
+
+#[cfg(test)]
+pub(crate) use tests::{read_back_present_src, upload_present_src};
 
 #[cfg(test)]
 mod tests {
@@ -5400,7 +5403,7 @@ mod tests {
     }
     /// Copies `bytes` into `image` (any layout, contents discarded) and leaves it `PRESENT_SRC_KHR`.
     #[allow(clippy::too_many_arguments)]
-    fn upload_present_src(
+    pub(crate) fn upload_present_src(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         queue: vk::Queue,
@@ -5759,7 +5762,7 @@ mod tests {
     }
 
     /// Reads a `PRESENT_SRC_KHR` image back (leaving it `PRESENT_SRC_KHR`).
-    fn read_back_present_src(
+    pub(crate) fn read_back_present_src(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         queue: vk::Queue,

@@ -8,7 +8,8 @@ runs on the finished frame without history; full-resolution frames stay on the
 GPU. Reduced resolution, frame hold and pipelined mode are slower on AMD.
 Status reports GPU and CPU time separately and shows initial network preparation
 progress. Private installs leave other installs' Proton copies untouched and
-explain skipped copies.
+explain skipped copies. Games that present on the only queue available to the
+network now receive edited frames on NVK and AMD too.
 
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that

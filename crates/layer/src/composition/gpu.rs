@@ -647,7 +647,7 @@ impl ComposeSlot {
     /// Submits `submit` with the slot's fence (after [`Self::reset`]).
     fn submit(&mut self, device: &ash::Device, queue: vk::Queue, submit: vk::SubmitInfo) -> bool {
         // SAFETY: the caller recorded and ended the buffers `submit` names; the fence is reset.
-        let ok = crate::note_vk(device.handle(), unsafe { device.queue_submit(queue, &[submit], self.fence) }).is_ok();
+        let ok = crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], self.fence) }).is_ok();
         self.armed = ok;
         ok
     }
@@ -2313,7 +2313,8 @@ impl GpuCompose {
             submit = submit.signal_semaphores(std::slice::from_ref(sem));
         }
         // SAFETY: the fence was waited and is reset here; the caller holds the queue (the present's).
-        let submitted = unsafe { device.reset_fences(&[d.fence[parity]]).and_then(|()| device.queue_submit(queue, &[submit], d.fence[parity])) };
+        let submitted =
+            unsafe { device.reset_fences(&[d.fence[parity]]).and_then(|()| crate::shared_queue::submit(device, queue, &[submit], d.fence[parity])) };
         if crate::note_vk(device.handle(), submitted).is_err() {
             return None;
         }
@@ -2396,7 +2397,7 @@ impl GpuCompose {
         }
         let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd)).signal_semaphores(std::slice::from_ref(&semaphore));
         // SAFETY: the fence was waited and is reset here; the caller holds the queue.
-        let submitted = unsafe { device.reset_fences(&[d.fence[2]]).and_then(|()| device.queue_submit(queue, &[submit], d.fence[2])) };
+        let submitted = unsafe { device.reset_fences(&[d.fence[2]]).and_then(|()| crate::shared_queue::submit(device, queue, &[submit], d.fence[2])) };
         if crate::note_vk(device.handle(), submitted).is_err() {
             return None;
         }
@@ -2662,7 +2663,8 @@ impl GpuCompose {
             submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
         }
         // SAFETY: the fence was waited and is reset here; the caller holds the queue (the present's).
-        let submitted = unsafe { device.reset_fences(&[p.fence[parity]]).and_then(|()| device.queue_submit(queue, &[submit], p.fence[parity])) };
+        let submitted =
+            unsafe { device.reset_fences(&[p.fence[parity]]).and_then(|()| crate::shared_queue::submit(device, queue, &[submit], p.fence[parity])) };
         if crate::note_vk(device.handle(), submitted).is_err() {
             if let Some(semaphore) = gate {
                 // SAFETY: the submission that was to wait on it failed.

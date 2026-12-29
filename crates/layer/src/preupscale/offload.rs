@@ -1181,7 +1181,7 @@ impl Standin {
         }
         let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.cmd));
         // SAFETY: the fence is idle; the queue is this thread's alone.
-        let submitted = unsafe { device.reset_fences(&[self.fence]).and_then(|()| device.queue_submit(queue, &[submit], self.fence)) };
+        let submitted = unsafe { device.reset_fences(&[self.fence]).and_then(|()| crate::shared_queue::submit(device, queue, &[submit], self.fence)) };
         if crate::note_vk(device.handle(), submitted).is_err() {
             return None;
         }

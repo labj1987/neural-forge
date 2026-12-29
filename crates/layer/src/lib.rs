@@ -708,12 +708,12 @@ fn shared_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Device
     })
 }
 
-/// NVX may expose only a combined family. CUDA retains its dedicated-family
-/// policy; imported kernels can use spare combined queues, or the existing
+/// NVX and AMD may expose only a combined family. CUDA retains its dedicated-family
+/// policy; these backends can use spare combined queues, or the existing
 /// externally synchronized shared queue when the application requested them all.
-fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], binary: bool) -> Option<ExtraQueues<'a>> {
+fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], allow_combined: bool) -> Option<ExtraQueues<'a>> {
     extra_queues(families, infos, 2).or_else(|| shared_queues(families, infos)).or_else(|| {
-        if !binary {
+        if !allow_combined {
             return None;
         }
         extra_queues_in(families, infos, 2, true).or_else(|| {
@@ -1098,7 +1098,7 @@ impl NeuralForgeInstanceHooks {
                 let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
                 let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
                 if let Some(ExtraQueues { app_family: frame_family, family, index, post_index, shared, infos: queues, .. }) =
-                    extra_queues(&families, app_queues, 2)
+                    network_queues(&families, app_queues, true)
                 {
                     let mut with = *info;
                     with.queue_create_info_count = queues.len() as u32;
@@ -1134,7 +1134,7 @@ impl NeuralForgeInstanceHooks {
                         }
                     }
                 } else {
-                    note_native_unavailable("AMD finished frames require two spare compute queues");
+                    note_native_unavailable("AMD finished frames require a compute queue to reserve or share (queue sharing may be disabled)");
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -2007,10 +2007,10 @@ mod extra_queue_tests {
         vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
     const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
 
-    /// The first compute-only family is full (the application asks for all its queues): the next one with room
-    /// is taken, not none.
+    /// Binary import and AMD can reserve or share combined queues, including a single
+    /// presenting queue. The CUDA backend keeps its dedicated-compute policy.
     #[test]
-    fn binary_import_can_use_a_combined_family_without_changing_cuda_policy() {
+    fn compute_backends_can_use_a_combined_family_without_changing_cuda_policy() {
         let priorities = [1.0];
         let app = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&priorities)];
         let families = [family(GRAPHICS, 3)];

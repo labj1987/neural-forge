@@ -76,6 +76,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   run no compiler and fetch nothing. `check-pins` covers the compiler URL, SHA and
   cache version together. Preserve GPL-3.0-or-later for PengVIn import/setup code
   (`crates/network/LICENSE-GPL`, `NOTICE-PENGVIN`) alongside the numerical MIT code.
+  A shared presenting queue runs the normal finished-frame path: lock each queue call, never the
+  whole present or its answer/fence waits. AMD uses the same reserve-or-share queue selection.
   Physical features and successful create inputs decide admission, not a driver name.
   See `.tracker/NVK-CAPABILITIES.md` for the stock/patched-driver distinction and
   the current report for actual hardware proof. No older NVIDIA or AMD card path

@@ -1,11 +1,10 @@
 //! A queue of the application's that the layer's network shares (#49: Red Dead Redemption 2 asks for every queue of
 //! NVIDIA's compute-only family, so none is left for the network's loading and the after-the-upscaler frames, and the
-//! model ran nowhere in that game). The graphics family stays out of the question (`ExtraQueues` in `lib.rs`: the
-//! layer's work on queues of the game's graphics family faulted the GPU), so the network takes one of the
-//! application's compute-only queues and both sides synchronize on it, as Vulkan requires of a `VkQueue` used from
+//! model ran nowhere in that game). CUDA keeps a compute-only queue; binary import and AMD can also share a
+//! combined graphics/compute queue, including the presenting queue. Both sides synchronize on it, as Vulkan requires of a `VkQueue` used from
 //! more than one thread (`vkQueueSubmit`, `vkQueueSubmit2`, `vkQueueWaitIdle`, `vkQueueBindSparse`,
 //! `vkQueuePresentKHR` and the queue debug labels): the application's calls through the layer's hooks, the network's
-//! own submits (`native_post`, and the C++ side through [`c_lock`]) each hold [`SharedQueue`]'s lock for the call
+//! own submits (`native_post`, and the network owner through [`c_lock`]) each hold [`SharedQueue`]'s lock for the call
 //! only, never while waiting on a fence. The lock is re-entrant per thread: a hook that submits the layer's own work on
 //! the same queue in the application's call does not wait on itself.
 //!
@@ -34,7 +33,7 @@ impl std::fmt::Debug for SharedQueue {
 
 impl SharedQueue {
     /// A device's shared queue lives as long as the process (a game creates a handful of devices; each keeps a few
-    /// dozen bytes), so the hooks, the network's owner and its C++ side can hold it without counting.
+    /// dozen bytes), so the hooks and the network owner can hold it without counting.
     pub(crate) fn new(family: u32, index: u32) -> &'static Self {
         Box::leak(Box::new(Self { family, index, state: Mutex::new((None, 0)), freed: Condvar::new() }))
     }
@@ -91,7 +90,42 @@ pub(crate) fn guard_if(shared: Option<(vk::Queue, &'static SharedQueue)>, queue:
     shared.filter(|(q, _)| *q == queue).map(|(_, s)| s.guard())
 }
 
-/// The network's C++ side's lock callback (`NfNativeOpen::queue_lock`): `lock` 1 takes, 0 lets go.
+// The present path passes an ash device down through capture, composition, sharpening and
+// readback. Carry just its queue synchronization context on that thread, never a held lock.
+// Worker threads keep using their explicit SharedQueue guards. A spare queue needs no lock.
+thread_local! {
+    static PRESENT_QUEUE: std::cell::Cell<Option<(vk::Queue, &'static SharedQueue)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Queue context for one present, restored on every return and on unwind. Thread-bound.
+pub(crate) struct PresentScope {
+    previous: Option<(vk::Queue, &'static SharedQueue)>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PresentScope {
+    pub(crate) fn enter(shared: Option<(vk::Queue, &'static SharedQueue)>) -> Self {
+        Self { previous: PRESENT_QUEUE.replace(shared), _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for PresentScope {
+    fn drop(&mut self) {
+        PRESENT_QUEUE.set(self.previous);
+    }
+}
+
+/// Submit from the present path. Release the queue before any fence or server wait.
+///
+/// # Safety
+/// The same device, command buffer, semaphore and fence requirements as vkQueueSubmit.
+pub(crate) unsafe fn submit(device: &ash::Device, queue: vk::Queue, submits: &[vk::SubmitInfo<'_>], fence: vk::Fence) -> ash::prelude::VkResult<()> {
+    let _shared = guard_if(PRESENT_QUEUE.get(), queue);
+    // SAFETY: the caller's contract; the queue is externally synchronized.
+    unsafe { device.queue_submit(queue, submits, fence) }
+}
+
+/// The network owner's lock callback (`NfNativeOpen::queue_lock`): `lock` 1 takes, 0 lets go.
 ///
 /// # Safety
 /// `user` is [`SharedQueue::as_user`]'s.
@@ -194,5 +228,55 @@ mod tests {
         assert!(guard_if(Some(shared), vk::Queue::from_raw(0x70)).is_some());
         assert!(guard_if(Some(shared), vk::Queue::from_raw(0x71)).is_none());
         assert!(guard_if(None, vk::Queue::from_raw(0x70)).is_none());
+    }
+
+    /// Paired measurement of the only added work on the spare-queue route. No
+    /// timing assertion: run separately in release mode and retain the result.
+    #[test]
+    #[ignore = "paired submission timing; run separately in release mode on lavapipe"]
+    fn spare_queue_submission_cost() {
+        let Some((_entry, instance, _physical, device, queue, _family)) = crate::composition::gpu::test_device() else { return };
+        let _context = PresentScope::enter(None);
+        let measure = |wrapped: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..16_384 {
+                // SAFETY: one thread uses this live queue; no command buffers or synchronization objects.
+                unsafe {
+                    if wrapped {
+                        submit(&device, queue, &[], vk::Fence::null())
+                    } else {
+                        device.queue_submit(queue, &[], vk::Fence::null())
+                    }
+                }
+                .unwrap();
+            }
+            let ns = start.elapsed().as_nanos() as f64 / 16_384.0;
+            // SAFETY: the same exclusively used queue; drain outside the timed region.
+            unsafe { device.queue_wait_idle(queue) }.unwrap();
+            ns
+        };
+        measure(false);
+        measure(true);
+        let mut ratios = Vec::new();
+        println!("pair\tprevious_ns\tcurrent_ns\tchange_percent");
+        for pair in 0..31 {
+            let (before, after) = if pair % 2 == 0 {
+                let before = measure(false);
+                (before, measure(true))
+            } else {
+                let after = measure(true);
+                (measure(false), after)
+            };
+            let ratio = (after / before - 1.0) * 100.0;
+            ratios.push(ratio);
+            println!("{pair}\t{before:.2}\t{after:.2}\t{ratio:.3}");
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!("median_change_percent\t{:.3}", ratios[ratios.len() / 2]);
+        // SAFETY: no GPU work or child objects remain.
+        unsafe {
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
     }
 }

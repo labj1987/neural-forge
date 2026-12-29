@@ -544,7 +544,7 @@ impl Sharpen {
         // SAFETY: the fence is signalled (waited above, or never submitted), the buffer recorded; `queue` per contract.
         unsafe {
             crate::note_vk(device.handle(), device.reset_fences(&[slot.fence])).ok()?;
-            if crate::note_vk(device.handle(), device.queue_submit(queue, &[submit], slot.fence)).is_err() {
+            if crate::note_vk(device.handle(), crate::shared_queue::submit(device, queue, &[submit], slot.fence)).is_err() {
                 // Nothing was submitted: the slot is free (its fence, unsignalled now, is reset again before its
                 // next submit and never waited for until then).
                 return None;
