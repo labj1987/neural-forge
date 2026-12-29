@@ -20,6 +20,8 @@ pub struct Bindings {
     pub scalars: Vec<(&'static str, Scalar)>,
 }
 struct Builder<'a> {
+    fused_c256: bool,
+    ptx_mlp: bool,
     schedule: &'a [Launch],
     aux: &'a BTreeMap<String, Auxiliary>,
     bindings: Vec<Bindings>,
@@ -87,10 +89,14 @@ impl Builder<'_> {
     }
     fn mlp(&mut self, block: u32, c: u32, l: &FusedLayout, split: bool) {
         let (w1, w2) = if split {
-            (
-                fp8(block, 0, 262144, 512, 256, 64, false),
-                Resource::Weight { key: super::layout::fp8_key(block, 0, 393216, 2048, 64, 256, false, false), offset: 0 },
-            )
+            if self.ptx_mlp {
+                (fp8(block, 0, 262144, 512, 256, 64, true), fp8(block, 0, 393216, 2048, 64, 256, false))
+            } else {
+                (
+                    fp8(block, 0, 262144, 512, 256, 64, false),
+                    Resource::Weight { key: super::layout::fp8_key(block, 0, 393216, 2048, 64, 256, false, false), offset: 0 },
+                )
+            }
         } else {
             (fp8(block, 0, l.expand, c / 32 * c, 128, c, true), fp8(block, 0, l.contract, c / 32 * 128, 32, 128, false))
         };
@@ -113,7 +119,7 @@ impl Builder<'_> {
             self.block32(block, l, false, false);
             return;
         }
-        if c <= 256 {
+        if c <= 128 || (c == 256 && self.fused_c256) {
             assert!(matches!(self.schedule[self.bindings.len()].arguments, Arguments::ExpertFfn(_)));
             let mut b = Bindings {
                 addresses: vec![
@@ -165,7 +171,7 @@ impl Builder<'_> {
 
 pub fn plan(g: &Geometry, blocks: u32, schedule: &[Launch], aux: &BTreeMap<String, Auxiliary>) -> Result<Vec<Bindings>, String> {
     let t = Topology::new(blocks)?;
-    let mut b = Builder { schedule, aux, bindings: Vec::new(), pending: None };
+    let mut b = Builder { ptx_mlp: g.ptx_mlp, fused_c256: g.fused_c256, schedule, aux, bindings: Vec::new(), pending: None };
     b.block32(0, &FusedLayout::pre(), true, false);
     for block in 1..=t.enc32_last {
         b.block32(block, &FusedLayout::standard(32)?, false, false);

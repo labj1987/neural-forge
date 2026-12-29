@@ -126,7 +126,6 @@ impl ModelScratch {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn build_model_scratch(
     device: &ash::Device,
     instance: &ash::Instance,
@@ -275,11 +274,7 @@ fn build_model_scratch(
     }
     // SAFETY: `buffer_memory` is `HOST_VISIBLE` (`pick_readback_memory_type`'s own
     // contract); mapping the whole allocation is always in bounds.
-    let mapped = if readback {
-        unsafe { device.map_memory(buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-    } else {
-        Ok(std::ptr::null_mut())
-    };
+    let mapped = if readback { unsafe { device.map_memory(buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } } else { Ok(std::ptr::null_mut()) };
     let Ok(ptr) = mapped else {
         // SAFETY: same reasoning as the bind-failure branch above.
         unsafe {
@@ -2747,11 +2742,8 @@ pub unsafe fn run(
     let answer_import = if use_direct {
         shm.answer_region(Slot::Primary).and_then(|(ptr, capacity)| {
             let alignment = exchange_alignment(device, instance, physical_device)?;
-            let bytes = if crate::resident_frame::active(device.handle()) {
-                u64::from(model_width) * u64::from(model_height) * bytes_per_pixel
-            } else {
-                frame_bytes
-            };
+            let bytes =
+                if crate::resident_frame::active(device.handle()) { u64::from(model_width) * u64::from(model_height) * bytes_per_pixel } else { frame_bytes };
             let bytes = bytes.div_ceil(alignment) * alignment;
             ((ptr as u64).is_multiple_of(alignment) && bytes <= capacity as u64).then_some((ptr, bytes))
         })
@@ -3671,10 +3663,15 @@ fn record_capture_commands(
         // the host path. The model and compose never read the remaining bytes.
         unsafe {
             device.cmd_pipeline_barrier(
-                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)], &[], &[],
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)],
+                &[],
+                &[],
             );
             let copy = [vk::BufferCopy::default().size(u64::from(w) * u64::from(h) * 4)];
             device.cmd_copy_buffer(cmd, scratch_buffer, buffer, &copy);
@@ -3682,10 +3679,13 @@ fn record_capture_commands(
                 device.cmd_copy_buffer(cmd, scratch_buffer, target, &copy);
             }
             device.cmd_pipeline_barrier(
-                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ)], &[], &[],
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ)],
+                &[],
+                &[],
             );
         }
     }
@@ -5004,7 +5004,8 @@ mod tests {
             width,
             height,
             neural_forge_protocol::enums::proxy_format::RGBA8,
-            None
+            None,
+            crate::composition::encode_pass::EncodePush { white_point: 1.0, bgr_order: 0, reversible_mode: 0 },
         ));
         // A real wait (not `poll_direct_capture`'s own non-blocking check) is correct
         // here: this test cares whether the capture is *correct*, not whether `run`'s
@@ -5097,7 +5098,8 @@ mod tests {
                 width,
                 height,
                 neural_forge_protocol::enums::proxy_format::RGBA8,
-                target
+                target,
+                crate::composition::encode_pass::EncodePush { white_point: 1.0, bgr_order: 0, reversible_mode: 0 },
             ));
         } else {
             eprintln!("compose_and_direct_capture_are_rebuilt_for_another_queue_family: no VK_EXT_external_memory_host, the compose only");

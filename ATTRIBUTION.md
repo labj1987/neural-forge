@@ -20,6 +20,10 @@ The Rust model and network source in `crates/model`, `crates/network` and
 `33463871a163d6d53eb818ddc096ff6c3dc62b2e`. That port derives from this project's
 `0ac89023` and OpenDLSS-NR by maan (`9d08f41`). OpenDLSS-NR's MIT copyright,
 permission text and original notice remain with the graph and generators.
+The NVX limit selection and split-512 PTX layouts also follow the accepted
+PengVIn nrjoin round-5 sources (29 December 2026), retaining the same numerical
+MIT credit. `crates/network/UPSTREAM.md` records the adaptation and the report
+records its local source/driver identities.
 The Rust native tensor shaders (`gemm_mlp.comp`, `ops.comp` and their GLSL
 helpers) are copied unchanged from this project's OpenDLSS-NR tree. The native
 counter edges and status decoder follow its graph and kernel host code, with

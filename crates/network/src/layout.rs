@@ -182,11 +182,11 @@ impl Weights {
         self.fp8(block, 0, l.projection, c, c, c, true, false);
         self.prior(block, 0, l.relative, l.heads);
     }
-    fn split(&mut self, block: u32) {
+    fn split(&mut self, block: u32, ptx_mlp: bool) {
         self.fp8(block, 0, 0, 512, 512, 512, true, false);
         // The native GLSL MLP reads natural hidden columns and N-major W2.
-        self.fp8(block, 0, 262144, 512, 256, 64, true, false);
-        self.fp8(block, 0, 393216, 2048, 64, 256, false, false);
+        self.fp8(block, 0, 262144, 512, 256, 64, true, ptx_mlp);
+        self.fp8(block, 0, 393216, 2048, 64, 256, ptx_mlp, false);
         self.fp8(block, 1, 0, 512, 512, 512, true, false);
         self.fp8(block, 2, 0, 512, 1536, 512, true, false);
         self.prior(block, 2, 786432, 16);
@@ -197,6 +197,11 @@ impl Weights {
 /// Independently enumerate the same matrix requests as the shipped graph. The
 /// ordered runtime launch/activation graph is the next part of the port.
 pub fn weight_plan(blocks: u32) -> Result<Vec<(String, usize)>, String> {
+    weight_plan_for(blocks, false)
+}
+
+/// Match the consumer of split-512 weights: native GLSL or the reference PTX.
+pub fn weight_plan_for(blocks: u32, ptx_mlp: bool) -> Result<Vec<(String, usize)>, String> {
     let t = Topology::new(blocks)?;
     let mut weights = Weights::default();
     let pre = FusedLayout::pre();
@@ -214,7 +219,7 @@ pub fn weight_plan(blocks: u32) -> Result<Vec<(String, usize)>, String> {
         weights.fp8(*stage.end(), 0, layout.end, c, c * 2, c, true, false);
     }
     for block in t.enc512.clone() {
-        weights.split(block);
+        weights.split(block, ptx_mlp);
     }
     weights.fp8(*t.enc512.end(), 4, 0, 512, 1024, 512, true, false);
     for block in t.vit.clone() {
@@ -225,7 +230,7 @@ pub fn weight_plan(blocks: u32) -> Result<Vec<(String, usize)>, String> {
     }
     weights.fp8(t.dec512_transition, 0, 0, 1024, 512, 1024, true, false);
     for block in t.dec512.clone() {
-        weights.split(block);
+        weights.split(block, ptx_mlp);
     }
     for (stage, c) in t.decoder.iter().zip([256, 128, 64, 32]) {
         for block in stage.clone() {
@@ -275,4 +280,35 @@ pub(super) fn fp8_key(block: u32, layer: u32, offset: u32, k: u32, n: u32, batch
         }
     }
     key
+}
+
+#[cfg(test)]
+mod split_layout_tests {
+    use super::*;
+    #[test]
+    fn split_ptx_and_glsl_layouts_cover_identical_source_weights() {
+        for blocks in [31, 71] {
+            let native = weight_plan_for(blocks, false).unwrap();
+            let ptx = weight_plan_for(blocks, true).unwrap();
+            assert_eq!(native.len(), ptx.len());
+            assert_eq!(native.iter().map(|(_, bytes)| bytes).sum::<usize>(), ptx.iter().map(|(_, bytes)| bytes).sum::<usize>());
+            let topology = Topology::new(blocks).unwrap();
+            for block in topology.enc512.chain(topology.dec512) {
+                for (offset, k, n, batch, native_tile, ptx_permute) in [(262144, 512, 256, 64, true, true), (393216, 2048, 64, 256, false, false)] {
+                    let a = fp8_key(block, 0, offset, k, n, batch, native_tile, false);
+                    let b = fp8_key(block, 0, offset, k, n, batch, true, ptx_permute);
+                    assert_ne!(a, b);
+                    assert!(native.iter().any(|(key, _)| *key == a));
+                    assert!(ptx.iter().any(|(key, _)| *key == b));
+                    assert!(!native.iter().any(|(key, _)| *key == b));
+                    assert!(!ptx.iter().any(|(key, _)| *key == a));
+                    let mut am = vec![false; (offset + k * n) as usize];
+                    let mut bm = am.clone();
+                    crate::weight_transform::mark_source(&a, &mut am).unwrap();
+                    crate::weight_transform::mark_source(&b, &mut bm).unwrap();
+                    assert_eq!(am, bm);
+                }
+            }
+        }
+    }
 }

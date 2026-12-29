@@ -41,3 +41,7 @@ PengVIn's GPL-3.0-or-later NVX kernel-import and setup integration is adapted
 from commit 33463871a163d6d53eb818ddc096ff6c3dc62b2e. See
 crates/network/NOTICE-PENGVIN and LICENSE-GPL. The covered parts retain those
 terms; the combined application is AGPL-3.0-or-later (GPLv3 section 13).
+
+NVX shared-memory/workgroup route selection and split-512 PTX weight layouts
+follow PengVIn nrjoin round 5 (29 December 2026), preserving the numerical
+OpenDLSS-NR MIT notices above. No new third-party dependency was introduced.

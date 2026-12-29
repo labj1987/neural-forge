@@ -637,12 +637,16 @@ struct ExtraQueues<'a> {
 }
 
 fn extra_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], n: u32) -> Option<ExtraQueues<'a>> {
+    extra_queues_in(families, infos, n, false)
+}
+
+fn extra_queues_in<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], n: u32, graphics: bool) -> Option<ExtraQueues<'a>> {
     let app_family = infos
         .iter()
         .find(|q| families.get(q.queue_family_index as usize).is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)))?
         .queue_family_index;
     for (family, props) in families.iter().enumerate() {
-        if !props.queue_flags.contains(vk::QueueFlags::COMPUTE) || props.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+        if !props.queue_flags.contains(vk::QueueFlags::COMPUTE) || (!graphics && props.queue_flags.contains(vk::QueueFlags::GRAPHICS)) {
             continue;
         }
         let family = family as u32;
@@ -701,6 +705,43 @@ fn shared_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Device
         shared: Some(shared_queue::SharedQueue::new(family, index)),
         infos: infos.to_vec(),
         _priorities: Vec::new(),
+    })
+}
+
+/// NVX may expose only a combined family. CUDA retains its dedicated-family
+/// policy; imported kernels can use spare combined queues, or the existing
+/// externally synchronized shared queue when the application requested them all.
+fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], binary: bool) -> Option<ExtraQueues<'a>> {
+    extra_queues(families, infos, 2).or_else(|| shared_queues(families, infos)).or_else(|| {
+        if !binary {
+            return None;
+        }
+        extra_queues_in(families, infos, 2, true).or_else(|| {
+            if !shared_queue::allowed() {
+                return None;
+            }
+            let app_family = infos
+                .iter()
+                .find(|q| {
+                    q.flags.is_empty()
+                        && q.queue_count > 0
+                        && families
+                            .get(q.queue_family_index as usize)
+                            .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                })?
+                .queue_family_index;
+            let q = infos.iter().find(|q| q.queue_family_index == app_family)?;
+            let index = q.queue_count - 1;
+            Some(ExtraQueues {
+                app_family,
+                family: app_family,
+                index,
+                post_index: index,
+                shared: Some(shared_queue::SharedQueue::new(app_family, index)),
+                infos: infos.to_vec(),
+                _priorities: Vec::new(),
+            })
+        })
     })
 }
 
@@ -1100,7 +1141,16 @@ impl NeuralForgeInstanceHooks {
             if native {
                 let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
                 // Two more: the network's loading, and the after-the-upscaler path's frames.
-                match extra_queues(&families, app_queues, 2).or_else(|| shared_queues(&families, app_queues)) {
+                // SAFETY: the next loader and physical device belong to this live instance.
+                let launch = unsafe { neural_forge_native::device_launch(gipa, instance.instance.handle(), instance.api_version, physical_device) };
+                let queues = launch.as_ref().ok().and_then(|kind| network_queues(&families, app_queues, *kind == neural_forge_native::LaunchKind::Binary));
+                match queues {
+                    None if launch.is_err() => {
+                        let why = launch.unwrap_err();
+                        *no_offload.borrow_mut() = why.clone();
+                        note_native_unavailable(&why);
+                        log!("[native] the device cannot run the network: {why}; native backend off on this device");
+                    }
                     None => {
                         *no_offload.borrow_mut() = "the game's device has no compute queue to spare for the network".into();
                         log!(
@@ -1959,6 +2009,22 @@ mod extra_queue_tests {
 
     /// The first compute-only family is full (the application asks for all its queues): the next one with room
     /// is taken, not none.
+    #[test]
+    fn binary_import_can_use_a_combined_family_without_changing_cuda_policy() {
+        let priorities = [1.0];
+        let app = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&priorities)];
+        let families = [family(GRAPHICS, 3)];
+        assert!(network_queues(&families, &app, false).is_none());
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (0, 1, 2));
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 1)];
+        let shared = network_queues(&families, &app, true).unwrap();
+        assert_eq!((shared.family, shared.index, shared.post_index), (0, 0, 0));
+        assert!(shared.shared.is_some());
+        assert_eq!(shared.infos[0].queue_count, 1);
+    }
+
     #[test]
     fn a_full_compute_family_is_passed_over_for_one_with_room() {
         let families = [family(GRAPHICS, 16), family(COMPUTE, 2), family(vk::QueueFlags::TRANSFER, 2), family(COMPUTE, 8)];

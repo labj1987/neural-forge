@@ -26,8 +26,8 @@ NVIDIA's own runtime. Read [Legal](#legal) before you use it.
 - An NVIDIA RTX 40-series or newer GPU with a Vulkan driver that offers `VK_NV_cuda_kernel_launch`,
   `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8` (tested with
   615.71.09, 615.78.08 and 620.70.06), or AMD RDNA 4 with RADV for the finished-frame
-  path. AMD card/game validation is pending; [the development report](.tracker/NFRUST-REPORT.md) records it.
-  The NVX binary-import route is connected for Blackwell; its NVK equality proof is pending.
+  path. Blackwell also supports NVK when the driver offers `VK_NVX_binary_import`;
+  stock NVK does not advertise it by default. See the [driver and validation notes](.tracker/NFRUST-REPORT.md).
   Other devices remain inactive.
 - Steam with Proton 10 or newer (GE-Proton10+, Proton-CachyOS, Valve's Proton 10/11 or Proton Experimental:
   the Neural Forge Proton is made from it), and 64-bit games. Native Linux games run without Proton. Flatpak Steam cannot

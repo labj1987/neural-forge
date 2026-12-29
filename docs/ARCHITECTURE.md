@@ -18,7 +18,7 @@ flowchart LR
     subgraph game["Game process (Linux; Proton + vkd3d-proton for DX12 games)"]
         app["Game / vkd3d-proton / DXVK-NVAPI"]
         layer["Vulkan implicit layer<br/>libneural_forge_layer.so<br/>VK_LAYER_neuralforge_neural<br/>+ the network (crates/native)"]
-        app --> layer --> driver["NVIDIA Vulkan driver"]
+        app --> layer --> driver["Vulkan driver: NVIDIA, NVK or RADV"]
     end
     model[("~/.local/share/neural-forge/model/full, model/small<br/>(extracted once from nvngx_dlssnr.dll)")]
     shm[("/tmp/neural-forge-$UID/shm.bin<br/>header + 4 frame regions")]

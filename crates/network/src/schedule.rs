@@ -6,6 +6,8 @@ use super::launch_args::*;
 use super::layout::{FusedLayout, Topology};
 
 struct Schedule {
+    fused_c256: bool,
+    max_shared_bytes: u32,
     sm: u32,
     phases: [usize; 7],
     launches: Vec<Launch>,
@@ -42,7 +44,7 @@ impl Schedule {
                 counter: 0,
                 error: 0,
             }
-            .launches(self.sm)?,
+            .launches_with_limit(self.sm, self.max_shared_bytes)?,
         );
         Ok(())
     }
@@ -133,7 +135,7 @@ impl Schedule {
         let rows = size[0] * size[1];
         // Match the native backend's fused C256 launch while comparing every
         // launch boundary; only C64/C128 defer the preceding projection.
-        if c <= 256 {
+        if c <= 128 || (c == 256 && self.fused_c256) {
             self.launches.push(
                 ExpertFfnCall {
                     input: 0,
@@ -194,7 +196,7 @@ impl Schedule {
 pub fn launches(geometry: &Geometry, blocks: u32, sm_count: u32) -> Result<Vec<Launch>, String> {
     let t = Topology::new(blocks)?;
     let g = geometry;
-    let mut s = Schedule { sm: sm_count, phases: [0; 7], launches: Vec::new() };
+    let mut s = Schedule { fused_c256: g.fused_c256, max_shared_bytes: g.max_shared_bytes, sm: sm_count, phases: [0; 7], launches: Vec::new() };
     s.block32(g.full, 6, true, Some(g.levels[0]), false, false, 0)?;
     for block in 1..=t.enc32_last {
         s.block32(g.levels[0], 0, false, (block == t.enc32_last).then_some(g.levels[1]), false, false, 0)?;

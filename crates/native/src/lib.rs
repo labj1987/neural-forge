@@ -6,7 +6,8 @@ use neural_forge_network::{device::Context, profiler::Profile, runtime::Runtime}
 use std::{ffi::c_void, path::Path, sync::Arc};
 
 pub use neural_forge_network::{
-    device::InitDispatchable, device::QueueLock, device_contract::device_extend, device_contract::device_supported, device_contract::DeviceExtension, ModelFile,
+    device::InitDispatchable, device::QueueLock, device_contract::device_extend, device_contract::device_launch, device_contract::device_supported,
+    device_contract::DeviceExtension, launch::Kind as LaunchKind, ModelFile,
 };
 
 /// Independent inline holds retain immutable descriptors on their graph.

@@ -74,6 +74,7 @@ struct Split {
     attended: Id,
 }
 struct Builder<'a> {
+    fused_c256: bool,
     plan: Plan,
     schedule: &'a [super::launch_args::Launch],
     pending: Option<(Id, Id)>,
@@ -180,7 +181,7 @@ impl Builder<'_> {
     }
     fn fused(&mut self, t: Temps, state: Id, output: Id, block: u32, raw: Option<Id>, defer: bool) {
         let publication = if block & 1 != 0 { t.alternate.unwrap_or(t.quantized) } else { t.quantized };
-        if self.plan.tensors[state.0].channels <= 256 {
+        if self.plan.tensors[state.0].channels <= 128 || (self.plan.tensors[state.0].channels == 256 && self.fused_c256) {
             assert!(matches!(self.schedule[self.plan.launches.len()].arguments, Arguments::ExpertFfn(_)));
             let mut fields = vec![("pA", state), ("pOut", publication), ("pStateOut", state)];
             let mut uses = vec![state, publication];
@@ -227,6 +228,7 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32) -> Result<Plan, String> {
     let topology = Topology::new(blocks)?;
     let schedule = super::schedule::launches(g, blocks, sm)?;
     let mut b = Builder {
+        fused_c256: g.fused_c256,
         plan: Plan { tensors: Vec::new(), launches: Vec::new(), input: Id(0), head: Id(0), captures: Vec::new() },
         schedule: &schedule,
         pending: None,

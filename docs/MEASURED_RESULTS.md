@@ -7,6 +7,18 @@ kept at the end, marked as such, and are not comparable with the 4K ones. How th
 [RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md); the dated record of every test:
 [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md).
 
+## AMD finished frame at 1440p
+
+The maintainer's 2026-12-29 repeat in a real Serious Sam Fusion level, native
+Vulkan under headless gamescope, R9700 with RADV, 2560×1440 and the full network:
+65.2 fps, 13.6 ms network GPU time and 0.6 ms worker CPU time. The card was 96%
+busy at 202 W; the picture and F11 off/on were checked, with no card fault.
+This measures the full-resolution device-local transport. Reduced resolution,
+frame hold and explicit pipelined mode use host transport and are slower on AMD.
+The first pipeline build can take about a minute and reports progress in Status.
+The exact build identity and the maintainer's evidence are recorded in
+[the migration report](../.tracker/NFRUST-REPORT.md).
+
 ## GTA V Enhanced at 4K, before the upscaler
 
 GTA V Enhanced's built-in benchmark on the test machine: RTX 5070 (12 GB), 3840x2160, DLSS Balanced (DLSS's

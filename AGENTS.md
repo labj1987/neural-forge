@@ -67,6 +67,11 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `VK_NV_cuda_kernel_launch`, otherwise `VK_NVX_binary_import`. Keep ash and typed
   parameters for both. NVX uses setup-compiled, source-keyed Blackwell cubins and
   never creates the proprietary route's Float8/cooperative-matrix GLSL programs.
+  NVX graph planning follows offered shared-memory/workgroup limits: use the
+  existing `_m96` GEMM and split C256 routes when required. Its split-512 PTX
+  reads permuted W1/tiled W2; the CUDA native GLSL layout stays unchanged.
+  NVX admits combined graphics/compute families and uses the existing queue
+  lock if it must share; CUDA keeps its dedicated-compute policy.
   Model setup reuses PengVIn's pinned ptxas archive/flags; normal builds and play
   run no compiler and fetch nothing. `check-pins` covers the compiler URL, SHA and
   cache version together. Preserve GPL-3.0-or-later for PengVIn import/setup code

@@ -53,9 +53,18 @@ The NV/NVX launch border chooses the offered extension, preferring
 VK_NV_cuda_kernel_launch and otherwise VK_NVX_binary_import. NVX uses the
 same typed launch scalars, dimensions and dynamic shared memory, and the
 setup-compiled source-keyed cache adapted from the reference. The native GLSL
-programs are not created on that route. Its numerical/card parity is an open
-proof in the current report; source connection alone does not establish it.
+programs are not created on that route. Both models and all nine sizes passed
+frozen C++ head comparisons on the manager-authorized patched NVK driver,
+with zero tracked/added heap after close; see the report for exact scope.
 NVX ownership and setup/compiler integration from PengVIn's vk/cuda.rs and
 setup/kernels.rs retain GPL-3.0-or-later in LICENSE-GPL/NOTICE-PENGVIN. The
 native numerical graph and kernels retain MIT. The normal build invokes no
 compiler or network fetch; optional ptxas preparation happens at explicit setup.
+
+The NVX device-limit choices follow PengVIn nrjoin round 5 (29 December 2026):
+`_m96` ViT GEMM when the 192-row tile exceeds offered shared memory, and the
+existing split C256 route below 87,040 bytes or 1,024 invocations. Those choices
+reach launch, binding, counter and arena planning together. The CUDA route
+retains its frozen C++ schedule. NVX also reuses the reference split-512
+permuted-W1/tiled-W2 layout; CUDA retains its native GLSL layout. No numerical
+kernel source changed.

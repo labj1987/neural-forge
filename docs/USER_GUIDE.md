@@ -834,7 +834,10 @@ The model extraction operation also prepares the four AMD model packs when the
 supplied DLL matches the supported AMD source. Preparation writes only below
 Neural Forge's model directory and reports a reason if it cannot prepare them.
 On RDNA 4 with RADV, the layer uses the AMD network on the finished frame only,
-without temporal history. Inside the upscaler is NVIDIA only. The diagnosis shows
+without temporal history. Full-resolution frames stay on the GPU. Reduced model
+resolution, frame hold and explicit pipelined mode use host transport and are
+slower on AMD. The first build reports “Preparing AMD network” with pipeline
+progress in Status; it can take about a minute. Inside the upscaler is NVIDIA only. The diagnosis shows
 exact missing driver features, and Status names the network that actually ran.
 Hardware validation for this development work is tracked in `.tracker/NFRUST-REPORT.md`.
 
@@ -850,5 +853,5 @@ Repeat model setup after a stale/missing-kernel diagnosis. Doctor and the window
 show the exact unsupported extension/feature rather than selecting another math
 implementation. Stock NVK does not normally advertise its experimental binary
 import extension and cannot use the proprietary driver's Float8 shader route.
-The stock/patched-driver inventory and uncompleted hardware proof are recorded
+The stock/patched-driver inventory and frozen-head hardware comparisons are recorded
 in `.tracker/NVK-CAPABILITIES.md` and `.tracker/NFRUST-REPORT.md`.

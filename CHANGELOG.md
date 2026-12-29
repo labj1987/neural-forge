@@ -1,14 +1,14 @@
 # Neural Forge changelog
 
-Development work (not released): the network now runs through the Rust native
-backend, with byte-exact frozen-oracle comparisons and paired timing checks complete.
-The C++ backend and its build toolchain are removed. This does not record a release
-or establish NVK hardware parity. The NVX route is connected with setup preparation
-and driver diagnostics; its byte-equality proof is pending. RDNA 4 with RADV selects the AMD network on the finished
-frame, with history disabled. Its full-resolution frame exchange stays on the GPU,
-and status reports GPU time and worker CPU time separately. The manager's game
-performance recheck and NVK output comparison remain pending.
-Private installs leave other installs' Proton copies untouched and explain skipped copies.
+Development work (not released): the network now runs in Rust. The C++
+backend and its build toolchain are removed. Frozen C++ comparisons cover both
+networks on NVIDIA's driver and the tested patched NVK driver. NVK uses kernels
+prepared in Setup and reports missing driver support plainly. RDNA 4 with RADV
+runs on the finished frame without history; full-resolution frames stay on the
+GPU. Reduced resolution, frame hold and pipelined mode are slower on AMD.
+Status reports GPU and CPU time separately and shows initial network preparation
+progress. Private installs leave other installs' Proton copies untouched and
+explain skipped copies.
 
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that

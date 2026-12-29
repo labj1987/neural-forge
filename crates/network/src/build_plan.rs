@@ -43,6 +43,20 @@ impl Plan {
         sm: u32,
         chained: bool,
         captures: bool,
+        requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
+    ) -> Result<Self, String> {
+        Self::with_device_limits(extents, blocks, sm, chained, captures, u32::MAX, u32::MAX, requirements)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Device limits must reach every graph/activation planning pass together.
+    pub fn with_device_limits(
+        extents: &[[u32; 2]],
+        blocks: u32,
+        sm: u32,
+        chained: bool,
+        captures: bool,
+        shared_bytes: u32,
+        invocations: u32,
         mut requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
     ) -> Result<Self, String> {
         if extents.is_empty() {
@@ -54,7 +68,9 @@ impl Plan {
         let mut slots = Vec::new();
         let mut arena_slots = Vec::new();
         let mut base = 0usize;
-        for geometry in geometry {
+        for mut geometry in geometry {
+            geometry.max_shared_bytes = shared_bytes;
+            geometry.fused_c256 = shared_bytes >= 87_040 && invocations >= 1024;
             let mut activations = activations::plan(&geometry, blocks, sm)?;
             if captures {
                 for capture in &activations.captures {
@@ -133,6 +149,37 @@ mod tests {
             assert_eq!(both.placements().unwrap().len(), ids.len());
         }
     }
+    #[test]
+    fn imported_kernel_limits_select_reference_routes_before_all_planning() {
+        use crate::launch_args::Arguments;
+        for blocks in [31, 71] {
+            for size in [[640, 360], [960, 540], [3840, 2160]] {
+                for (shared, threads, fused) in [(49_152, 1024, false), (87_040, 512, false), (87_040, 1024, true)] {
+                    let plan = Plan::with_device_limits(&[size], blocks, 48, true, true, shared, threads, requirements).unwrap();
+                    let slot = &plan.slots[0];
+                    assert_eq!(slot.geometry.fused_c256, fused);
+                    let mut launches = crate::schedule::launches(&slot.geometry, blocks, 48).unwrap();
+                    assert_eq!(launches.len(), slot.activations.launches.len());
+                    let mut c256 = 0;
+                    for launch in &launches {
+                        assert!(launch.shared_bytes <= shared, "{}: {} > {shared}", launch.entry, launch.shared_bytes);
+                        if launch.entry.starts_with("ffn_e4m3_C256") {
+                            c256 += 1;
+                        }
+                        if let Arguments::GemmVit(a) = &launch.arguments {
+                            let rows = if launch.entry.ends_with("_m96") { 96 } else { 192 };
+                            assert_eq!(launch.grid[1], a.rows.div_ceil(rows));
+                            assert_eq!(launch.block[0], 32 * (rows / 24));
+                        }
+                    }
+                    assert_eq!(c256 > 0, fused);
+                    let barriers = crate::chaining::apply(&slot.geometry, blocks, 48, 0, &mut launches).unwrap();
+                    assert!(barriers.iter().any(|b| !b));
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_invalid_size_is_refused_before_any_device_query() {
         for sizes in [vec![], vec![[64, 64], [0, 64]], vec![[64, 64], [u32::MAX, 64]]] {

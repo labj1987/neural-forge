@@ -1,6 +1,11 @@
 //! OpenDLSS-NR nr_graph.cpp geometry (MIT; LICENSE-MIT).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Geometry {
+    /// Imported-kernel choices, set together before planning activations or launches.
+    pub fused_c256: bool,
+    /// Split-512 PTX consumes permuted W1 and tiled W2; native GLSL does not.
+    pub ptx_mlp: bool,
+    pub max_shared_bytes: u32,
     pub valid: [u32; 2],
     pub full: [u32; 2],
     pub levels: [[u32; 2]; 6],
@@ -34,7 +39,7 @@ impl Geometry {
         if levels[0].iter().any(|v| v % 8 != 0) {
             return None;
         }
-        Some(Self { valid: [width, height], full, levels })
+        Some(Self { fused_c256: true, ptx_mlp: false, max_shared_bytes: u32::MAX, valid: [width, height], full, levels })
     }
     pub fn vit_tokens(&self) -> u32 {
         self.levels[5][0] * self.levels[5][1]

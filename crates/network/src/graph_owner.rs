@@ -67,7 +67,7 @@ impl Weights {
         let model = Arc::new(ModelFile::load(model_directory)?);
         let mut cache = super::weight_cache::Cache::new_at(model_directory, model.clone(), cache_directory)?;
         let blocks = model.block_count();
-        let weights = layout::weight_plan(blocks)?;
+        let weights = layout::weight_plan_for(blocks, ctx.launch.kind() == super::launch::Kind::Binary)?;
         let auxiliary = model.auxiliary_plan(&weights)?;
         let mut buffers = HashMap::new();
         let mut uploader = Uploader::new(ctx)?;
@@ -215,7 +215,20 @@ impl Graph {
         if !Arc::ptr_eq(ctx, &weights.ctx) {
             return Err("weights belong to another network device".into());
         }
-        let build = super::build_plan::Plan::with_captures(extents, weights.blocks, ctx.sm_count, chained, captures, |bytes| ctx.requirements(bytes, USAGE))?;
+        // NV CUDA launches retain the C++ schedule; NVX imported modules obey
+        // the device limits (PengVIn round 5: 16-bit NVK shared-size field).
+        let (shared_bytes, invocations) = if ctx.launch.kind() == super::launch::Kind::Binary {
+            (ctx.properties.limits.max_compute_shared_memory_size, ctx.properties.limits.max_compute_work_group_invocations)
+        } else {
+            (u32::MAX, u32::MAX)
+        };
+        let mut build =
+            super::build_plan::Plan::with_device_limits(extents, weights.blocks, ctx.sm_count, chained, captures, shared_bytes, invocations, |bytes| {
+                ctx.requirements(bytes, USAGE)
+            })?;
+        for slot in &mut build.slots {
+            slot.geometry.ptx_mlp = ctx.launch.kind() == super::launch::Kind::Binary;
+        }
         let arena = if shared { ctx.arena(build.arena.bytes, build.arena.memory_types, USAGE, &build.placements()?)? } else { ctx.arena(0, 0, USAGE, &[])? };
         let model_addresses = weights.model.iter().map(|(key, buffer)| (key.clone(), buffer.address)).collect();
         let dummy = local(ctx, 256)?;

@@ -55,8 +55,9 @@ struct Gpu {
     device: ash::Device,
     physical: vk::PhysicalDevice,
     family: u32,
-    /// A compute family without graphics, where the network loads (as in the layer).
+    /// Prefer a compute-only family; NVX also admits a combined family.
     compute: u32,
+    compute_index: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
 
@@ -90,16 +91,17 @@ fn gpu_from_contract(rust: bool) -> Gpu {
     let compute = families
         .iter()
         .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-        .expect("a compute-only family") as u32;
+        .map_or(family, |index| index as u32);
+    let compute_index = families[compute as usize].queue_count.min(2) - 1;
     let gipa = entry.static_fn().get_instance_proc_addr;
     // SAFETY: the loader's gipa for this instance.
     unsafe { device_supported(gipa, instance.handle(), vk::API_VERSION_1_3, physical) }.expect("device support");
     let priorities = [1.0f32; 2];
-    // The compute family's queue 0 is the network's own; queue 1 runs the recordings of that family.
-    let queues = [
-        vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..1]),
-        vk::DeviceQueueCreateInfo::default().queue_family_index(compute).queue_priorities(&priorities),
-    ];
+    // The network loads on queue 0; use a second queue when that family offers one.
+    let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(compute).queue_priorities(&priorities[..=compute_index as usize])];
+    if family != compute {
+        queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..1]));
+    }
     let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
     // SAFETY: valid create info, outlives the extension.
     let device = if rust {
@@ -114,7 +116,7 @@ fn gpu_from_contract(rust: bool) -> Gpu {
     };
     // SAFETY: as above.
     let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-    Gpu { _entry: entry, instance, device, physical, family, compute, memory }
+    Gpu { _entry: entry, instance, device, physical, family, compute, compute_index, memory }
 }
 
 impl Gpu {
@@ -1217,7 +1219,7 @@ fn the_graph_recorded_into_the_applications_buffer_gives_the_secondarys_head() {
     // what it used, and before anything is destroyed.
     unsafe {
         let queue = d.get_device_queue(g.family, 0);
-        let own_queue = d.get_device_queue(g.compute, 1);
+        let own_queue = d.get_device_queue(g.compute, g.compute_index);
         let reset = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
         let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(reset), None).unwrap();
         let own_pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.compute).flags(reset), None).unwrap();
@@ -1826,7 +1828,7 @@ fn the_native_facade_matches_saved_heads_on_either_kernel_interface() {
         let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
         let own = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(own_pool).command_buffer_count(1)).unwrap()[0];
         let queue = d.get_device_queue(g.family, 0);
-        let own_queue = d.get_device_queue(g.compute, 1);
+        let own_queue = d.get_device_queue(g.compute, g.compute_index);
         for (w, h) in [(640, 360), (960, 540), (1280, 720), (1486, 836), (1708, 960), (1920, 1080), (2228, 1253), (2560, 1440), (3840, 2160)] {
             for shared in [false, true] {
                 let _shared = SharedActivations::set(shared);
@@ -1848,7 +1850,12 @@ fn the_native_facade_matches_saved_heads_on_either_kernel_interface() {
                             }
                         });
                         assert!(actual.as_chunks::<4>().0.iter().all(|v| f32::from_ne_bytes(*v).is_finite()));
-                        assert!(actual == expected, "{kind:?} {w}x{h} shared={shared} chain={chain} inline={inline}: frozen head differs");
+                        assert!(
+                            actual == expected,
+                            "{kind:?} {w}x{h} shared={shared} chain={chain} inline={inline}: frozen head differs in {} bytes; first {:?}",
+                            differing(&actual, &expected),
+                            actual.iter().zip(&expected).position(|(a, b)| a != b)
+                        );
                         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
                     }
                     let actual = run_head(&g, own_queue, own, &f, &input, |cb| d.cmd_execute_commands(cb, &[net.graph_commands_own()]));

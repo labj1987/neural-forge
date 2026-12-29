@@ -456,7 +456,7 @@ impl Launch {
                 ([a.nmatrix / 64, a.rows.div_ceil(192), splits], 384)
             }
             Arguments::GemmVit(a) => {
-                let bm = if a.rows <= 192 { 192 } else { 96 };
+                let bm = if entry.ends_with("_m96") { 96 } else { 192 };
                 shared = metadata(source, "// dynamic_shared ");
                 ([a.nmatrix / 128, a.rows.div_ceil(bm), variant_number(entry, "s")?], 32 * (bm / 24))
             }
@@ -591,6 +591,10 @@ impl GemmCall {
     /// Select the same generated route, flags, fallback addresses and split
     /// reduction schedule as Kernels::gemmFp8. Allocation belongs to the graph.
     pub fn launches(&self, sm_count: u32) -> Result<Vec<Launch>, String> {
+        self.launches_with_limit(sm_count, u32::MAX)
+    }
+    /// Reference GEMM tile choice bounded by the imported-kernel shared memory limit.
+    pub fn launches_with_limit(&self, sm_count: u32, max_shared_bytes: u32) -> Result<Vec<Launch>, String> {
         let a = self;
         if a.k == 0
             || !a.k.is_multiple_of(32)
@@ -614,8 +618,17 @@ impl GemmCall {
         let out16 = if a.quantize { a.input } else { a.output };
         let splits = if a.partition != 0 && a.k > a.partition { a.k / a.partition } else { 1 };
         if a.n.is_multiple_of(128) && a.k / 32 >= 3 {
-            let bm = if a.rows <= 192 { 192 } else { 96 };
-            let entry = format!("gemmv_e4m3_K{}_f{flags}_s{splits}{}", a.k, if bm == 192 { "" } else { "_m96" });
+            let mut bm = if a.rows <= 192 { 192 } else { 96 };
+            let mut entry = format!("gemmv_e4m3_K{}_f{flags}_s{splits}{}", a.k, if bm == 192 { "" } else { "_m96" });
+            if bm == 192
+                && super::kernels::SOURCES
+                    .iter()
+                    .find(|(name, _)| *name == entry)
+                    .is_some_and(|(_, source)| metadata(source, "// dynamic_shared ") > max_shared_bytes)
+            {
+                bm = 96;
+                entry.push_str("_m96");
+            }
             if available(&entry) && a.rows.div_ceil(bm) <= 65535 {
                 let arguments = Arguments::GemmVit(GemmVit {
                     p_a: a.input,

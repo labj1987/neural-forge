@@ -136,6 +136,21 @@ impl Builder<'_> {
         }
         Ok(())
     }
+    fn split_c256(&mut self, range: std::ops::RangeInclusive<u32>) -> Result<(), String> {
+        for _ in range {
+            let mlp = self.take()?;
+            if !matches!(self.launches[mlp].arguments, Arguments::Mlp(_)) {
+                return Err("expected split_c256 expert MLP".into());
+            }
+            self.gemm()?;
+            let qkv = self.take()?;
+            if !matches!(self.launches[qkv].arguments, Arguments::Qkv(_)) {
+                return Err("expected split_c256 QKV".into());
+            }
+            self.gemm()?;
+        }
+        Ok(())
+    }
     fn split(&mut self) -> Result<(), String> {
         self.gemm()?;
         let mlp = self.take()?;
@@ -222,7 +237,11 @@ pub fn apply(g: &Geometry, blocks: u32, sm: u32, counters: u64, launches: &mut [
     }
     b.gemm()?;
     for (range, channels) in t.encoder.into_iter().zip([64, 128, 256]) {
-        b.expert(range, channels)?;
+        if channels == 256 && !g.fused_c256 {
+            b.split_c256(range)?;
+        } else {
+            b.expert(range, channels)?;
+        }
         b.take()?;
         b.gemm()?;
     }
@@ -246,7 +265,11 @@ pub fn apply(g: &Geometry, blocks: u32, sm: u32, counters: u64, launches: &mut [
             }
         } else {
             b.take()?;
-            b.expert(range, channels)?;
+            if channels == 256 && !g.fused_c256 {
+                b.split_c256(range)?;
+            } else {
+                b.expert(range, channels)?;
+            }
         }
     }
     b.block32(t.post, 2, false)?;
