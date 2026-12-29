@@ -126,6 +126,7 @@ impl ModelScratch {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_model_scratch(
     device: &ash::Device,
     instance: &ash::Instance,
@@ -135,6 +136,7 @@ fn build_model_scratch(
     format: vk::Format,
     extended_usage: bool,
     encode: Option<&crate::composition::encode_pass::EncodePass>,
+    readback: bool,
 ) -> Option<ModelScratch> {
     #[cfg(test)]
     if TEST_FAIL_MODEL_SCRATCH.with(std::cell::Cell::get) {
@@ -233,7 +235,14 @@ fn build_model_scratch(
     };
     // SAFETY: `buffer` was just created, no memory bound yet.
     let buf_reqs = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let Some(buf_type) = pick_readback_memory_type(buf_reqs, &mem_props) else {
+    let buf_type = if readback {
+        pick_readback_memory_type(buf_reqs, &mem_props)
+    } else {
+        (0..mem_props.memory_type_count).find(|&i| {
+            buf_reqs.memory_type_bits & (1 << i) != 0 && mem_props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+    };
+    let Some(buf_type) = buf_type else {
         // SAFETY: `buffer` has no memory bound; `image`/`image_memory` own nothing else.
         unsafe {
             device.destroy_buffer(buffer, None);
@@ -266,7 +275,12 @@ fn build_model_scratch(
     }
     // SAFETY: `buffer_memory` is `HOST_VISIBLE` (`pick_readback_memory_type`'s own
     // contract); mapping the whole allocation is always in bounds.
-    let Ok(ptr) = (unsafe { device.map_memory(buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }) else {
+    let mapped = if readback {
+        unsafe { device.map_memory(buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+    } else {
+        Ok(std::ptr::null_mut())
+    };
+    let Ok(ptr) = mapped else {
         // SAFETY: same reasoning as the bind-failure branch above.
         unsafe {
             device.free_memory(buffer_memory, None);
@@ -2072,8 +2086,10 @@ fn poll_or_submit_capture(
         // imported, rounded up to the driver's import alignment (as the answer import is),
         // not the whole region: every imported page may be pinned. `run` only chooses
         // `use_direct` when that alignment query succeeded and the region is aligned to it.
+        let resident_model = model.filter(|(w, h, ..)| crate::resident_frame::active(device.handle()) && (*w, *h) != (width, height));
+        let proxy_bytes = resident_model.map_or(frame_bytes, |(w, h, ..)| u64::from(w) * u64::from(h) * 4);
         let import_bytes = exchange_alignment(device, instance, physical_device)
-            .map_or(capacity as u64, |alignment| frame_bytes.div_ceil(alignment) * alignment)
+            .map_or(capacity as u64, |alignment| proxy_bytes.div_ceil(alignment) * alignment)
             .min(capacity as u64);
         if !unsafe { ensure_direct_capture(&mut direct[slot.index()], device, instance, physical_device, queue_family, host_ptr, import_bytes) } {
             note_setup_failure();
@@ -2126,17 +2142,37 @@ fn poll_or_submit_capture(
             // A capture of another frame size, or of an earlier frame: dropped, and a fresh
             // one submitted below in its place.
         }
-        let submitted = submit_direct_capture(d, device, queue, capture_image, capture_layout, width, height, proxy_format, zc_target);
+        if d.pending.is_none() {
+            if let Some((w, h, format, extended_usage)) = resident_model {
+                if d.model.as_ref().is_none_or(|m| (m.width, m.height, m.format) != (w, h, format)) {
+                    // The capture fence is retired above before replacing its scratch.
+                    if let Some(old) = d.model.take() {
+                        unsafe { old.destroy(device, d.encode.as_ref()) };
+                    }
+                    if d.encode.is_none() {
+                        d.encode = crate::composition::encode_pass::EncodePass::new(device);
+                    }
+                    d.model = build_model_scratch(device, instance, physical_device, w, h, format, extended_usage, d.encode.as_ref(), false);
+                }
+                if d.model.is_none() {
+                    return CaptureStep::Failed;
+                }
+            } else if let Some(old) = d.model.take() {
+                unsafe { old.destroy(device, d.encode.as_ref()) };
+            }
+        }
+        let submitted = submit_direct_capture(d, device, queue, capture_image, capture_layout, width, height, proxy_format, zc_target, encode_push);
         if submitted && d.buf.resident.is_some() && zc_target.is_some() {
             // Its signal is submitted already. The network waits for it on its
             // own compute queue, so this thread never polls the capture's GPU.
-            shm.set_frame_info(slot, width, height, proxy_format, (width, height));
+            let sent = d.model.as_ref().map_or((width, height), |m| (m.width, m.height));
+            shm.set_frame_info(slot, sent.0, sent.1, proxy_format, (width, height));
             original_scratch.clear();
             return CaptureStep::Captured(Captured {
-                sent: (width, height),
+                sent,
                 gpu_original: true,
                 copy_out: std::time::Duration::ZERO,
-                encoded: false,
+                encoded: d.model.as_ref().is_some_and(|m| m.encode_set.is_some()),
                 from_model_scratch: false,
             });
         }
@@ -2657,7 +2693,7 @@ pub unsafe fn run(
     // resolution and the settings are the same for all of them this frame).
     let (model_width, model_height) = scaled_dims(width, height, effective_working_scale(width, height, settings.working_scale));
     if crate::resident_frame::enabled(device.handle()) {
-        let resident = !settings.hold_frame && !pipelined_present() && !crate::preupscale::offload::active() && (model_width, model_height) == (width, height);
+        let resident = !settings.hold_frame && !pipelined_present() && !crate::preupscale::offload::active();
         if resident != crate::resident_frame::active(device.handle()) {
             for slot in Slot::ALL {
                 if shm.has_pending_request(slot) {
@@ -2683,7 +2719,7 @@ pub unsafe fn run(
     // working_scale, the model pixel cap, and odd-sized frames (rounded to even above). Missing
     // this sent full-size and odd-size frames past every one of those limits on devices that
     // support host-memory import, and the model server rejected them.
-    let use_direct = (host_direct || crate::resident_frame::active(device.handle())) && (model_width, model_height) == (width, height);
+    let use_direct = crate::resident_frame::active(device.handle()) || (host_direct && (model_width, model_height) == (width, height));
     // A 10-bit frame, HDR10 (docs/NATIVE_BACKEND.md, "HDR on the finished frame (3.10.0)") or 10-bit SDR, is sent raw at the frame's
     // own size, and its answer composed at that size: a working scale below 1, the model pixel cap and an odd
     // size (rounded to even above) would need the scaled, 8-bit scratch, and the pipelined mode applies answers
@@ -2711,7 +2747,12 @@ pub unsafe fn run(
     let answer_import = if use_direct {
         shm.answer_region(Slot::Primary).and_then(|(ptr, capacity)| {
             let alignment = exchange_alignment(device, instance, physical_device)?;
-            let bytes = frame_bytes.div_ceil(alignment) * alignment;
+            let bytes = if crate::resident_frame::active(device.handle()) {
+                u64::from(model_width) * u64::from(model_height) * bytes_per_pixel
+            } else {
+                frame_bytes
+            };
+            let bytes = bytes.div_ceil(alignment) * alignment;
             ((ptr as u64).is_multiple_of(alignment) && bytes <= capacity as u64).then_some((ptr, bytes))
         })
     } else {
@@ -3137,7 +3178,7 @@ pub unsafe fn run(
                 shm.publish_frame_timing(pipeline_start.elapsed(), false);
                 return None;
             };
-            let zero_copy = zc_target.is_some() && gpu_original && (sent_w, sent_h) == (width, height);
+            let zero_copy = zc_target.is_some() && gpu_original && (crate::resident_frame::active(device.handle()) || (sent_w, sent_h) == (width, height));
             if settings.hold_frame && !holding {
                 // Start holding this frame, with the proxy that was actually sent: the model scratch
                 // (scaled, encoded), or the full frame when direct capture wrote it straight into
@@ -3419,6 +3460,7 @@ fn record_capture_commands(
     model: Option<(vk::Image, vk::Buffer, u32, u32)>,
     encode: Option<(&crate::composition::encode_pass::EncodePass, vk::DescriptorSet, crate::composition::encode_pass::EncodePush)>,
     timer: Option<&crate::gpu_timer::GpuTimer>,
+    resident_model: bool,
 ) -> bool {
     // SAFETY: `cmd` was allocated from a pool created with `RESET_COMMAND_BUFFER`.
     if unsafe { device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }.is_err() {
@@ -3468,7 +3510,9 @@ fn record_capture_commands(
     // SAFETY: `image` is in `read_layout` after the barrier above; `buffer` is sized to
     // at least `width*height*bytes_per_pixel` by whichever caller built it.
     unsafe {
-        device.cmd_copy_image_to_buffer(cmd, image, read_layout, buffer, &[region]);
+        if !resident_model {
+            device.cmd_copy_image_to_buffer(cmd, image, read_layout, buffer, &[region]);
+        }
     }
     if let Some(extra_dst) = extra_dst {
         // Same source, same region, into device-local memory. The barrier after it is what a
@@ -3619,6 +3663,31 @@ fn record_capture_commands(
         // SAFETY: `scratch_image` is `TRANSFER_SRC_OPTIMAL`; `scratch_buffer` was sized
         // for exactly `model_width*model_height*4` bytes by `build_model_scratch`.
         unsafe { device.cmd_copy_image_to_buffer(cmd, scratch_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, scratch_buffer, &[scratch_region]) };
+    }
+    if resident_model {
+        let (_, scratch_buffer, w, h) = model.expect("resident resize has a scratch");
+        // Both destinations may have been filled at the full frame size above.
+        // Replace their prefix with the very same encoded small proxy used by
+        // the host path. The model and compose never read the remaining bytes.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)], &[], &[],
+            );
+            let copy = [vk::BufferCopy::default().size(u64::from(w) * u64::from(h) * 4)];
+            device.cmd_copy_buffer(cmd, scratch_buffer, buffer, &copy);
+            if let Some(target) = extra_dst {
+                device.cmd_copy_buffer(cmd, scratch_buffer, target, &copy);
+            }
+            device.cmd_pipeline_barrier(
+                cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ)], &[], &[],
+            );
+        }
     }
     // Restore `image` to exactly the layout this function found it in -- nothing is
     // guaranteed to touch `image` again this same frame, so leaving it in
@@ -3921,7 +3990,7 @@ fn submit_pipeline_capture(
                 // nothing submitted against the old scratch can still be in flight.
                 unsafe { old.destroy(device, encode) };
             }
-            slot.model = build_model_scratch(device, instance, physical_device, model_width, model_height, format, extended_usage, encode);
+            slot.model = build_model_scratch(device, instance, physical_device, model_width, model_height, format, extended_usage, encode, true);
         }
         slot.model.as_ref().map(|m| (m.image, m.buffer, model_width, model_height))
     } else {
@@ -3943,6 +4012,7 @@ fn submit_pipeline_capture(
         model_dims,
         encode_dispatch.map(|(set, pass)| (pass, set, encode_push)),
         slot.timer.as_ref(),
+        false,
     ) {
         return false;
     }
@@ -4108,6 +4178,10 @@ pub struct DirectCapture {
     timer: Option<crate::gpu_timer::GpuTimer>,
     /// The queue family `buf`'s command pool serves: a capture on another family's queue rebuilds it.
     queue_family: u32,
+    /// Reduced-resolution AMD capture reuses the existing resize/encode pass,
+    /// with device-local scratch and no mapped frame allocation.
+    model: Option<ModelScratch>,
+    encode: Option<crate::composition::encode_pass::EncodePass>,
 }
 
 /// Builds (or rebuilds, on a capacity/queue-family change) the one slot
@@ -4161,6 +4235,12 @@ unsafe fn ensure_direct_capture(
         // SAFETY: the fence was just confirmed signaled above (or was never pending).
         unsafe {
             d.buf.destroy(device);
+            if let Some(model) = &d.model {
+                model.destroy(device, d.encode.as_ref());
+            }
+            if let Some(encode) = &d.encode {
+                encode.destroy(device);
+            }
             if let Some(timer) = &d.timer {
                 timer.destroy(device);
             }
@@ -4171,7 +4251,7 @@ unsafe fn ensure_direct_capture(
         return false;
     };
     let timer = crate::gpu_timer::GpuTimer::new(device, instance, physical_device, queue_family);
-    *existing = Some(DirectCapture { buf, pending: None, timer, queue_family });
+    *existing = Some(DirectCapture { buf, pending: None, timer, queue_family, model: None, encode: None });
     true
 }
 
@@ -4257,6 +4337,7 @@ fn submit_direct_capture(
     height: u32,
     proxy_format: u32,
     original_dst: Option<vk::Buffer>,
+    encode_push: crate::composition::encode_pass::EncodePush,
 ) -> bool {
     if direct.pending.is_some() {
         return false;
@@ -4272,9 +4353,10 @@ fn submit_direct_capture(
         original_dst,
         width,
         height,
-        None,
-        None,
+        direct.model.as_ref().map(|m| (m.image, m.buffer, m.width, m.height)),
+        direct.model.as_ref().and_then(|m| m.encode_set).map(|set| (direct.encode.as_ref().expect("set owner"), set, encode_push)),
         direct.timer.as_ref(),
+        direct.model.is_some(),
     ) {
         return false;
     }
@@ -4324,6 +4406,12 @@ pub unsafe fn destroy_direct_capture(direct: Option<DirectCapture>, device: &ash
         // SAFETY: forwarded from this function's own contract.
         unsafe {
             d.buf.destroy(device);
+            if let Some(model) = &d.model {
+                model.destroy(device, d.encode.as_ref());
+            }
+            if let Some(encode) = &d.encode {
+                encode.destroy(device);
+            }
             if let Some(timer) = &d.timer {
                 timer.destroy(device);
             }
