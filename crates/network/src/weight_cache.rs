@@ -22,7 +22,7 @@ impl Cache {
     /// storage; the layer supplies its Neural Forge-owned cache directory).
     pub fn new_at(model: &Path, source: std::sync::Arc<ModelFile>, storage: &Path) -> Result<Self, String> {
         let manifest = std::fs::read(model.join("manifest.json")).map_err(|e| e.to_string())?;
-        let root = storage.join("transformed-v1").join(format!("{:x}", Sha256::digest(&manifest)));
+        let root = storage.join("transformed-v1").join(crate::kernels::hex(&Sha256::digest(&manifest)));
         Ok(Self { root, model: source, errors: Vec::new(), held: Vec::new(), hits: 0, misses: 0 })
     }
     pub fn check_transforms(&self) -> Result<(), String> {
@@ -45,7 +45,7 @@ impl Cache {
         (self.hits, self.misses)
     }
     fn path(&self, key: &str) -> PathBuf {
-        self.root.join(format!("{:x}.bin", Sha256::digest(key.as_bytes())))
+        self.root.join(format!("{}.bin", crate::kernels::hex(&Sha256::digest(key.as_bytes()))))
     }
 }
 impl Cache {
