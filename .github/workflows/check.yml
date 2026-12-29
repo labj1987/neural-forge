@@ -88,7 +88,7 @@ jobs:
       # fontconfig, which one of its crates probes at build time; a software Vulkan ICD (lavapipe) so the
       # layer's real-device tests run (NEURAL_FORGE_REQUIRE_VULKAN makes that an assertion) and the GUI's
       # smoke test draws its window; vulkan-validationlayers (Ubuntu's Khronos validation layer) to run them
-      # under it; spirv-tools for `cargo xtask check-shaders`'s validation; zsync and desktop-file-utils for the
+      # under it; CMake, Ninja and Python for the pinned development validator; zsync and desktop-file-utils for the
       # AppImage; xvfb, xdotool and dbus-daemon for the GUI's smoke test.
       - name: Install build dependencies
         run: |
@@ -96,7 +96,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
           sudo apt-get install -y pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libglib2.0-dev \
-            libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers spirv-tools \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers cmake ninja-build python3 g++ \
             zsync desktop-file-utils gcc-mingw-w64-x86-64 \
             xvfb xdotool dbus-daemon
 
@@ -151,11 +151,30 @@ jobs:
         if: ${{ !inputs.release }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: tools/native
-          key: native-tools-${{ hashFiles('crates/xtask/src/fetch.rs', 'crates/xtask/src/fetch_shader_tools.rs', 'crates/xtask/src/cargo_deny.rs', 'crates/xtask/src/vk_layer_codegen.rs') }}
+          path: |
+            tools/native/glslang
+            tools/native/cargo-deny
+          key: native-tools-${{ hashFiles('crates/xtask/src/fetch.rs', 'crates/xtask/src/fetch_shader_tools.rs', 'crates/xtask/src/spirv_tools.rs', 'crates/xtask/src/cargo_deny.rs', 'crates/xtask/src/vk_layer_codegen.rs') }}
 
-      - name: Fetch the shader development compiler
-        run: cargo xtask fetch-shader-tools
+      # Ubuntu 24.04's packaged validator predates Float8EXT. Cache only the built validator,
+      # keyed on its tag and complete build recipe (including the matching header hash).
+      - name: SPIRV-Tools source tag
+        id: spirv-tools
+        run: |
+          tag="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";$/\1/p' crates/xtask/src/spirv_tools.rs)"
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the pinned SPIR-V validator
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tools/native/spirv-tools
+          key: spirv-val-ubuntu-24.04-${{ steps.spirv-tools.outputs.tag }}-${{ hashFiles('crates/xtask/src/spirv_tools.rs') }}
+
+      - name: Fetch the shader development tools
+        run: |
+          cargo xtask fetch-shader-tools
+          cargo xtask fetch-spirv-tools
 
       - name: cargo test
         run: |

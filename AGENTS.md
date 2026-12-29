@@ -155,7 +155,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 - Run `cargo xtask check-namespace`, `cargo test -p neural-forge-cli --test install`
   and `cargo xtask smoke-test` for namespace, installation and Vulkan checks.
 - Shaders: `cargo xtask check-shaders --update` rebuilds the committed SPIR-V with the pinned
-  glslang only (never one on PATH) and needs `spirv-val`.
+  glslang only (never one on PATH). Both shader checks need SPIRV-Tools v2026.5 or newer
+  (`cargo xtask fetch-spirv-tools` builds only the development validator with CMake/Ninja, Python 3 and a C++ compiler).
 - Every component compiled or linked into the shipped binaries must have its licence text in the
   AppImage: `cargo xtask gen-third-party-crates --licences` collects them from the crates' and the
   native sources at build time and fails on one without.

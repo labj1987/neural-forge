@@ -33,6 +33,7 @@ mod release_notes;
 mod sh;
 mod smoke_gui;
 mod smoke_test;
+mod spirv_tools;
 mod sync_appdata_releases;
 mod test_apprun;
 mod vk_layer_codegen;
@@ -59,6 +60,7 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("check-shaders", check_shaders::main, "the committed SPIR-V against the shaders (--update rebuilds it)"),
     ("check-stalls", check_stalls::main, "a layer log's fence-wait timeouts, breadcrumb dumps and presented frame rate"),
     ("deploy-rig", deploy_rig::main, "the working tree's AppImage, built, installed on a rig over ssh and verified there"),
+    ("fetch-spirv-tools", spirv_tools::main, "build the pinned SPIR-V validator for shader development"),
     ("fetch-shader-tools", fetch_shader_tools::main, "the pinned glslang for shader development"),
     ("game-reg", game_reg::main, "one run of a Steam game with the layer: launch, controller steps, measure, quit"),
     ("game-sweep", game_sweep::main, "the pre-release game sweep (--help)"),

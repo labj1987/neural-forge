@@ -28,7 +28,7 @@ fn hash(path: &Path) -> Result<String, String> {
 }
 
 fn validate(path: &Path) -> Result<(), String> {
-    let out = Command::new("spirv-val").arg("--target-env").arg("vulkan1.3").arg(path).output().map_err(|e| format!("spirv-val: {e}"))?;
+    let out = Command::new(crate::spirv_tools::validator()?).arg("--target-env").arg("vulkan1.3").arg(path).output().map_err(|e| format!("spirv-val: {e}"))?;
     if !out.status.success() {
         return Err(format!("{}: spirv-val failed\n{}{}", path.display(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     }

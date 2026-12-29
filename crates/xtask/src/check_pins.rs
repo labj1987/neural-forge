@@ -1,6 +1,6 @@
 //! Reports, and updates, the pinned versions Dependabot cannot see.
 //!
-//! The pins: the shader development compiler in crates/xtask/src/fetch_shader_tools.rs, cargo-deny in crates/xtask/src/cargo_deny.rs,
+//! The pins: the shader compiler in fetch_shader_tools.rs, the validator and matching headers in spirv_tools.rs, cargo-deny in crates/xtask/src/cargo_deny.rs,
 //! appimagetool and the AppImage runtime in build-appimage.sh, and the Rust toolchain in
 //! rust-toolchain.toml. (GitHub Actions are pinned by SHA and updated by Dependabot; Cargo crates by
 //! Dependabot.) Each is compared with upstream's newest release or tag through the GitHub API
@@ -35,8 +35,9 @@ const NOTHING_TO_BUMP: u8 = 3;
 const BROKEN: u8 = 4;
 
 /// Every file a pin is named in, by the short name the rewrites use.
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 8] = [
     ("fetch", "crates/xtask/src/fetch_shader_tools.rs"),
+    ("spirv", "crates/xtask/src/spirv_tools.rs"),
     ("build", "build-appimage.sh"),
     ("toolchain", "rust-toolchain.toml"),
     ("deny", "crates/xtask/src/cargo_deny.rs"),
@@ -155,6 +156,7 @@ fn pins(texts: &Texts) -> Res<Vec<Pin>> {
     let mk = |name: &str, pinned: String, kind: Kind, repo: &str| Pin { name: name.into(), pinned, kind, repo: repo.into() };
     Ok(vec![
         mk("glslang", one(r"glslang/releases/download/([^/]+)/", fetch, "glslang", false)?, Kind::Release, "KhronosGroup/glslang"),
+        mk("SPIRV-Tools", one(r#"^pub const VERSION: &str = "([^"]+)""#, &texts["spirv"], "SPIRV-Tools", true)?, Kind::Release, "KhronosGroup/SPIRV-Tools"),
         mk("cargo-deny", one(r#"^const CARGO_DENY_VERSION: &str = "([^"]+)""#, deny, "cargo-deny", true)?, Kind::Release, "EmbarkStudios/cargo-deny"),
         mk("appimagetool", one(r#"^APPIMAGETOOL_VERSION="([^"]+)""#, build, "appimagetool", true)?, Kind::Release, "AppImage/appimagetool"),
         mk("AppImage type2-runtime", one(r#"^RUNTIME_VERSION="([^"]+)""#, build, "type2-runtime", true)?, Kind::Release, "AppImage/type2-runtime"),
@@ -354,6 +356,19 @@ fn bump_fetch_pin(texts: &mut Texts, name: &str, new_url: &str, sha: &str) -> Re
 /// Rewrite every place pin `name` is named from `old` to `new` in `texts` (in place).
 fn bump(texts: &mut Texts, name: &str, old: &str, new: &str, sha_of: Sha, sha_file: Sha) -> Res<()> {
     match name {
+        "SPIRV-Tools" => {
+            let source_url = format!("https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/refs/tags/{new}");
+            let sha = sha_of(&source_url)?;
+            // The release owns its header revision; update the complete pair atomically.
+            let deps = sha_file(&format!("https://raw.githubusercontent.com/KhronosGroup/SPIRV-Tools/{new}/DEPS"))?;
+            let headers = one(r"'spirv_headers_revision': '([0-9a-f]{40})'", &deps, "SPIRV-Headers DEPS", false)?;
+            let headers_sha = sha_of(&format!("https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/{headers}"))?;
+            for (constant, value) in [("SOURCE_SHA", sha), ("HEADERS_REV", headers), ("HEADERS_SHA", headers_sha)] {
+                let old_value = one(&format!(r#"^const {constant}: &str = "([^"]+)""#), &texts["spirv"], constant, true)?;
+                replace(texts, "spirv", &format!("const {constant}: &str = \"{old_value}\""), &format!("const {constant}: &str = \"{value}\""), 1)?;
+            }
+            replace(texts, "spirv", &format!("pub const VERSION: &str = \"{old}\""), &format!("pub const VERSION: &str = \"{new}\""), 1)
+        }
         "ptxas" => {
             let sha = sha_of(&ptxas_url(new))?;
             let old_sha = one(r#"^const SHA: &str = "([0-9a-f]{64})""#, &texts["nvx"], "ptxas SHA", true)?;
@@ -521,6 +536,15 @@ fn fixture() -> Texts {
     t.insert("toolchain", "[toolchain]\nchannel = \"1.98.0\"\n".to_string());
     t.insert("deny", format!("const CARGO_DENY_VERSION: &str = \"0.19.9\";\nconst SHA: &str = \"{}\";\n", hex("f")));
     t.insert("attribution", String::new());
+    t.insert(
+        "spirv",
+        format!(
+            "pub const VERSION: &str = \"v2026.4\";\nconst SOURCE_SHA: &str = \"{}\";\nconst HEADERS_REV: &str = \"{}\";\nconst HEADERS_SHA: &str = \"{}\";\n",
+            hex("a"),
+            "b".repeat(40),
+            hex("c")
+        ),
+    );
     t.insert("kernels", "pub const PTXAS_VERSION: &str = \"12.9.86\";\n".to_string());
     t.insert("nvx", format!("const URL: &str = \"{}\";\nconst SHA: &str = \"{}\";\n", ptxas_url("12.9.86"), hex("b")));
     t
@@ -538,7 +562,7 @@ fn self_test() -> Res<()> {
     let found = pins(&read_all()?)?;
     ensure!(
         found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
-            == ["glslang", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain", "ptxas"]
+            == ["glslang", "SPIRV-Tools", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain", "ptxas"]
     );
     ensure!(found.iter().all(|p| !p.pinned.is_empty()));
     ensure!(cuda_compiler_version("cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz cuda_nvcc-linux-x86_64-12.10.1-archive.tar.xz").as_deref() == Some("12.10.1"));
@@ -554,6 +578,7 @@ fn self_test() -> Res<()> {
     let mut texts = fixture();
     let up = [
         ("glslang", "16.6.0"),
+        ("SPIRV-Tools", "v2026.5"),
         ("cargo-deny", "0.20.2"),
         ("appimagetool", "1.9.1"),
         ("AppImage type2-runtime", "20251108"),
@@ -564,12 +589,19 @@ fn self_test() -> Res<()> {
     let rows: Vec<Row> =
         pins(&texts)?.iter().map(|p| row(&p.name, &p.pinned, Some(upstream_of(&p.name)), state(&p.pinned, Some(upstream_of(&p.name))))).collect();
     let sha_of = |url: &str| Ok(fake_sha(url));
-    let sha_file = |url: &str| Ok(format!("{}  file\n", fake_sha(url.strip_suffix(".sha256").unwrap_or(url))));
+    let sha_file = |url: &str| {
+        if url.ends_with("/DEPS") {
+            Ok(format!("'spirv_headers_revision': '{}'", "d".repeat(40)))
+        } else {
+            Ok(format!("{}  file\n", fake_sha(url.strip_suffix(".sha256").unwrap_or(url))))
+        }
+    };
     let lines = bump_all(&mut texts, &rows, &sha_of, &sha_file)?;
     ensure!(
         lines
             == strings(&[
                 "glslang: 16.5.0 -> 16.6.0",
+                "SPIRV-Tools: v2026.4 -> v2026.5",
                 "cargo-deny: 0.19.9 -> 0.20.2",
                 "appimagetool: 1.9.0 -> 1.9.1",
                 "Rust toolchain: 1.98.0 -> 1.99.1",
@@ -579,6 +611,11 @@ fn self_test() -> Res<()> {
     ensure!(pins(&texts)?.iter().all(|p| p.pinned == upstream_of(&p.name)));
     ensure!(texts["fetch"].contains(&fake_sha(&glslang_url("16.6.0"))));
     ensure!(texts["fetch"].contains("glslang 16.6.0 ("));
+    ensure!(texts["spirv"].contains(&fake_sha("https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/refs/tags/v2026.5")));
+    ensure!(texts["spirv"].contains(&"d".repeat(40)));
+    ensure!(texts["spirv"].contains(&fake_sha(&format!("https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/{}", "d".repeat(40)))));
+    let spirv_rows: Vec<Row> = rows.iter().filter(|r| r.name == "SPIRV-Tools").cloned().collect();
+    ensure!(bump_all(&mut fixture(), &spirv_rows, &sha_of, &|_| Ok("missing header revision".into())).unwrap_err().contains("SPIRV-Headers DEPS"));
     ensure!(texts["nvx"].contains(&ptxas_url("13.0.1")) && texts["nvx"].contains(&fake_sha(&ptxas_url("13.0.1"))));
     ensure!(texts["kernels"].contains("13.0.1"));
     ensure!(texts["deny"].contains(&fake_sha(&deny_url("0.20.2"))));

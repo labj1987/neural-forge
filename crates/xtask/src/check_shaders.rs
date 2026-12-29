@@ -6,7 +6,7 @@
 //!
 //!   cargo xtask check-shaders            verify: every source hash and binary hash matches the manifest, no .spv is
 //!                                        left without its source, and each binary passes spirv-val (required:
-//!                                        install spirv-tools).
+//!                                        cargo xtask fetch-spirv-tools).
 //!   cargo xtask check-shaders --update   recompile every .comp with the pinned glslang (cargo xtask fetch-shader-tools;
 //!                                        never one on PATH), validate with spirv-val, remove .spv files whose source
 //!                                        is gone, and rewrite the manifest.
@@ -73,12 +73,8 @@ fn pinned_glslang() -> PathBuf {
     tools.join("glslang/bin/glslang")
 }
 
-fn spirv_val() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("spirv-val"))
-        .find(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0))
-        .unwrap_or_else(|| fail("spirv-val is required (apt install spirv-tools): the binaries are validated, not only compared"))
+fn spirv_val() -> &'static Path {
+    crate::spirv_tools::validator().unwrap_or_else(|e| fail(&e))
 }
 
 fn validate(spv: &Path) -> bool {

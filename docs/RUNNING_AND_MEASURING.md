@@ -16,10 +16,11 @@ The GUI build needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontco
 GUI tests also need `libglib2.0-dev`. The NGX wrapper uses the MinGW linker for its Rust Windows DLL.
 See the system-package step in `.github/workflows/check.yml` for the full CI tool list.
 
-Only for shader development, fetch the pinned GLSL compiler:
+Only for shader development, fetch the pinned GLSL compiler and SPIR-V validator:
 
 ```bash
 cargo xtask fetch-shader-tools
+cargo xtask fetch-spirv-tools
 ```
 
 Every workspace crate, including the NVIDIA and AMD networks:
@@ -39,6 +40,7 @@ and again for a release tag):
 
 ```bash
 cargo xtask fetch-shader-tools
+cargo xtask fetch-spirv-tools
 VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:) cargo test --locked
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
@@ -65,7 +67,10 @@ the framework's tests and clippy in its own workspace, the NGX wrapper's tests a
 clippy, and `bash build-appimage.sh --self-test`. Then the AppImage (`bash build-appimage.sh`),
 AppRun's GUI smoke test on a private X display, its glibc baseline, and its layer installed with its
 own CLI into scratch XDG directories and run through the Vulkan loader
-(`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). The shader check needs `spirv-val`.
+(`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). Both shader checks use SPIRV-Tools v2026.5 or newer for Float8EXT (capability 4212).
+`fetch-spirv-tools` builds only `spirv-val` from checked source and matching headers, using CMake,
+Ninja, Python 3 and a C++ compiler. These development tools are not needed for application builds.
+CI caches the validator with a key containing its source pin; Ubuntu 24.04's system validator is too old.
 `cargo xtask` (the alias in `.cargo/config.toml`) runs the repository's development tasks, `crates/xtask`;
 `cargo xtask` alone lists them.
 

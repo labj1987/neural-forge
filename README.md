@@ -11,11 +11,11 @@ Read [Legal](#legal) before you use it.
 
 | Model settings | Setup | Status |
 |---|---|---|
-| ![Model tab in a fresh setup: settings scope, switch, style and strength controls](screenshots/settings.png) | ![Setup before extraction: model, network choice and manual Steam launch option](screenshots/setup.png) | ![Status before a game attaches: idle telemetry, layer, placement and settings in use](screenshots/status.png) |
+| ![Model tab with the per-game Settings for bar, the switch, style, strength preset and its values](screenshots/settings.png) | ![Setup tab with the model, the network choice and the Steam games with a switch each and where each was tested](screenshots/setup.png) | ![Status tab while Cyberpunk 2077 runs: the model before the upscaler, the frame rate, the graph of frame time and the model's GPU time, and the layer and placement rows](screenshots/status.png) |
 
 | Composition | Debug | Setup: Proton copies and Uninstall |
 |---|---|---|
-| ![Composition tab: edit blending, colour trust, ratio smoothing and ghost guard](screenshots/composition.png) | ![Debug tab: comparison controls, edit-cache state and captures](screenshots/debug.png) | ![Lower Setup tab: Proton information and Uninstall, with no Steam installation in the scratch session](screenshots/setup-proton.png) |
+| ![Composition tab: detail and colour strength, highlight guard, transfer mode, colour trust, ratio smoothing, ghost guard, apply model edit and hold frame](screenshots/composition.png) | ![Debug tab: compare mode, split, zoom and swap, the debug view, the edit cache and scene cuts, and Captures](screenshots/debug.png) | ![End of the Setup tab: installed Protons with Make copy (and why Proton 8 and 9 cannot be copied), and Uninstall Neural Forge](screenshots/setup-proton.png) |
 
 ## Which cards and drivers work
 

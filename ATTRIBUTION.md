@@ -227,6 +227,9 @@ Rust crate's licence text ship as `usr/share/doc/neural-forge/THIRD_PARTY_LICENS
 collected from the Rust sources at build time (`cargo xtask gen-third-party-crates --licences`).
 
 glslang (BSD-3-Clause and others) rebuilds committed shader assets during development and is not part of any shipped binary.
+SPIRV-Tools (Apache-2.0) and its matching SPIRV-Headers (MIT) validate those assets during development.
+`cargo xtask fetch-spirv-tools` builds only the validator from checksum-pinned upstream sources;
+neither dependency is linked into or shipped with Neural Forge.
 
 
 `crates/amd-network` imports the accepted Rust RDNA 4 host, shaders, structural
