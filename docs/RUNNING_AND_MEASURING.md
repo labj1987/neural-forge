@@ -76,6 +76,16 @@ own CLI into scratch XDG directories and run through the Vulkan loader
   `NEURAL_FORGE_NATIVE_MODEL` picks the network's directory (the small one: only the heads and profile tests
   apply, the dump is the full network's); `NEURAL_FORGE_NATIVE_PROFILE=1` adds the per-kernel profile, with
   `NEURAL_FORGE_NATIVE_CHAIN=0` for each kernel alone. Run them with `--test-threads=1 --nocapture`.
+- The ignored `the_rust_graph_matches_cpp_and_releases_its_allocations` test is the offscreen Rust
+  migration check. It uses deterministic inputs and an explicit model directory, compares raw heads
+  with C++ in both chain modes, checks cleanup, and times 20 alternating pairs. For a failed size,
+  `NEURAL_FORGE_NATIVE_PROFILE_SIZE=960x540` selects that case and
+  `NEURAL_FORGE_NATIVE_TRACE=<scratch directory>` records launch arguments and hashes of per-launch
+  output readbacks from both backends through the same observing loader. Use
+  `NEURAL_FORGE_NATIVE_SHARED_ACTIVATIONS=0` for that trace: different aliased buffers can have the
+  same device address. Readbacks add transfer barriers, so a trace is diagnostic evidence; rerun
+  without the trace to prove the actual graph. Hold the exclusive GPU lock and use scratch HOME/XDG
+  directories. These network tests require the RTX 5070 and NVIDIA's driver, not lavapipe.
 
 ## 2. Deploy to a test machine
 
@@ -616,3 +626,18 @@ Each run takes the GPU lock (`--lock`, default `$NF_GPU_LOCK`, else `~/scratch/g
 while another run holds it) from before it changes anything until everything is put back, and lets it go between
 runs, so other work on the machine goes in between; a run whose game is already open is skipped. The sweep refuses
 to start while the Neural Forge window is open. A parent that holds the lock already sets `NF_GPU_LOCK_HELD=1`. A run takes 4 to 8 minutes, Steam's two restarts included.
+
+The ignored Rust/C++ migration comparator requires
+`NEURAL_FORGE_NATIVE_CPP_GOLDEN=/absolute/path/libneural_forge_cpp_golden.so`,
+the frozen original C++ ABI-7 oracle retained outside the checkout. It loads it
+with test-only `libloading`; this is not an application backend setting. Both
+Rust synchronization modes are checked against the reference. The default
+chained path is measured in alternating GPU timestamp pairs.
+
+The virtual controller helper is `cargo xtask pad serve`. It uses the same
+Xbox 360 identity and button/hat/stick command protocol as the former Python
+helper, through `/tmp/neural-forge-<uid>/pad.fifo`. `game-reg` writes that FIFO.
+The task needs access to `/dev/uinput`; it creates a controller only with `serve`.
+`cargo xtask pad --self-test` records commands and checks a private scratch FIFO
+without creating an input device, starting a game, or sleeping for command holds.
+The evdev crate owns uinput setup and event synchronization.

@@ -25,6 +25,7 @@ mod gen_model_shape;
 mod gen_third_party_crates;
 mod gta_bench;
 mod hdr_encode;
+mod pad;
 mod proc;
 mod py;
 mod release_notes;
@@ -64,6 +65,7 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("gen-third-party-crates", gen_third_party_crates::main, "THIRD_PARTY_CRATES.md and the licence texts"),
     ("gta-bench", gta_bench::main, "the unattended GTA V Enhanced benchmark (on this machine, or --host)"),
     ("hdr-encode", hdr_encode::main, "the HDR encode's reference"),
+    ("pad", pad::main, "virtual Xbox controller for unattended menu steps (--self-test never creates a device)"),
     ("release-notes", release_notes::main, "a version's CHANGELOG section, for its release page"),
     ("smoke-gui", smoke_gui::main, "the extracted AppImage's GUI starts on a virtual display"),
     ("smoke-test", smoke_test::main, "the layer through the real Vulkan loader"),

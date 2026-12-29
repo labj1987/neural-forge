@@ -131,7 +131,9 @@ impl Schedule {
     }
     fn fused(&mut self, size: [u32; 2], c: u32, level: usize, first: bool, last: bool, raw: bool) -> Result<(), String> {
         let rows = size[0] * size[1];
-        if c <= 128 {
+        // Match the native backend's fused C256 launch while comparing every
+        // launch boundary; only C64/C128 defer the preceding projection.
+        if c <= 256 {
             self.launches.push(
                 ExpertFfnCall {
                     input: 0,
@@ -141,7 +143,7 @@ impl Schedule {
                     rows,
                     channels: c,
                     scale_bytes: 0,
-                    projection: (!first).then_some(FfnProjection { attended: 0, previous: 0, weights: 0, aux: 0, scale_bytes: 0 }),
+                    projection: (c <= 128 && !first).then_some(FfnProjection { attended: 0, previous: 0, weights: 0, aux: 0, scale_bytes: 0 }),
                     state_out: None,
                     width: size[0],
                     error: 0,

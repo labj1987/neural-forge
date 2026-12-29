@@ -88,6 +88,8 @@ pub fn generate(k: usize, stages: usize, ksub: usize, mt: usize, max_regs: Optio
     let output_column_offset = p.load_param_u32("outputColumnOffset");
     let tid = p.special("tid.x");
     let expert = p.special("ctaid.x");
+    // Split branches read disjoint K-wide input columns; expert FFNs broadcast.
+    let input_column_base = if hidden == 256 && nout == 64 { p.mad32(&expert, k, &input_column_base) } else { input_column_base };
     let row_group = p.special("ctaid.y");
     let lane = p.and32(&tid, 31);
     let warp = p.shr32(&tid, 5);
@@ -267,6 +269,24 @@ pub fn generate(k: usize, stages: usize, ksub: usize, mt: usize, max_regs: Optio
         let m_hi = p.selp32(&p_hi, p.imm32(0x00ff), p.imm32(0xffff));
         p.and32(p.and32(w, &m_lo), &m_hi)
     };
+    // The split-512 GLSL MLP uses an ordinary E4 matrix conversion internally,
+    // whereas the published tensors use saturatedConvertEXT and clean NaNs.
+    // Keep the hardware conversion for finite operands, but represent overflow
+    // (> the RNE midpoint 464, half bits 0x5f40) as NaN in this internal operand.
+    // W2 then propagates it and the final publication cleans the result.
+    // Preserve the shipped expert generator's publication and instruction order.
+    let hidden_operand = |value: &str| -> String {
+        let codes = e4pair(value);
+        if hidden == 256 && nout == 64 {
+            let lo_overflow = p.setp("gt.u32", p.and32(value, 0x7fff), 0x5f40);
+            let hi_overflow = p.setp("gt.u32", p.and32(p.shr32(value, 16), 0x7fff), 0x5f40);
+            let lo = p.selp32(lo_overflow, 0x7f, p.and32(&codes, 0xff));
+            let hi = p.selp32(hi_overflow, 0x7f00, p.and32(&codes, 0xff00));
+            p.or32(lo, hi)
+        } else {
+            nan_to_zero_pairs(&codes)
+        }
+    };
     let mut a_frags: Vec<Vec<Vec<String>>> = Vec::new();
     for acc in &accs {
         let mut a_frag: Vec<Vec<String>> = Vec::new();
@@ -275,8 +295,8 @@ pub fn generate(k: usize, stages: usize, ksub: usize, mt: usize, max_regs: Optio
             for half in 0..2 {
                 for pair in 0..2 {
                     let (t_a, t_b) = (4 * kt + 2 * pair, 4 * kt + 2 * pair + 1);
-                    let w_a = nan_to_zero_pairs(&e4pair(pick(&acc[t_a], half)));
-                    let w_b = nan_to_zero_pairs(&e4pair(pick(&acc[t_b], half)));
+                    let w_a = hidden_operand(pick(&acc[t_a], half));
+                    let w_b = hidden_operand(pick(&acc[t_b], half));
                     let r = p.reg("b32");
                     p.emit(format!("prmt.b32 {r}, {w_a}, {w_b}, 0x5410;")); // bytes: wA.0 wA.1 wB.0 wB.1
                     regs4.push(r);

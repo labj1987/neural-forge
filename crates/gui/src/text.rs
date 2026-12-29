@@ -570,36 +570,11 @@ mod no_window_tests {
             // Notify(app_name s, replaces_id u, app_icon s, summary s, body s, actions as, hints a{sv}, expire_timeout i)
             let types = ["s", "u", "s", "s", "s", "as", "a{sv}", "i"];
             assert_eq!(notify.len(), types.len(), "{notify:?}");
-            // GLib's own parser where python3-gi is there (an independent implementation of the format, which is the
-            // point: a Rust parser would test this code against itself); the exact text otherwise.
-            let script = "import sys\nfrom gi.repository import GLib\nfor t, a in zip(sys.argv[1::2], sys.argv[2::2]):\n    print(GLib.Variant.parse(GLib.VariantType(t), a).print_(True))\n";
-            let mut command = std::process::Command::new("python3");
-            command.args(["-I", "-c", script]);
-            for (t, a) in types.iter().zip(&notify) {
-                command.args([t, a]);
-            }
-            match command.stderr(std::process::Stdio::null()).output() {
-                Ok(out) if out.status.success() => {
-                    let printed = String::from_utf8(out.stdout).unwrap();
-                    let lines: Vec<&str> = printed.lines().collect();
-                    assert_eq!(lines.len(), 8, "{printed}");
-                    assert_eq!(lines[1], "uint32 0");
-                    let parsed = std::process::Command::new("python3")
-                        .args([
-                            "-I",
-                            "-c",
-                            "import sys\nfrom gi.repository import GLib\nsys.stdout.write(GLib.Variant.parse(GLib.VariantType('s'), sys.argv[1]).get_string())",
-                            &quoted,
-                        ])
-                        .output()
-                        .unwrap();
-                    assert_eq!(String::from_utf8(parsed.stdout).unwrap(), "it's at C:\\new\\x\ttab\r\nline 2 \\", "the body round-trips");
-                }
-                _ => {
-                    assert_eq!(&notify[..4], ["'Neural Forge'", "uint32 0", "''", "'Neural Forge'"]);
-                    assert_eq!(notify[5], "@as []");
-                }
-            }
+            // The Rust binding calls GLib's independent parser directly; this
+            // check is mandatory even on systems without Python/PyGObject.
+            let parsed: Vec<_> = types.iter().zip(&notify).map(|(t, a)| glib::Variant::parse(Some(glib::VariantTy::new(t).unwrap()), a).unwrap()).collect();
+            assert_eq!(parsed[1].print(true), "uint32 0");
+            assert_eq!(parsed[4].str(), Some(body), "the body round-trips");
         }
     }
 }

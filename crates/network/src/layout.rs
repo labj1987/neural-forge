@@ -184,8 +184,9 @@ impl Weights {
     }
     fn split(&mut self, block: u32) {
         self.fp8(block, 0, 0, 512, 512, 512, true, false);
-        self.fp8(block, 0, 262144, 512, 256, 64, true, true);
-        self.fp8(block, 0, 393216, 2048, 64, 256, true, false);
+        // The native GLSL MLP reads natural hidden columns and N-major W2.
+        self.fp8(block, 0, 262144, 512, 256, 64, true, false);
+        self.fp8(block, 0, 393216, 2048, 64, 256, false, false);
         self.fp8(block, 1, 0, 512, 512, 512, true, false);
         self.fp8(block, 2, 0, 512, 1536, 512, true, false);
         self.prior(block, 2, 786432, 16);

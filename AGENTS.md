@@ -48,6 +48,11 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `neural-forge-ptx` crate in `crates/ptx`, a build-dependency of `crates/native`; `kernels()` lists
   every kernel the backend embeds): after a kernel change, diff the generated PTX against the previous code's
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
+- The Rust graph's counter edges and activation lifetimes change together: launches between actual
+  barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4
+  conversion follows the native GLSL's non-saturating overflow; replacing it with a saturating conversion
+  changes the full model's answer. The native tensor GLSL and its helpers are retained in `crates/network/shaders`;
+  `check-shaders` includes local GLSL helpers in each including shader's receipt.
 - The Rust device negotiation is in `crates/network/src/device_contract.rs`.
   Keep ash as the single Vulkan binding. `features.rs` defines the two required
   newer feature structures from the pinned Khronos headers; its ignored
@@ -86,6 +91,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   sessions) and `libvulkan.so.1` or `libEGL.so.1` by name at run time, all from the system. The only shared object
   in the AppImage is the layer, in `usr/lib/neural-forge/` (the installer copies all of it); CI checks that. Build
   dependencies are the toolkit's headers (`libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev`).
+  GUI tests also need `libglib2.0-dev`: the `glib` dev-dependency calls GLib's own GVariant parser to verify
+  notification arguments. It is not linked into the shipped GUI.
   Release builds run on Ubuntu 24.04, whose glibc is the floor the README states (CI's glibc baseline step).
 - `data/AppRun` checks the system, then `exec`s the GUI with its arguments, and changes no environment variable: the
   GUI and every program it starts see the environment the AppImage was started with (start programs with a plain
@@ -139,6 +146,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   the model-shape table, the benchmark and image-quality reports, the tool fetches, the smoke tests, the benchmark and
   game runners, the deploy to a rig) are Rust, in `crates/xtask`: `cargo xtask <task>` (the
   alias in `.cargo/config.toml`; `cargo xtask` alone lists them). A new one is a subcommand there, not a Python or shell script.
+  The virtual controller is `cargo xtask pad serve`; its `--self-test` records events and never opens uinput.
   Shell is kept only where nothing else can run: `data/AppRun` (it runs first on a user's system), `build-appimage.sh`
   and the part of `cargo xtask deploy-rig` that runs on the rig (`crates/xtask/src/deploy_rig/remote.sh`).
   A task that replaced a script keeps that script's output, files and exit codes (`crates/xtask/src/sh.rs` has what

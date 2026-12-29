@@ -87,22 +87,15 @@ impl Builder<'_> {
     }
     fn mlp(&mut self, block: u32, c: u32, l: &FusedLayout, split: bool) {
         let (w1, w2) = if split {
-            (fp8(block, 0, 262144, 512, 256, 64, true), fp8(block, 0, 393216, 2048, 64, 256, false))
+            (
+                fp8(block, 0, 262144, 512, 256, 64, false),
+                Resource::Weight { key: super::layout::fp8_key(block, 0, 393216, 2048, 64, 256, false, false), offset: 0 },
+            )
         } else {
             (fp8(block, 0, l.expand, c / 32 * c, 128, c, true), fp8(block, 0, l.contract, c / 32 * 128, 32, 128, false))
         };
-        for batch in 0..if split { 8 } else { 1 } {
-            assert!(matches!(self.schedule[self.bindings.len()].arguments, Arguments::Mlp(_)));
-            let mut w1 = w1.clone();
-            let mut w2 = w2.clone();
-            if let Resource::Weight { offset, .. } = &mut w1 {
-                *offset = batch * 64 * 256;
-            }
-            if let Resource::Weight { offset, .. } = &mut w2 {
-                *offset = batch * 256 * 64;
-            }
-            self.emit(Bindings { addresses: vec![("pW1", w1), ("pW2", w2)], scalars: Vec::new() });
-        }
+        assert!(matches!(self.schedule[self.bindings.len()].arguments, Arguments::Mlp(_)));
+        self.emit(Bindings { addresses: vec![("pW1", w1), ("pW2", w2)], scalars: Vec::new() });
     }
     fn qkv(&mut self, block: u32, layer: u32, c: u32, l: &FusedLayout) {
         assert!(matches!(self.schedule[self.bindings.len()].arguments, Arguments::Qkv(_)));
@@ -120,7 +113,7 @@ impl Builder<'_> {
             self.block32(block, l, false, false);
             return;
         }
-        if c <= 128 {
+        if c <= 256 {
             assert!(matches!(self.schedule[self.bindings.len()].arguments, Arguments::ExpertFfn(_)));
             let mut b = Bindings {
                 addresses: vec![

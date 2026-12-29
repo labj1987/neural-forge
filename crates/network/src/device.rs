@@ -10,6 +10,30 @@ use std::sync::{
 pub type InitDispatchable = unsafe extern "C" fn(*mut c_void, vk::Device, *mut c_void);
 pub type QueueLock = unsafe extern "C" fn(*mut c_void, i32);
 
+/// # Safety
+/// The returned table borrows the supplied live device and its next loader.
+unsafe fn load_device(mut lookup: impl FnMut(&std::ffi::CStr) -> *const c_void, device: vk::Device) -> ash::Device {
+    // SAFETY: the caller retains the device and next loader. Promoted aliases
+    // have the identical ABI; other missing entries remain ash's guarded stubs.
+    unsafe {
+        ash::Device::load_with(
+            |name| {
+                let core = lookup(name);
+                if !core.is_null() {
+                    return core;
+                }
+                match name.to_bytes() {
+                    b"vkCmdPipelineBarrier2" => lookup(c"vkCmdPipelineBarrier2KHR"),
+                    b"vkCmdWriteTimestamp2" => lookup(c"vkCmdWriteTimestamp2KHR"),
+                    b"vkGetBufferDeviceAddress" => lookup(c"vkGetBufferDeviceAddressKHR"),
+                    _ => core,
+                }
+            },
+            device,
+        )
+    }
+}
+
 pub struct Open {
     pub gipa: vk::PFN_vkGetInstanceProcAddr,
     pub instance: vk::Instance,
@@ -85,7 +109,7 @@ impl Context {
         }
         let cuda = ash::nv::cuda_kernel_launch::DeviceFn::load(lookup);
         // SAFETY: loader and logical device are the caller's live pair.
-        let device = unsafe { ash::Device::load(instance.fp_v1_0(), info.device) };
+        let device = unsafe { load_device(lookup, info.device) };
         let mut sm = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut sm);
         // SAFETY: physical belongs to instance; properties is a writable chain.
@@ -391,6 +415,45 @@ impl Drop for Commands {
             // SAFETY: command recording owner drains before release; on a
             // timeout every related handle is retained for device destruction.
             unsafe { self.ctx.device.destroy_command_pool(self.pool, None) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static BARRIERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static TIMESTAMPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    unsafe extern "system" fn barrier(_: vk::CommandBuffer, _: *const vk::DependencyInfo<'_>) {
+        BARRIERS.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "system" fn address(_: vk::Device, _: *const vk::BufferDeviceAddressInfo<'_>) -> u64 {
+        0x4000
+    }
+    unsafe extern "system" fn timestamp(_: vk::CommandBuffer, _: vk::PipelineStageFlags2, _: vk::QueryPool, _: u32) {
+        TIMESTAMPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_loader_exporting_only_promoted_khr_names_remains_callable() {
+        let lookup = |name: &std::ffi::CStr| match name.to_bytes() {
+            b"vkCmdPipelineBarrier2KHR" => barrier as vk::PFN_vkCmdPipelineBarrier2 as *const c_void,
+            b"vkGetBufferDeviceAddressKHR" => address as vk::PFN_vkGetBufferDeviceAddress as *const c_void,
+            b"vkCmdWriteTimestamp2KHR" => timestamp as vk::PFN_vkCmdWriteTimestamp2 as *const c_void,
+            _ => std::ptr::null(),
+        };
+        // SAFETY: this CPU-only table contains the three stand-ins above. Null
+        // handles never reach Vulkan or a driver, and no other entry is called.
+        unsafe {
+            let device = load_device(lookup, vk::Device::null());
+            let before = BARRIERS.load(Ordering::Relaxed);
+            device.cmd_pipeline_barrier2(vk::CommandBuffer::null(), &vk::DependencyInfo::default());
+            assert_eq!(BARRIERS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default()), 0x4000);
+            let before = TIMESTAMPS.load(Ordering::Relaxed);
+            device.cmd_write_timestamp2(vk::CommandBuffer::null(), vk::PipelineStageFlags2::BOTTOM_OF_PIPE, vk::QueryPool::null(), 0);
+            assert_eq!(TIMESTAMPS.load(Ordering::Relaxed), before + 1);
         }
     }
 }

@@ -16,4 +16,8 @@ Vulkan-Headers vulkan-sdk-1.4.370.0 under its MIT option (Copyright 2015-2026
 The Khronos Group Inc.). Their notice is in crates/network/NOTICE; the MIT
 permission and warranty terms are in crates/network/LICENSE-MIT.
 
+The Rust native tensor shaders and GLSL helpers are reused unchanged from the
+OpenDLSS-NR tree. Native counter scheduling follows its MIT graph/kernel code;
+the per-device runtime and profiling adapter remain AGPL-3.0-or-later.
+
 No NVIDIA software or model weights are included.

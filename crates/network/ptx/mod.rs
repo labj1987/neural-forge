@@ -41,7 +41,7 @@ fn needed(stem: &str) -> bool {
         return false;
     }
     if stem.starts_with("ffn_") {
-        return !stem.starts_with("ffn_e4m3_C256");
+        return !stem.starts_with("ffn_e4m3_C256") || stem == "ffn_e4m3_C256_R4";
     }
     if stem.starts_with("mlp_") {
         return stem == "mlp_e4m3_K256";

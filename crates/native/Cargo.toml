@@ -15,7 +15,6 @@ workspace = true
 
 [lib]
 name = "neural_forge_native"
-crate-type = ["rlib"]
 
 [build-dependencies]
 cc = { version = "1.2", features = ["parallel"] }
@@ -32,5 +31,10 @@ sha2 = "0.11"
 [dev-dependencies]
 # Offscreen comparison of the accepted Rust graph against the current backend.
 neural-forge-network = { path = "../network" }
+# Observe the reference backend's wider PTX catalogue in migration diagnostics.
+neural-forge-ptx = { path = "../ptx" }
 # The rig's memory test reads the measured VRAM table it checks.
 neural-forge-protocol = { path = "../protocol" }
+
+# Load the frozen C++ oracle only in the offscreen migration comparison.
+libloading = "0.8.9"

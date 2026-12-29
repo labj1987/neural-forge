@@ -24,6 +24,10 @@ miniz_oxide = "0.9"
 # The doctor's writability check (access) and the report's local time (localtime_r).
 libc = "0.2"
 
+[dev-dependencies]
+# Independent reader for the report archive's interoperability test.
+zip = { version = "9.5.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
 # The pre-release game sweep (cargo xtask game-sweep): its unit tests run with `cargo test`.
 [[example]]
 name = "game-sweep"

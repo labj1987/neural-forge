@@ -146,11 +146,9 @@ impl Builder<'_> {
             self.emit(vec![("pOut", out), ("pOut16", out16)], uses);
         }
     }
-    fn mlp(&mut self, input: Id, output: Id, split: bool) {
-        for _ in 0..if split { 8 } else { 1 } {
-            assert!(matches!(self.schedule[self.plan.launches.len()].arguments, Arguments::Mlp(_)));
-            self.emit(vec![("pA", input), ("pD", output)], vec![input, output]);
-        }
+    fn mlp(&mut self, input: Id, output: Id) {
+        assert!(matches!(self.schedule[self.plan.launches.len()].arguments, Arguments::Mlp(_)));
+        self.emit(vec![("pA", input), ("pD", output)], vec![input, output]);
     }
     fn qkv(&mut self, input: Id, output: Id) {
         assert!(matches!(self.schedule[self.plan.launches.len()].arguments, Arguments::Qkv(_)));
@@ -158,7 +156,7 @@ impl Builder<'_> {
     }
     fn fused(&mut self, t: Temps, state: Id, output: Id, block: u32, raw: Option<Id>, defer: bool) {
         let publication = if block & 1 != 0 { t.alternate.unwrap_or(t.quantized) } else { t.quantized };
-        if t.alternate.is_some() {
+        if self.plan.tensors[state.0].channels <= 256 {
             assert!(matches!(self.schedule[self.plan.launches.len()].arguments, Arguments::ExpertFfn(_)));
             let mut fields = vec![("pA", state), ("pOut", publication), ("pStateOut", state)];
             let mut uses = vec![state, publication];
@@ -170,7 +168,7 @@ impl Builder<'_> {
             }
             self.emit(fields, uses);
         } else {
-            self.mlp(state, t.narrow, false);
+            self.mlp(state, t.narrow);
             self.gemm(t.narrow, publication, Some(state), None);
         }
         self.qkv(publication, t.attended);
@@ -183,7 +181,7 @@ impl Builder<'_> {
     }
     fn split(&mut self, t: Split, state: Id, output: Id, raw: Option<Id>) {
         self.gemm(state, t.branch, None, None);
-        self.mlp(t.branch, t.layer0, true);
+        self.mlp(t.branch, t.layer0);
         self.gemm(t.layer0, t.residual, Some(state), None);
         self.qkv(t.residual, t.attended);
         self.gemm(t.attended, raw.unwrap_or(output), Some(t.residual), raw.map(|_| output));

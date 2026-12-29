@@ -18,11 +18,10 @@ use regex::Regex;
 use crate::proc;
 use crate::sh::{self, Fail, Res};
 
-/// Controller steps go to the pad helper (~/nf-spike/pad/nf-pad.py) through its FIFO.
-const PAD: &str = "/tmp/nf-pad.fifo";
-
 /// What a run takes from its environment (the test gives it a scratch one, and waits that take no time).
 pub struct Env {
+    /// The Rust pad task's FIFO (tests supply a private scratch path).
+    pub pad: PathBuf,
     pub home: String,
     /// NF_REG_CLI, else the installed neural-forge-cli.
     pub cli: PathBuf,
@@ -43,6 +42,7 @@ impl Env {
         // SAFETY: getuid has no failure.
         let uid = unsafe { libc::getuid() };
         Env {
+            pad: crate::pad::fifo_path(),
             cli: sh::var("NF_REG_CLI").map_or_else(|| PathBuf::from(format!("{home}/.local/share/neural-forge/bin/neural-forge-cli")), PathBuf::from),
             runtime_dir: sh::var("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from),
             xauthority: std::env::var("XAUTHORITY").ok(),
@@ -216,15 +216,15 @@ pub fn run(args: &[String], env: &Env, out: &mut dyn Write, err: &mut dyn Write)
     }
     let dir = PathBuf::from(format!("{}/nf-spike/runs/{label}", env.home));
     std::fs::create_dir_all(&dir).map_err(|e| Fail::new(1, format!("{}: {e}", dir.display())))?;
-    let pad = Path::new(PAD);
+    let pad = &env.pad;
     // A step that cannot be delivered ends the run; without the FIFO it does not start.
     if steps.iter().any(|s| !s.starts_with('W')) && !is_fifo(pad) {
         return Err(Fail::new(
             1,
             if pad.exists() {
-                format!("error: {PAD} is not a FIFO (a stray file?); remove it and start the pad helper")
+                format!("error: {} is not a FIFO (a stray file?); remove it and start cargo xtask pad serve", pad.display())
             } else {
-                format!("error: {PAD} does not exist: start the pad helper (~/nf-spike/pad/nf-pad.py) first")
+                format!("error: {} does not exist: start cargo xtask pad serve first", pad.display())
             },
         ));
     }

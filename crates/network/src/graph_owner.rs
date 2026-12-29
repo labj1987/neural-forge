@@ -13,6 +13,7 @@ const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
     vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
 );
 const STAGING: u64 = 8 << 20;
+pub(crate) const WARM_UP_CHAIN_TIMEOUT: &str = "network counter wait timed out during warm-up";
 
 pub struct Kernel {
     ctx: Arc<Context>,
@@ -63,6 +64,7 @@ pub struct Weights {
     functions: HashMap<String, vk::CudaFunctionNV>,
     blocks: u32,
     blend_scale: f32,
+    shaders: super::native_passes::Programs,
 }
 // SAFETY: these buffers are immutable after upload and are not mapped. Kernel
 // handles and loader tables are immutable. Vulkan execution is serialized by the
@@ -102,7 +104,8 @@ impl Weights {
             functions.insert(entry.to_string(), kernel.function);
             kernels.push(kernel);
         }
-        Ok(Arc::new(Self { ctx: ctx.clone(), model: buffers, auxiliary, kernels, functions, blocks, blend_scale: model.blend_scale()? }))
+        let shaders = super::native_passes::Programs::new(ctx)?;
+        Ok(Arc::new(Self { ctx: ctx.clone(), model: buffers, auxiliary, kernels, functions, blocks, blend_scale: model.blend_scale()?, shaders }))
     }
     pub fn buffer_bytes(&self) -> u64 {
         self.model.values().map(|b| b.allocated_bytes).sum()
@@ -114,6 +117,7 @@ impl Weights {
 
 struct Slot {
     commands: Vec<Commands>,
+    shaders: super::native_passes::Bindings,
     plan: execution_plan::Plan,
     frame: Frame,
     // Input/head and unused dummy activations are independent of the shared
@@ -163,10 +167,16 @@ impl Graph {
     /// As new_sizes. Individual allocations do not permit overlapping runs:
     /// the split-K scratch and counters are still shared.
     pub unsafe fn new_sizes_with_shared_activations(ctx: &Arc<Context>, weights: Arc<Weights>, extents: &[[u32; 2]], shared: bool) -> Result<Self, String> {
+        unsafe { Self::new_sizes_with_options(ctx, weights, extents, shared, true) }
+    }
+
+    /// # Safety
+    /// As new_sizes; chaining changes synchronization and arena epochs together.
+    pub unsafe fn new_sizes_with_options(ctx: &Arc<Context>, weights: Arc<Weights>, extents: &[[u32; 2]], shared: bool, chained: bool) -> Result<Self, String> {
         if !Arc::ptr_eq(ctx, &weights.ctx) {
             return Err("weights belong to another network device".into());
         }
-        let build = super::build_plan::Plan::new(extents, weights.blocks, ctx.sm_count, |bytes| ctx.requirements(bytes, USAGE))?;
+        let build = super::build_plan::Plan::with_chaining(extents, weights.blocks, ctx.sm_count, chained, |bytes| ctx.requirements(bytes, USAGE))?;
         let arena = if shared { ctx.arena(build.arena.bytes, build.arena.memory_types, USAGE, &build.placements()?)? } else { ctx.arena(0, 0, USAGE, &[])? };
         let model_addresses = weights.model.iter().map(|(key, buffer)| (key.clone(), buffer.address)).collect();
         let dummy = local(ctx, 256)?;
@@ -199,7 +209,8 @@ impl Graph {
                 error: error.address,
                 dummy: dummy.address,
             };
-            scratch_bytes = scratch_bytes.max(execution_plan::plan(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands)?.scratch_bytes);
+            scratch_bytes = scratch_bytes
+                .max(execution_plan::with_chaining(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands, chained)?.scratch_bytes);
             bindings.push((owned, addresses));
         }
         let scratch = local(ctx, scratch_bytes)?;
@@ -213,7 +224,31 @@ impl Graph {
                 error: error.address,
                 dummy: dummy.address,
             };
-            let plan = execution_plan::plan(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands)?;
+            let plan = execution_plan::with_chaining(&slot.geometry, weights.blocks, ctx.sm_count, &weights.auxiliary, &operands, chained)?;
+            let resources = super::resources::plan(&slot.geometry, weights.blocks, &plan.launches, &weights.auxiliary)?;
+            let info = |buffer: &Buffer, offset: u64| -> Result<vk::DescriptorBufferInfo, String> {
+                let bytes = buffer.bytes.checked_sub(offset).filter(|&bytes| bytes != 0).ok_or("shader buffer offset outside allocation")?;
+                Ok(vk::DescriptorBufferInfo::default().buffer(buffer.raw).offset(offset).range(bytes))
+            };
+            // SAFETY: all operands are exact tensor/weight IDs from this slot;
+            // programs survive slots, whose descriptors precede buffer teardown.
+            let shaders = unsafe {
+                super::native_passes::Bindings::new(ctx, &weights.shaders, &plan.launches, info(&dummy, 0)?, |index, field| {
+                    if let Some((_, id)) = slot.activations.launches[index].fields.iter().find(|(name, _)| *name == field) {
+                        let buffer = owned
+                            .get(&id.0)
+                            .or_else(|| arena.buffers.iter().find(|(key, _)| *key == slot.base + id.0).map(|(_, buffer)| buffer))
+                            .ok_or("missing shader activation")?;
+                        return info(buffer, 0);
+                    }
+                    let resource = resources[index].addresses.iter().find(|(name, _)| *name == field).ok_or("missing shader resource binding")?;
+                    let (key, offset) = match &resource.1 {
+                        super::resources::Resource::Weight { key, offset } => (key, *offset),
+                        super::resources::Resource::Auxiliary(key) => (key, 0),
+                    };
+                    info(weights.model.get(key).ok_or("missing shader model buffer")?, offset)
+                })
+            }?;
             let pixels = u64::from(slot.geometry.full[0]) * u64::from(slot.geometry.full[1]);
             let frame = Frame {
                 field_width: slot.geometry.full[0],
@@ -224,7 +259,7 @@ impl Graph {
                 head_bytes: pixels * 16,
                 blend_scale: weights.blend_scale,
             };
-            slots.push(Slot { commands: Vec::new(), plan, frame, owned });
+            slots.push(Slot { commands: Vec::new(), shaders, plan, frame, owned });
         }
         let frame = slots[0].frame;
         let mut graph = Self { slots, ctx: ctx.clone(), weights, arena, scratch, counters, error, dummy, arena_plan: build.arena, frame };
@@ -249,6 +284,10 @@ impl Graph {
                     graph.record_at(slot, cmd, true)
                 })
             }?;
+            // SAFETY: the warm-up fence completed and the status memory is coherent.
+            if unsafe { graph.chain_timeout_count() } != 0 {
+                return Err(WARM_UP_CHAIN_TIMEOUT.into());
+            }
             for family in [ctx.queue_family(), ctx.frame_family()] {
                 let commands = ctx.commands(family, vk::CommandBufferLevel::SECONDARY)?;
                 let inheritance = vk::CommandBufferInheritanceInfo::default();
@@ -282,10 +321,58 @@ impl Graph {
     /// cmd is recording on this device outside a render pass. No graph execution
     /// overlaps another, and every operand remains live through completion.
     pub unsafe fn record_at(&self, slot: usize, cmd: vk::CommandBuffer, secondary: bool) -> Result<(), String> {
+        unsafe { self.record_observed_at(slot, cmd, secondary, None) }
+    }
+    /// # Safety
+    /// As record_at. The observer may record additional commands but may not
+    /// invalidate this graph's resources or its compute pipeline state.
+    pub(crate) unsafe fn record_observed_at(
+        &self,
+        slot: usize,
+        cmd: vk::CommandBuffer,
+        secondary: bool,
+        after_dispatch: Option<&mut dyn FnMut(usize)>,
+    ) -> Result<(), String> {
         let slot = self.slots.get(slot).ok_or("the network is not built for that size")?;
         // SAFETY: retained operands and kernels; caller supplies command lifetime
         // and external feature/head synchronization.
-        unsafe { execution::record(&self.ctx.device, &self.ctx.cuda, cmd, &self.weights.functions, self.counters.raw, &slot.plan.launches, secondary) }
+        unsafe {
+            execution::record(
+                &self.ctx.device,
+                &self.ctx.cuda,
+                cmd,
+                &self.weights.functions,
+                self.counters.raw,
+                &slot.plan.launches,
+                secondary,
+                &slot.shaders,
+                &slot.plan.barriers,
+                after_dispatch,
+            )
+        }
+    }
+    /// Record GPU timestamps around the first max_dispatches launches. The
+    /// returned owner must survive completion of cmd, including failed submits.
+    ///
+    /// # Safety
+    /// As record_at; the caller retains the profile until recorded work is
+    /// completed and reads its results only after completion.
+    pub unsafe fn record_profiled_at(
+        &self,
+        slot: usize,
+        cmd: vk::CommandBuffer,
+        secondary: bool,
+        max_dispatches: u32,
+    ) -> Result<super::profiler::Profile, String> {
+        let slot_plan = &self.slots.get(slot).ok_or("the network is not built for that size")?.plan;
+        let labels = slot_plan.launches.iter().take(max_dispatches as usize).map(|launch| launch.entry.clone()).collect();
+        let profile = super::profiler::Profile::new(&self.ctx, labels)?;
+        // SAFETY: the profile is retained and cmd is open under this contract.
+        unsafe {
+            profile.begin(cmd);
+            self.record_observed_at(slot, cmd, secondary, Some(&mut |index| profile.after_dispatch(cmd, index)))?;
+        }
+        Ok(profile)
     }
     /// # Safety
     /// As record_at, for the first size.
@@ -303,6 +390,45 @@ impl Graph {
     }
     pub fn kernel_count(&self) -> usize {
         self.weights.kernel_count()
+    }
+    pub fn chained(&self) -> bool {
+        self.slots.first().is_some_and(|slot| slot.plan.barriers.iter().any(|&barrier| !barrier))
+    }
+    /// # Safety
+    /// All executions writing the mapped status have completed.
+    pub unsafe fn chain_timeout_count(&self) -> u32 {
+        // SAFETY: coherent mapped allocation, aligned for u32; caller waited.
+        unsafe { std::ptr::read_volatile(self.error.mapped.cast::<u32>()) }
+    }
+    /// The native watchdog's count and first stuck counter. This decodes the
+    /// kernel ABI's low 32 address bits, including address-space wraparound.
+    ///
+    /// # Safety
+    /// All executions writing the coherent mapped status have completed.
+    pub unsafe fn chain_timeouts(&self) -> (u32, String) {
+        // SAFETY: the status allocation contains four aligned, coherent words.
+        let status = self.error.mapped.cast::<u32>();
+        let count = unsafe { std::ptr::read_volatile(status) };
+        if count == 0 {
+            return (0, String::new());
+        }
+        let first = unsafe { std::ptr::read_volatile(status.add(1)) };
+        (count, counter_location(self.counters.address as u32, first))
+    }
+    /// # Safety
+    /// No graph execution may be pending or overlap these host writes.
+    pub unsafe fn reset_chain_timeouts(&mut self) {
+        // SAFETY: a coherent mapped allocation of 16 bytes, exclusively owned
+        // under the caller's completed-work contract.
+        unsafe { std::ptr::write_bytes(self.error.mapped, 0, 16) };
+    }
+}
+fn counter_location(base: u32, first: u32) -> String {
+    let offset = first.wrapping_sub(base);
+    if offset < 96 * 6144 {
+        format!("slot {} region {} counter {}", offset / 6144, offset % 6144 / 2048, offset % 2048 / 4)
+    } else {
+        "an address outside the counters".into()
     }
 }
 struct Uploader {
@@ -346,5 +472,16 @@ impl Uploader {
             }?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    #[test]
+    fn first_counter_location_uses_the_native_low_address_abi() {
+        let base = u32::MAX - 15;
+        let first = base.wrapping_add(7 * 6144 + 2 * 2048 + 13 * 4);
+        assert_eq!(super::counter_location(base, first), "slot 7 region 2 counter 13");
+        assert_eq!(super::counter_location(base, base.wrapping_add(96 * 6144)), "an address outside the counters");
     }
 }

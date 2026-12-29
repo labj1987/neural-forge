@@ -26,6 +26,27 @@ fn sha(path: &Path) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// The tensor shaders include the original numerical helpers. Bind their
+// receipts to every local GLSL helper as well, so an include cannot silently
+// leave a stale committed binary. Include-free shaders keep their old hashes.
+fn source_sha(path: &Path) -> String {
+    let source = std::fs::read(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    if !String::from_utf8_lossy(&source).contains("#include") {
+        return sha(path);
+    }
+    let mut digest = Sha256::new();
+    digest.update(&source);
+    for helper in with_extension(path.parent().unwrap(), "glsl") {
+        let bytes = std::fs::read(&helper).unwrap_or_else(|e| fail(&format!("{}: {e}", helper.display())));
+        let name = name(&helper);
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+    digest.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Exits 1 with the message on stderr (Python's `sys.exit(message)`).
 fn fail(message: &str) -> ! {
     eprintln!("{message}");
@@ -90,7 +111,12 @@ fn update(shaders: &Path) -> u8 {
         let spv = comp.with_extension("spv");
         let tmp = TempDir(crate::check_pins::http::private_dir("check-shaders").unwrap_or_else(|e| fail(&format!("temporary directory: {e}"))));
         let out = tmp.0.join(name(&spv));
-        let result = Command::new(&glslang).arg("-V").arg(comp).arg("-o").arg(&out).output().unwrap_or_else(|e| fail(&format!("{}: {e}", glslang.display())));
+        let mut command = Command::new(&glslang);
+        command.arg("-V");
+        if std::fs::read_to_string(comp).is_ok_and(|s| s.contains("#extension GL_EXT_float_e4m3") || s.contains("#extension GL_KHR_cooperative_matrix")) {
+            command.args(["--target-env", "vulkan1.3"]);
+        }
+        let result = command.arg(comp).arg("-o").arg(&out).output().unwrap_or_else(|e| fail(&format!("{}: {e}", glslang.display())));
         if !result.status.success() {
             eprintln!("{} does not compile:\n{}{}", name(comp), String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
             return 1;
@@ -99,7 +125,7 @@ fn update(shaders: &Path) -> u8 {
             return 1;
         }
         std::fs::copy(&out, &spv).unwrap_or_else(|e| fail(&format!("{}: {e}", spv.display())));
-        lines.push(format!("{} {} {} {}", name(comp), sha(comp), name(&spv), sha(&spv)));
+        lines.push(format!("{} {} {} {}", name(comp), source_sha(comp), name(&spv), sha(&spv)));
         println!("rebuilt {}", name(&spv));
     }
     let wanted: BTreeSet<PathBuf> = sources.iter().map(|c| c.with_extension("spv")).collect();
@@ -143,7 +169,7 @@ fn verify(shaders: &Path) -> u8 {
         };
         let (_, (comp_hash, spv_name, spv_hash)) = recorded.remove(i);
         let spv = shaders.join(&spv_name);
-        if sha(comp) != comp_hash {
+        if source_sha(comp) != comp_hash {
             failures.push(format!("{comp_name}: source changed since its .spv was built -- run cargo xtask check-shaders --update"));
         } else if !spv.is_file() || sha(&spv) != spv_hash {
             failures.push(format!("{spv_name}: binary does not match the manifest -- run cargo xtask check-shaders --update"));
@@ -178,4 +204,21 @@ pub fn main(args: &[String]) -> ExitCode {
         status |= if args.iter().any(|a| a == "--update") { update(&shaders) } else { verify(&shaders) };
     }
     ExitCode::from(status)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn changing_an_included_helper_invalidates_the_shader_receipt() {
+        let dir = super::TempDir(crate::check_pins::http::private_dir("shader-include-test").unwrap());
+        let shader = dir.0.join("shader.comp");
+        let helper = dir.0.join("helper.glsl");
+        std::fs::write(&shader, "#include \"helper.glsl\"\n").unwrap();
+        std::fs::write(&helper, "float value = 1.0;\n").unwrap();
+        let before = super::source_sha(&shader);
+        std::fs::write(&helper, "float value = 2.0;\n").unwrap();
+        assert_ne!(super::source_sha(&shader), before);
+        std::fs::write(&shader, "void main() {}\n").unwrap();
+        assert_eq!(super::source_sha(&shader), super::sha(&shader));
+    }
 }

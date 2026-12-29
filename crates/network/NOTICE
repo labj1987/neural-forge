@@ -13,6 +13,10 @@ The MIT permission and warranty terms are retained in LICENSE-MIT.
 src/device_chain_sizes.rs records ash 0.38.0's type names as Rust size queries;
 ash is MIT OR Apache-2.0 and its licence texts ship with the other Rust crates.
 
+The native tensor shader sources and GLSL helpers are reused unchanged from
+Neural Forge's OpenDLSS-NR tree. Counter-edge scheduling and status decoding are
+adapted from its MIT graph/kernel host code. The original authors retain credit.
+
 Original notice:
 
 This repository is licensed under the MIT License (see LICENSE). It is not affiliated with, endorsed by, or

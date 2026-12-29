@@ -20,6 +20,10 @@ The Rust model and network source in `crates/model`, `crates/network` and
 `33463871a163d6d53eb818ddc096ff6c3dc62b2e`. That port derives from this project's
 `0ac89023` and OpenDLSS-NR by maan (`9d08f41`). OpenDLSS-NR's MIT copyright,
 permission text and original notice remain with the graph and generators.
+The Rust native tensor shaders (`gemm_mlp.comp`, `ops.comp` and their GLSL
+helpers) are copied unchanged from this project's OpenDLSS-NR tree. The native
+counter edges and status decoder follow its graph and kernel host code, with
+Rust owners for the game's device. These retain the same OpenDLSS-NR MIT credit.
 The Rust device negotiation's two newer feature structures in
 `crates/network/src/features.rs` follow Khronos Vulkan-Headers
 `vulkan-sdk-1.4.370.0` (Copyright 2015-2026 The Khronos Group Inc.), using its MIT

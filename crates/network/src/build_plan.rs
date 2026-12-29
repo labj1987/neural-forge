@@ -24,6 +24,16 @@ impl Plan {
         sm: u32,
         mut requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
     ) -> Result<Self, String> {
+        Self::with_chaining(extents, blocks, sm, false, &mut requirements)
+    }
+
+    pub fn with_chaining(
+        extents: &[[u32; 2]],
+        blocks: u32,
+        sm: u32,
+        chained: bool,
+        mut requirements: impl FnMut(u64) -> Result<vk::MemoryRequirements, String>,
+    ) -> Result<Self, String> {
         if extents.is_empty() {
             return Err("no frame size to build the network for".into());
         }
@@ -34,7 +44,18 @@ impl Plan {
         let mut arena_slots = Vec::new();
         let mut base = 0usize;
         for geometry in geometry {
-            let activations = activations::plan(&geometry, blocks, sm)?;
+            let mut activations = activations::plan(&geometry, blocks, sm)?;
+            if chained {
+                let mut launches = super::schedule::launches(&geometry, blocks, sm)?;
+                let barriers = super::chaining::apply(&geometry, blocks, sm, 0, &mut launches)?;
+                let epochs = super::chaining::epochs(&barriers);
+                for tensor in &mut activations.tensors {
+                    if let Some(lifetime) = &mut tensor.lifetime {
+                        lifetime.first = *epochs.get((lifetime.first - 2) as usize).ok_or("first activation epoch outside graph")?;
+                        lifetime.last = *epochs.get((lifetime.last - 2) as usize).ok_or("last activation epoch outside graph")?;
+                    }
+                }
+            }
             let mut tensors = Vec::new();
             for (id, tensor) in activations.tensors.iter().enumerate() {
                 if id == activations.input.0 || id == activations.head.0 {

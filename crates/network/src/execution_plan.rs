@@ -20,10 +20,15 @@ pub struct Addresses<'a> {
 }
 pub struct Plan {
     pub launches: Vec<Launch>,
+    pub barriers: Vec<bool>,
     pub scratch_bytes: u64,
     pub counter_bytes: u32,
 }
 pub fn plan(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, Auxiliary>, addresses: &Addresses<'_>) -> Result<Plan, String> {
+    with_chaining(g, blocks, sm, aux, addresses, false)
+}
+
+pub fn with_chaining(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, Auxiliary>, addresses: &Addresses<'_>, chained: bool) -> Result<Plan, String> {
     let mut schedule = super::schedule::launches(g, blocks, sm)?;
     let activations = activations::plan(g, blocks, sm)?;
     let resources = resources::plan(g, blocks, &schedule, aux)?;
@@ -100,5 +105,6 @@ pub fn plan(g: &Geometry, blocks: u32, sm: u32, aux: &BTreeMap<String, Auxiliary
         }
         launch.arguments = Arguments::for_entry(&launch.entry, &values)?;
     }
-    Ok(Plan { launches: schedule, scratch_bytes, counter_bytes: cursor })
+    let barriers = if chained { super::chaining::apply(g, blocks, sm, addresses.counters, &mut schedule)? } else { vec![true; schedule.len()] };
+    Ok(Plan { launches: schedule, barriers, scratch_bytes, counter_bytes: cursor })
 }

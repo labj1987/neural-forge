@@ -33,3 +33,15 @@ This worktree's application still calls the C++ backend in `crates/native`.
 This crate has not yet replaced that API. The PengVIn acceptance evidence does
 not prove this Vulkan adaptation on NVIDIA's driver. Current Neural Forge work
 and proof status are recorded in `.tracker/NFRUST-REPORT.md`.
+
+The Rust native shader catalogue reuses all 13 tensor `.comp` sources and their
+three GLSL helpers verbatim from this project's OpenDLSS-NR tree. The current
+native pass owner executes `gemm_mlp` and `ops`; the other assets preserve the
+diagnostic routes still to be connected. The split MLP
+keeps the native GLSL internal FP8 conversion semantics; a saturating PTX hidden
+conversion changes heads on NVIDIA. Default native counter edges are ported in
+`chaining.rs`; allocation lifetimes are coarsened to their actual barrier epochs.
+The shader receipt includes local GLSL helpers so changes cannot silently keep
+stale committed SPIR-V. The profiler and counter-status decoder preserve the
+native API using per-device Vulkan resources. See the migration report for the
+limits of current proof; none of this claims the application has switched yet.

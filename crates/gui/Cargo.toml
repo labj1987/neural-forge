@@ -38,3 +38,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # (a second, private one to the X server).
 xkbcommon = "0.9"
 x11rb = { version = "0.14", features = ["xinput", "xkb"] }
+
+[dev-dependencies]
+# GLib's GVariant parser verifies the gdbus arguments without Python/PyGObject.
+glib = { version = "0.22.8", default-features = false }

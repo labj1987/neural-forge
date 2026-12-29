@@ -19,6 +19,20 @@ use ash::vk;
 use neural_forge_native::{device_extend, device_supported, Frame, Network, OpenInfo, HOLD_SLOTS};
 use std::path::{Path, PathBuf};
 
+#[path = "support/cpp_golden.rs"]
+mod cpp_golden;
+#[path = "support/launch_trace.rs"]
+mod launch_trace;
+
+fn network_loader(g: &Gpu) -> vk::PFN_vkGetInstanceProcAddr {
+    let real = g._entry.static_fn().get_instance_proc_addr;
+    if std::env::var_os("NEURAL_FORGE_NATIVE_TRACE").is_some() {
+        launch_trace::loader(real)
+    } else {
+        real
+    }
+}
+
 const WIDTH: u32 = 1486;
 const HEIGHT: u32 = 836;
 
@@ -157,7 +171,7 @@ impl std::ops::DerefMut for Drained<'_> {
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
     let open = OpenInfo {
-        gipa: g._entry.static_fn().get_instance_proc_addr,
+        gipa: network_loader(g),
         instance: g.instance.handle(),
         physical: g.physical,
         device: g.device.handle(),
@@ -174,6 +188,28 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
     };
     // SAFETY: the device was made with device_extend; the compute family's queue 0 is the network's alone.
     Drained { net: unsafe { Network::open(&open) }.expect("open"), device: &g.device }
+}
+
+/// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
+fn open_cpp_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> cpp_golden::Network<'a> {
+    let open = OpenInfo {
+        gipa: network_loader(g),
+        instance: g.instance.handle(),
+        physical: g.physical,
+        device: g.device.handle(),
+        queue_family: g.compute,
+        queue_index: 0,
+        frame_family: g.family,
+        model_dir: model,
+        chain,
+        fence_timeout_ms: 5000,
+        init_dispatchable: None,
+        queue_lock: None,
+        queue_user: std::ptr::null_mut(),
+        buffer_device_address_ext: false,
+    };
+    // SAFETY: the device was made with device_extend; the compute family's queue 0 is the network's alone.
+    unsafe { cpp_golden::Network::open(&open, &g.device) }.expect("open frozen C++ oracle")
 }
 
 /// Forgets a fall back to barriers when dropped: the tests after one that falls back (passing or
@@ -1286,7 +1322,7 @@ fn invalid_sizes_keep_the_current_build() {
 #[test]
 #[ignore = "RTX 5070 offscreen, explicit model directory, and exclusive gpu.lock required"]
 fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
-    use neural_forge_network::{device, graph_owner};
+    use neural_forge_network::{device, runtime::Runtime};
     use sha2::{Digest, Sha256};
     let digest = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let _one = one_at_a_time();
@@ -1315,7 +1351,7 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
     // and each run_head waits for completion before resources are released.
     let ctx = unsafe {
         device::Context::borrow(&device::Open {
-            gipa: g._entry.static_fn().get_instance_proc_addr,
+            gipa: network_loader(&g),
             instance: g.instance.handle(),
             physical: g.physical,
             device: d.handle(),
@@ -1355,14 +1391,37 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
                 continue;
             }
             let mut expected: Option<Vec<u8>> = None;
+            let mut cpp_trace = Vec::new();
+            let trace_directory = std::env::var_os("NEURAL_FORGE_NATIVE_TRACE").map(PathBuf::from);
             let mut features = Vec::new();
             for chain in [false, true] {
                 let heap_before = device_local_usage(&g);
-                let mut net = open_network(&g, &model, chain);
+                let mut net = open_cpp_network(&g, &model, chain);
                 let frame = net.build(width, height).expect("C++ build");
                 assert_eq!(frame.chained, u32::from(chain), "C++ mode as requested");
                 features = pattern(frame.features_bytes);
-                let head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[net.graph_commands()]));
+                let head = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                    if let Some(directory) = &trace_directory {
+                        launch_trace::capture_with(&g);
+                        launch_trace::begin();
+                        net.record_graph(cmd).expect("C++ diagnostic recording");
+                        let trace = launch_trace::end();
+                        std::fs::create_dir_all(directory).unwrap();
+                        std::fs::write(directory.join(format!("cpp-{width}x{height}-chain-{chain}.txt")), trace.join("\n")).unwrap();
+                        if !chain {
+                            cpp_trace = trace;
+                        }
+                    } else {
+                        d.cmd_execute_commands(cmd, &[net.graph_commands()]);
+                    }
+                });
+                if let Some(directory) = &trace_directory {
+                    std::fs::write(
+                        directory.join(format!("cpp-{width}x{height}-chain-{chain}-snapshots.txt")),
+                        launch_trace::snapshots(&g, directory, &format!("cpp-chain-{chain}")).join("\n"),
+                    )
+                    .unwrap();
+                }
                 assert!(head.as_chunks::<4>().0.iter().all(|v| f32::from_ne_bytes(*v).is_finite()), "C++ produced a non-finite head");
                 assert_eq!(net.chain_timeout_count(), 0, "C++ counter waits completed");
                 eprintln!("C++ {width}x{height} chain={chain}: features {}; head {} bytes {}", digest(&features), head.len(), digest(&head));
@@ -1389,11 +1448,16 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
             }
             let expected = expected.unwrap();
             let heap_before = device_local_usage(&g);
-            {
-                let weights = graph_owner::Weights::load(&ctx, &model, &cache).expect("Rust weights");
+            for chain in [false, true] {
+                let mut runtime = Runtime::open(&ctx, &model, &cache, chain).expect("Rust runtime");
                 let shared = neural_forge_protocol::env::var("NEURAL_FORGE_NATIVE_SHARED_ACTIVATIONS").as_deref() != Some("0");
-                let graph = graph_owner::Graph::new_sizes_with_shared_activations(&ctx, weights, &[[width, height]], shared).expect("Rust graph build");
+                runtime.build_sizes(&[[width, height]], shared).expect("Rust graph build");
+                let before_invalid = runtime.frame_at(0).unwrap();
+                assert!(runtime.build_sizes(&[[0, height]], shared).is_err());
+                assert_eq!(runtime.frame_at(0).unwrap().head, before_invalid.head, "invalid rebuild kept the current graph");
+                let graph = runtime.graph().unwrap();
                 let _drain = Drain(d);
+                assert_eq!(graph.chained(), chain, "Rust mode as requested");
                 let f = graph.frame;
                 let frame = Frame {
                     field_width: f.field_width,
@@ -1403,17 +1467,34 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
                     head: f.head,
                     head_bytes: f.head_bytes,
                     blend_scale: f.blend_scale,
-                    chained: 0,
+                    chained: u32::from(graph.chained()),
                 };
                 for inline in [false, true] {
                     let got = run_head(&g, queue, cmd, &frame, &features, |cmd| {
-                        if inline {
+                        if let Some(directory) = &trace_directory {
+                            launch_trace::begin();
+                            graph.record(cmd, true).expect("Rust diagnostic recording");
+                            let trace = launch_trace::end();
+                            std::fs::write(directory.join(format!("rust-{width}x{height}.txt")), trace.join("\n")).unwrap();
+                            eprintln!("launch counts: C++ {}, Rust {}", cpp_trace.len(), trace.len());
+                            if let Some(index) = cpp_trace.iter().zip(&trace).position(|(a, b)| a != b) {
+                                eprintln!("first differing launch {index}:\nC++ {}\nRust {}", cpp_trace[index], trace[index]);
+                            }
+                        } else if inline {
                             graph.record(cmd, true).expect("Rust inline recording");
                         } else {
                             d.cmd_execute_commands(cmd, &[graph.commands(false)]);
                         }
                     });
+                    if let Some(directory) = &trace_directory {
+                        std::fs::write(
+                            directory.join(format!("rust-{width}x{height}-snapshots.txt")),
+                            launch_trace::snapshots(&g, directory, "rust").join("\n"),
+                        )
+                        .unwrap();
+                    }
                     let n = differing(&got, &expected);
+                    assert_eq!(graph.chain_timeout_count(), 0, "Rust counter waits completed");
                     if n != 0 {
                         let mut max = 0f32;
                         let mut sum = 0f64;
@@ -1427,23 +1508,98 @@ fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
                             std::fs::write(PathBuf::from(directory).join(format!("rust-{width}x{height}-inline-{inline}.f32")), &got).unwrap();
                         }
                     }
-                    assert_eq!(n, 0, "Rust/C++ {width}x{height}, inline={inline}: differing bytes");
+                    assert_eq!(n, 0, "Rust/C++ {width}x{height}, chain={chain}, inline={inline}: differing bytes");
+                    eprintln!("Rust {width}x{height} chain={chain} inline={inline}: exact head");
+                }
+                if !chain {
+                    continue;
                 }
                 // Keep both live only for paired timings. No other C++ network
                 // is open, and Rust's loader tables are per borrowed device.
-                let mut cpp = open_network(&g, &model, true);
+                let mut cpp = open_cpp_network(&g, &model, true);
                 let cpp_frame = cpp.build(width, height).expect("C++ timing build");
                 let cpp_head = run_head(&g, queue, cmd, &cpp_frame, &features, |cmd| d.cmd_execute_commands(cmd, &[cpp.graph_commands()]));
                 assert_eq!(differing(&cpp_head, &expected), 0, "C++ timing input changed");
                 let [cpp_ms, rust_ms] = paired_graph_times(&g, queue, cmd, [cpp.graph_commands(), graph.commands(false)]);
                 let ratio = rust_ms / cpp_ms;
+                assert_eq!(graph.chain_timeout_count(), 0, "Rust timing counter waits completed");
                 eprintln!("paired {width}x{height}: C++ {cpp_ms:.6} ms; Rust {rust_ms:.6} ms; ratio {ratio:.6} (20 alternating pairs, four warm-ups)");
                 if ratio > 1.02 {
                     slower.push((width, height, ratio));
                 }
                 assert_eq!(cpp.chain_timeout_count(), 0, "C++ timing counter waits completed");
+                if width == 640 {
+                    let mut profile = None;
+                    let got = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                        profile = Some(graph.record_profiled_at(0, cmd, true, 4096).expect("Rust profiled recording"));
+                    });
+                    assert_eq!(differing(&got, &expected), 0, "profiling changed the head");
+                    let samples = profile.as_ref().unwrap().results().expect("completed Rust timestamps");
+                    assert!(!samples.is_empty() && samples.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0));
+                    eprintln!("Rust profile: {} GPU dispatch timestamps", samples.len());
+                }
+                drop(cpp);
+                if width == 640 {
+                    struct ResetRustPolicy;
+                    impl Drop for ResetRustPolicy {
+                        fn drop(&mut self) {
+                            neural_forge_network::runtime::forget_fall_back();
+                        }
+                    }
+                    let _reset_policy = ResetRustPolicy;
+                    runtime.fake_chain_timeout(false);
+                    assert_eq!(runtime.chain_timeouts().0, 1, "frame watchdog injection");
+                    let rebuilt = runtime.build_sizes(&[[width, height]], shared).expect("rebuild after frame timeout");
+                    assert!(!runtime.graph().unwrap().chained(), "frame timeout switched to barriers");
+                    assert_eq!(runtime.chain_timeouts().0, 0);
+                    assert_eq!(rebuilt[0].head_bytes, frame.head_bytes);
+                    // Exercise one live Rust owner, as the layer does. Keeping
+                    // this completed watchdog fixture as well would introduce
+                    // a third simultaneous model during the C++ comparison.
+                    drop(runtime);
+                    neural_forge_network::runtime::forget_fall_back();
+                    let mut warm_up = Runtime::open(&ctx, &model, &cache, true).expect("warm-up watchdog runtime");
+                    warm_up.fake_chain_timeout(true);
+                    warm_up.build_sizes(&[[width, height]], shared).expect("warm-up timeout retries with barriers");
+                    assert!(!warm_up.graph().unwrap().chained(), "warm-up timeout switched to barriers");
+                    assert_eq!(warm_up.chain_timeouts().0, 0);
+                    let sizes = [[960, 540], [480, 270]];
+                    eprintln!("multi-size before Rust build: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    let frames = warm_up.build_sizes(&sizes, shared).expect("two sizes on the same Rust owner");
+                    eprintln!("multi-size after Rust build: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    let mut heads = Vec::new();
+                    for [w, h] in sizes {
+                        let cpp_heap_before = device_local_usage(&g);
+                        let mut baseline = open_cpp_network(&g, &model, false);
+                        let f = baseline.build(w, h).expect("C++ two-size baseline");
+                        heads.push(run_head(&g, queue, cmd, &f, &pattern(f.features_bytes), |cmd| d.cmd_execute_commands(cmd, &[baseline.graph_commands()])));
+                        drop(baseline);
+                        assert_eq!(device_local_usage(&g), cpp_heap_before, "C++ reference retained heap bytes after close");
+                    }
+                    for slot in [1, 0, 1] {
+                        let f = frames[slot];
+                        let frame = Frame {
+                            field_width: f.field_width,
+                            field_height: f.field_height,
+                            features: f.features,
+                            features_bytes: f.features_bytes,
+                            head: f.head,
+                            head_bytes: f.head_bytes,
+                            blend_scale: f.blend_scale,
+                            chained: 0,
+                        };
+                        let got = run_head(&g, queue, cmd, &frame, &pattern(frame.features_bytes), |cmd| {
+                            d.cmd_execute_commands(cmd, &[warm_up.graph().unwrap().commands_at(slot, false)]);
+                        });
+                        assert_eq!(differing(&got, &heads[slot]), 0, "serial Rust size slot {slot} differs from C++");
+                    }
+                    drop(warm_up);
+                    eprintln!("multi-size after Rust close: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    eprintln!("Rust lifecycle: invalid rebuild preserved graph; frame/warm-up watchdogs fell back; two sizes alternated exactly against C++");
+                }
             }
             let allocations = ctx.allocation_stats();
+            eprintln!("Rust released allocation accounting: {allocations:?}");
             let heap_after = device_local_usage(&g);
             eprintln!("Rust {width}x{height}: heap before {heap_before}, after close {heap_after} bytes");
             assert_eq!(heap_after, heap_before, "Rust retained device-local memory after closing");

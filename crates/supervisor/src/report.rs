@@ -874,15 +874,17 @@ mod tests {
         assert_eq!(png.as_slice(), b"\x89PNG orig /home/alex", "a PNG is never rewritten");
         assert!(!names.iter().any(|n| n.contains("e4m3")), "never the weights");
 
-        // python3's zipfile agrees, when there is one (CI has it): an independent reader, which is the point; a Rust
-        // one written here would test the writer against itself.
-        let check = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(len(z.namelist()))";
-        match std::process::Command::new("python3").args(["-I", "-c", check]).arg(&path).output() {
-            Ok(out) => {
-                assert!(out.status.success(), "python3 zipfile: {}", String::from_utf8_lossy(&out.stderr));
-                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "11");
-            }
-            Err(_) => eprintln!("no python3: skipping the zipfile check"),
+        // zip-rs is an independent reader. Read every member through EOF so
+        // its decoder and CRC verification also check the archive's payloads.
+        let mut archive = ::zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 11);
+        for index in 0..archive.len() {
+            let mut member = archive.by_index(index).unwrap();
+            let name = member.name().unwrap().into_owned();
+            let expected = members.iter().find(|(expected, ..)| expected == &name).unwrap();
+            let mut decoded = Vec::new();
+            std::io::Read::read_to_end(&mut member, &mut decoded).unwrap();
+            assert_eq!(decoded, expected.2, "independent decoder: {name}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

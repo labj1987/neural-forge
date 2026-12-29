@@ -222,24 +222,20 @@ impl MlpCall {
             return Err("unsupported shipped MLP shape".into());
         }
         let entry = if split { "mlp_e4m3_K64_H256_N64".to_owned() } else { format!("mlp_e4m3_K{}", a.k) };
-        let mut launches = Vec::new();
-        for batch in 0..if split { a.batches } else { 1 } {
-            let args = Arguments::Mlp(Mlp {
-                p_a: a.input,
-                p_w1: a.weights[0] + u64::from(batch * a.k * a.hidden),
-                p_w2: a.weights[1] + u64::from(batch * a.hidden * a.n),
-                p_d: a.output,
-                rows: a.rows,
-                input_stride: a.input_stride,
-                input_column_base: a.input_column_base + if split { batch * a.k } else { 0 },
-                output_stride: a.output_stride,
-                output_column_offset: a.output_column_offset + if split { batch * a.n } else { 0 },
-            });
-            let mut launch = Launch::new(&entry, args, sm_count)?;
-            launch.grid[0] = if split { 1 } else { a.batches };
-            launches.push(launch);
-        }
-        Ok(launches)
+        let args = Arguments::Mlp(Mlp {
+            p_a: a.input,
+            p_w1: a.weights[0],
+            p_w2: a.weights[1],
+            p_d: a.output,
+            rows: a.rows,
+            input_stride: a.input_stride,
+            input_column_base: a.input_column_base,
+            output_stride: a.output_stride,
+            output_column_offset: a.output_column_offset,
+        });
+        let mut launch = Launch::new(&entry, args, sm_count)?;
+        launch.grid[0] = a.batches;
+        Ok(vec![launch])
     }
 }
 
