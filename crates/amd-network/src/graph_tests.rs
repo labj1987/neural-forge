@@ -38,7 +38,6 @@ fn recording_contract_matches_original_host() {
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(hex(&Sha256::digest(graph.as_bytes())), "ae242089770a7a6975d5abd9a5d000c7ec5d76a6cbab2aa5e850ed496828e22c");
     assert_eq!(hex(&Sha256::digest(runtime.as_bytes())), "82280cb9ed0db5363d3e18ac89b5fb4303382ca9c9579a07991c61394504c4a7");
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
     let transfer = section(&runtime, "Transfer transfer_mode(", "}  // namespace");
     let formats: Vec<_> = (0..=184).chain([1_000_340_000, 1_000_340_001, i32::MAX]).collect();
     let mut constants = String::new();
@@ -48,16 +47,17 @@ fn recording_contract_matches_original_host() {
             writeln!(constants, "constexpr VkFormat {name} = {raw};").unwrap();
         }
     }
-    let cpp = std::fs::read_to_string(tracker.join("recording-oracle/main.cpp.in"))
-        .expect("test-only original adapter")
-        .replace("@FORMATS@", &constants)
-        .replace("@TRANSFER@", transfer)
-        .replace("@PUSH@", section(&graph, "struct PushFSwin {", "// ---- CCSplitSwin16HFfwd's three matrices"))
-        .replace("@TCHAIN@", section(&graph, "static bool tchain_kern(", "#ifndef NR_PERSIST_DF"))
-        .replace("@FACTORY@", section(&graph, "void NrSession::create_kernels(", "// A runtime at another source extent"))
-        .replace("@PATCH@", section(&runtime, "    void patch_push(", "    void controls(const Controls& c)"))
-        .replace("@TEMPORAL@", section(&runtime, "        t.pre_buffers =", "        if (!t.post16_pp[0].device)"));
-    let temp = tempfile::Builder::new().prefix("recording-oracle-").tempdir_in(tracker).unwrap();
+    let cpp =
+        std::fs::read_to_string(Path::new(&std::env::var_os("NEURAL_FORGE_TEST_AMD_ORACLES").expect("explicit oracle templates")).join("recording.cpp.in"))
+            .expect("test-only original adapter")
+            .replace("@FORMATS@", &constants)
+            .replace("@TRANSFER@", transfer)
+            .replace("@PUSH@", section(&graph, "struct PushFSwin {", "// ---- CCSplitSwin16HFfwd's three matrices"))
+            .replace("@TCHAIN@", section(&graph, "static bool tchain_kern(", "#ifndef NR_PERSIST_DF"))
+            .replace("@FACTORY@", section(&graph, "void NrSession::create_kernels(", "// A runtime at another source extent"))
+            .replace("@PATCH@", section(&runtime, "    void patch_push(", "    void controls(const Controls& c)"))
+            .replace("@TEMPORAL@", section(&runtime, "        t.pre_buffers =", "        if (!t.post16_pp[0].device)"));
+    let temp = tempfile::Builder::new().prefix("recording-oracle-").tempdir().unwrap();
     let file = temp.path().join("main.cpp");
     let binary = temp.path().join("oracle");
     std::fs::write(&file, cpp).unwrap();

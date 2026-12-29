@@ -2,7 +2,7 @@ PengVIn kernel-import and setup code
 
 The NVX module/function ownership and setup-only kernel compiler integration
 are adapted from PengVIn commit 33463871a163d6d53eb818ddc096ff6c3dc62b2e:
-crates/pengvin-vk/src/vk/cuda.rs and apps/pengvin/src/setup/kernels.rs.
+the Vulkan CUDA module owner and setup kernel compiler.
 PengVIn and its contributors retain their GPL-3.0-or-later licence; its complete
 licence text is retained in LICENSE-GPL. The numerical native graph, execution
 records and native/kernels.rs retain the separate OpenDLSS-NR MIT notice.

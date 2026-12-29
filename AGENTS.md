@@ -82,8 +82,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   later queued work even without WAIT). Lock each queue call only. Prefer even one unused compute
   queue over sharing. AMD uses the same reserve-or-share selection.
   Physical features and successful create inputs decide admission, not a driver name.
-  See `.tracker/NVK-CAPABILITIES.md` for the stock/patched-driver distinction and
-  the current report for actual hardware proof. No older NVIDIA or AMD card path
+  See [docs/NVK_DRIVER.md](docs/NVK_DRIVER.md) for the stock/patched-driver distinction and
+  hardware validation scope. No older NVIDIA or AMD card path
   is added by the NVX cache.
 - The Rust graph's counter edges and activation lifetimes change together: launches between actual
   barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4

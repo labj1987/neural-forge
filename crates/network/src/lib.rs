@@ -1,4 +1,4 @@
-//! Neural Forge's Rust network implementation, reused from peng-nrport 33463871.
+//! Neural Forge's Rust network implementation, reused from the accepted Rust reference 33463871.
 //! OpenDLSS-NR's graph, tensor transformations and PTX generators retain their
 //! MIT licence and attribution (LICENSE-MIT, NOTICE). Model validation is AGPL.
 use ash::vk;

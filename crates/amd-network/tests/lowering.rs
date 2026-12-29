@@ -49,8 +49,7 @@ fn invoke(binary: &Path, arg: &str, input: &str) -> String {
 #[test]
 #[ignore = "explicit original-source C++ CPU oracle; run through the build wrapper"]
 fn geometry_and_persistent_tables_match_original_host() {
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
-    let temp = tempfile::Builder::new().prefix("lowering-oracle-").tempdir_in(tracker).unwrap();
+    let temp = tempfile::Builder::new().prefix("lowering-oracle-").tempdir().unwrap();
     let cpp = temp.path().join("main.cpp");
     let binary = temp.path().join("oracle");
     std::fs::write(&cpp, oracle_source()).unwrap();

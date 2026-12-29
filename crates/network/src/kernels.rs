@@ -2,7 +2,7 @@
 //! sources directly through VK_NV_cuda_kernel_launch on the borrowed game device.
 include!(concat!(env!("OUT_DIR"), "/nr_kernels.rs"));
 
-// Setup cache and receipts reuse peng-nrport 33463871 native/kernels.rs. Only
+// Setup cache and receipts reuse the accepted Rust reference 33463871 native/kernels.rs. Only
 // Blackwell is admitted here; no older-card backend is enabled by this cache.
 use sha2::{Digest, Sha256};
 use std::{

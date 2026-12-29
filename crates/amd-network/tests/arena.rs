@@ -2,7 +2,6 @@ use neural_forge_amd_network::arena::{Accesses, Dispatch, Layout, Probe, Span};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::Path,
     process::{Command, Stdio},
 };
 mod common;
@@ -158,8 +157,7 @@ fn oracle_source() -> String {
 #[test]
 #[ignore = "explicit original-source C++ arena oracle; run through the build wrapper"]
 fn arena_offsets_match_original_host() {
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
-    let temp = tempfile::Builder::new().prefix("arena-oracle-").tempdir_in(tracker).unwrap();
+    let temp = tempfile::Builder::new().prefix("arena-oracle-").tempdir().unwrap();
     let cpp = temp.path().join("main.cpp");
     let binary = temp.path().join("oracle");
     std::fs::write(&cpp, oracle_source()).unwrap();

@@ -2,10 +2,10 @@
 
 The application host, Vulkan layer/framework, native network owners, tensor
 preparation, PTX generators and development tasks are Rust. The C++ network,
-volk, vendor C headers and their build/fetch step are removed. The external
-frozen C++ build and comparison oracle stay in `~/scratch/nf-golden` until release.
-The AMD crate/model preparation is imported; its production frame connection
-and the NVK launch path remain open in `.tracker/NFRUST-REPORT.md`.
+volk, vendor C headers and their build/fetch step are removed.
+Both NVIDIA and AMD owners are connected to the production layer. NVIDIA's
+Rust output passed comparison against the frozen C++ reference; the NVK driver
+requirements and validation scope are in [NVK_DRIVER.md](NVK_DRIVER.md).
 
 The remaining languages and data have specific jobs:
 

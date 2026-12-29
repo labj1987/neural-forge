@@ -3,7 +3,6 @@ use neural_forge_amd_network::blob::Blob;
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
-    path::Path,
     process::{Command, Stdio},
 };
 mod common;
@@ -19,8 +18,7 @@ fn sparse_weight_arena_matches_original_host() {
     let end = start + graph[start..].find("std::shared_ptr<const GraphCore> NrSession::make_core").unwrap();
     let hash = &graph[start..end];
     let cpp = common::oracle_template("blob.cpp.in").replace("@CLASS@", class).replace("@HASH@", hash);
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
-    let temp = tempfile::Builder::new().prefix("blob-oracle-").tempdir_in(tracker).unwrap();
+    let temp = tempfile::Builder::new().prefix("blob-oracle-").tempdir().unwrap();
     let file = temp.path().join("main.cpp");
     let binary = temp.path().join("oracle");
     std::fs::write(&file, cpp).unwrap();

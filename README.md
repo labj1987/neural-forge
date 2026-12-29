@@ -27,7 +27,7 @@ NVIDIA's own runtime. Read [Legal](#legal) before you use it.
   `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8` (tested with
   620.85.02), or AMD RDNA 4 with RADV for the finished-frame
   path. Blackwell also supports NVK when the driver offers `VK_NVX_binary_import`;
-  stock NVK does not advertise it by default. See the [driver and validation notes](.tracker/NFRUST-REPORT.md).
+  stock NVK does not advertise it by default. See the [driver and validation notes](docs/NVK_DRIVER.md).
   Other devices remain inactive.
 - Steam with Proton 10 or newer (GE-Proton10+, Proton-CachyOS, Valve's Proton 10/11 or Proton Experimental:
   the Neural Forge Proton is made from it), and 64-bit games. Native Linux games run without Proton. Flatpak Steam cannot
@@ -40,7 +40,12 @@ Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
 RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
 RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
 stock NVK is untested and lacks the support listed in
-[the NVK capability inventory](.tracker/NVK-CAPABILITIES.md).
+[the NVK capability inventory](docs/NVK_DRIVER.md).
+
+Shadow Warrior 3: Definitive Edition is tested under Proton on RTX 5070 with
+NVIDIA 620.85.02: 88 fps in the first level at 2560×1440, before the upscaler
+at 1488×836 inside DLSS (29 December 2026, Neural Forge 5.0.0). F11 also toggles
+the game's own window mode.
 
 ## Install
 

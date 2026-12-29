@@ -17,6 +17,8 @@ disagree, the more recent measurement wins.
 - [MEASURED_RESULTS.md](MEASURED_RESULTS.md): the newest release's frame rates, GPU time and video
   memory in GTA V Enhanced, Crimson Desert and Hogwarts Legacy, and the network on its own.
 
+- [NVK_DRIVER.md](NVK_DRIVER.md): stock Mesa capabilities, the tested patched driver, kernel requirements and validation.
+
 ## How it works
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): the layer, the shared-memory channel (versions 1-20), both

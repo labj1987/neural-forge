@@ -12,7 +12,7 @@ Refs read:
 - `main` = `origin/main` at `328d084` (2.0.10).
 - `native-backend` = `origin/native-backend` at `0d212f0` (the OpenDLSS-NR backend).
 
-Citations are `ref:path:line` at those commits. Uncommitted work on LordNikon's `native-backend` working copy was
+Citations are `ref:path:line` at those commits. Uncommitted work on test-host's `native-backend` working copy was
 not audited.
 
 The reference facts come from a static analysis (REA + Ghidra) of one DLL build. They are taken as given; this
@@ -25,7 +25,7 @@ The helper loads `<bin_dir>\nvngx_dlssnr.dll` (`main:crates/helper/src/ngx.rs:27
 `<data_dir>/binaries` when that line is absent (`main:crates/supervisor/src/lib.rs:262,270`;
 `main:crates/supervisor/src/paths.rs:57-58`).
 
-On LordNikon, config.ini has `binaries=/home/alex/.local/share/neural-forge/binaries`. The file there:
+On test-host, config.ini has `binaries=/home/alex/.local/share/neural-forge/binaries`. The file there:
 
 | | Value |
 |---|---|
@@ -303,7 +303,7 @@ depth and `DepthInverted=0` on the helper. That only affects frames with history
    - Size: 1-2 files, about 20 lines.
    - No effect at 1 pass.
 
-## 4. Not determined from the code, and the runtime test on LordNikon that settles each
+## 4. Not determined from the code, and the runtime test on test-host that settles each
 
 1. **Whether DLSSNR 310.8's history responds to MVec at all.** Pre-upscaler path in GTA V, a steady pan, captures
    with "Estimate motion vectors" on and off. Identical output, or no change in ghosting, means real vectors would

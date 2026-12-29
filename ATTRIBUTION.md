@@ -21,9 +21,9 @@ The Rust model and network source in `crates/model`, `crates/network` and
 `0ac89023` and OpenDLSS-NR by maan (`9d08f41`). OpenDLSS-NR's MIT copyright,
 permission text and original notice remain with the graph and generators.
 The NVX limit selection and split-512 PTX layouts also follow the accepted
-PengVIn nrjoin round-5 sources (29 December 2026), retaining the same numerical
-MIT credit. `crates/network/UPSTREAM.md` records the adaptation and the report
-records its local source/driver identities.
+PengVIn reference sources (29 December 2026), retaining the same numerical
+MIT credit. `crates/network/UPSTREAM.md` records the adaptation;
+[the driver notes](docs/NVK_DRIVER.md) record the validation scope.
 The Rust native tensor shaders (`gemm_mlp.comp`, `ops.comp` and their GLSL
 helpers) are copied unchanged from this project's OpenDLSS-NR tree. The native
 counter edges and status decoder follow its graph and kernel host code, with
@@ -49,7 +49,7 @@ the comparison oracle remains outside this repository until release.
 | [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (maan), MIT, commit `9d08f41`: `docs/frame.md` read, no code or constants copied | **The reset rule** in `crates/protocol/src/history.rs` (1.0.1): the model's history counts only for the frame that directly follows it. OpenDLSS-NR's pipeline gives a first frame, a reset, or a pixel with no previous position a blend weight of zero, and keeps that "has history" decision separate from the motion value. NGX exposes only a whole-frame `DLSSNR.Reset`, so Neural Forge applies the same rule per frame: it resets on the first evaluate after a request went unevaluated or after a pause longer than 500 ms. The full comparison is in `docs/OPENDLSS_REVIEW.md`. The MIT text is OpenDLSS-NR's `LICENSE`, shipped in the AppImage's `THIRD_PARTY_LICENSES.txt`. |
 | [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (maan), MIT, commit `9d08f41`, transferred through the accepted PengVIn Rust port `33463871` | **The native network**: graph, scheduler, arenas, launch/frame owners and GLSL in `crates/network`; Rust PTX generators in `crates/ptx`. The original MIT texts/notices ship in the licence bundle. Committed SPIR-V and Rust-generated PTX are embedded into the layer; NVIDIA code and base weights are excluded. `crates/network/UPSTREAM.md` and the historical adaptation record identify the changes. |
 | [vk-layer-for-rust](https://github.com/google/vk-layer-for-rust) (Google LLC), Apache-2.0, commit `102d87c`: **source taken in and developed here** (in `third_party/vk-layer-for-rust`; a git dependency at that commit until 3.8.6) | **The layer framework** (`crates/layer`'s `vulkan-layer`): the loader's layer interface, the dispatch tables and the hooks generated from the Vulkan registry, with its procedural macros and its generator. The changes made when it was taken in are listed in `third_party/vk-layer-for-rust/UPSTREAM.md`, and each changed file carries a "Modified for Neural Forge" note. Its `LICENSE` ships in the AppImage's `THIRD_PARTY_LICENSES.txt`. |
-| [DLSSNR-AMD](https://github.com/mochizuki0323/DLSSNR-AMD) (mochizuki0323), MIT, `abefa733` (0.1.2-alpha-hotfix), Rust port reused from peng-nfamd | **Activation memory** (`NfNative::shareActivations`, `Graph::trackLifetimes`): the network's activations placed in one block by the barrier intervals they are used in (NATIVE_BACKEND.md, "Activation memory"). |
+| [DLSSNR-AMD](https://github.com/mochizuki0323/DLSSNR-AMD) (mochizuki0323), MIT, `abefa733` (0.1.2-alpha-hotfix), accepted Rust port | **Activation memory** (`NfNative::shareActivations`, `Graph::trackLifetimes`): the network's activations placed in one block by the barrier intervals they are used in (NATIVE_BACKEND.md, "Activation memory"). |
 | [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (maan), MIT: its documentation of the proxy transform read, **design only, no code** | **The pre-upscaler path's HDR encode** (2.0; `crates/layer/src/preupscale/hdr.rs`, `shaders/preupscale_encode.comp` and `preupscale_decode.comp`): the scene divided by a paper white, the per-channel shoulder above 0.75 (`0.75 + 0.25 (1 - exp(-5.770780 (v - 0.75)))`) and sRGB before the model, as OpenDLSS-NR documents its proxy; the inverse on write-back, the exposure multiply and the paper white of 3 are this project's own, chosen by measurement on GTA V Enhanced (`docs/PRE_UPSCALER_DESIGN.md`, "E1b"). |
 | [RTX Remix](https://github.com/NVIDIAGameWorks/dxvk-remix) (NVIDIA), MIT, commit `bbd74a1`: `src/dxvk/shaders/rtx/pass/tonemap/tonemapping_fast_tonemapping.comp.slang`, `tonemapping_inverse_tonemapping.comp.slang` and `tonemapping.slangh` (`ACESFilmApproximation`), and `src/dxvk/rtx_render/rtx_dlss_neural_rendering.h` read; **formulas ported** | **The ACES transfer before the upscaler** (`crates/layer/src/preupscale/hdr.rs`'s `ACES` and `aces`, `shaders/preupscale_encode.comp`, `preupscale_decode.comp` and `preupscale_cache_capture.comp`): the exposed value through Narkowicz's ACES fit (a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14, saturated, per channel) and sRGB before the model; the decode as the ratio inverse, the answer's linear value times the original pixel's `x / max(ACES(x), 1e-6)` divided by the exposure; the highlight recovery, `smoothstep(1, 8, peak exposed channel) * smoothstep(0.75, 0.99, peak encoded channel)` blending back to the original; and its sanitising of invalid values. The **Remix strength preset** (`crates/supervisor/src/presets.rs`) is Remix's defaults for its neural rendering (intensity 1, structure 0.7, tone 0.3, character structure 0.5). The exposure scale tied to the paper white and the brightness setting is this project's own. Remix's MIT notice is in the ported shaders' and module's comments. |
 | [DLSS5oneclick-forlinux](https://github.com/Mhsbrian/DLSS5oneclick-forlinux) (Copyright (c) 2026 Faisal Bahashwan), MIT, commit `b0f16ff`: `src/diagnose.rs` read, **technique only, no code** | **How `doctor` reads logs** (`crates/supervisor/src/doctor.rs`, `crates/protocol/src/state_log.rs`): every finding is driven by the component's own log grammar matched exactly, the newest matching line is the verdict, and the tests feed lines that only contain a match as substring traps. The checks, the state log and its grammar are this project's own. Its MIT license permits this use; the notice: "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction ... The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software." |
@@ -230,24 +230,24 @@ glslang (BSD-3-Clause and others) rebuilds committed shader assets during develo
 
 
 `crates/amd-network` imports the accepted Rust RDNA 4 host, shaders, structural
-tables and model preparation from the task's `peng-nfamd` worktree. The original
+tables and model preparation from the accepted RDNA 4 Rust reference. The original
 MIT text stays in `LICENSE-MIT`; `UPSTREAM.md` identifies each transferred part.
 The accepted frame owner and the original compute-blit shader provide the
 finished-frame network and colour ingress on RADV's compute queues.
 The shared Setup/CLI operation prepares its four packs from the user's own DLL
 below Neural Forge's model directory. The layer selects this owner for RDNA 4/RADV
 finished frames, with history reset every frame; manager card/game validation is
-recorded separately from source integration in `.tracker/NFRUST-REPORT.md`.
+recorded separately from source integration in [the validation results](docs/MEASURED_RESULTS.md).
 
 
 The NVX ownership border (`crates/network/src/launch.rs`) and setup compiler
 integration (`crates/supervisor/src/nvk.rs`) adapt PengVIn commit
 `33463871a163d6d53eb818ddc096ff6c3dc62b2e`, GPL-3.0-or-later, specifically
-`vk/cuda.rs` and `setup/kernels.rs`. Its licence and part-specific notice are
+the Vulkan module owner and setup kernel compiler. Its licence and part-specific notice are
 retained as `crates/network/LICENSE-GPL` and `NOTICE-PENGVIN` and included in
 the generated application licence listing. The source-keyed kernel receipts
 reuse the same reference's MIT native/kernels.rs. Normal builds embed PTX and
 SPIR-V, while Setup or the first-start background worker on a binary-import device compiles cubins into
 Neural Forge's data directory with the pinned compiler. No downloaded compiler
 or NVIDIA DLL is shipped by the application. Driver/card proof remains separate
-from source integration; see `.tracker/NFRUST-REPORT.md`.
+from source integration; see [the validation results](docs/MEASURED_RESULTS.md).

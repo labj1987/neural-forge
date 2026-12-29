@@ -1,5 +1,5 @@
 //! Neural Forge model extraction and validation.
-//! Reused from the accepted Rust network port, peng-nrport 33463871.
+//! Reused from the accepted Rust network port, the accepted Rust reference 33463871.
 pub mod model;
 pub mod model_shape;
 mod paths;

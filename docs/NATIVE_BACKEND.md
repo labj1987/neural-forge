@@ -34,7 +34,7 @@ ViT GEMM tile and C256 route. The native CUDA schedule/layout stays unchanged.
 NVX also supports a combined graphics/compute family, with the existing queue
 lock when sharing is necessary. Missing driver features appear in Doctor and
 Status. Stock versus patched NVK capabilities and the exact card proof are
-recorded in `.tracker/NVK-CAPABILITIES.md` and `.tracker/NFRUST-REPORT.md`.
+recorded in [NVK_DRIVER.md](NVK_DRIVER.md) and [the validation results](MEASURED_RESULTS.md).
 
 ## Build and development
 
@@ -59,7 +59,8 @@ both synchronization modes and inline/secondary recording. Boundary captures
 (79 full / 38 small) also matched. Paired timings stayed within the 2% requirement,
 and tracked allocations and added heap returned to zero on close. The developer's
 unfused intermediate diagnostic schedule is removed; boundary captures replace it.
-Detailed commands, scope and remaining driver work are in `.tracker/NFRUST-REPORT.md`.
+Driver requirements and validation scope are in [NVK_DRIVER.md](NVK_DRIVER.md) and
+[the measured results](MEASURED_RESULTS.md).
 
 The [historical C++ engineering record](history/native-backend-cpp.md) preserves
 prior design decisions and measurements; it does not describe the current build.

@@ -114,10 +114,9 @@ The layer connects this crate's Runtime/Owner at finished frames on RDNA 4/RADV.
 NVIDIA alone supports injection inside the upscaler. The layer disables AMD
 history and uses the original compute-blit shader on its own compute queues.
 The manager's layer/crate precomposition proof is `amd_finished_card_proof` in
-the layer tests; it is ignored on lavapipe. See the current NFRUST report for
-validation actually run. The test-only `card` example supplies common deterministic
+the layer tests; it is ignored on lavapipe. See [the measured results](../../docs/MEASURED_RESULTS.md) for game validation. The test-only `card` example supplies common deterministic
 fixtures/transfers for the Rust host and ORIGINAL complete C++ Runtime through
-`.tracker/card/host.cpp`. `cargo xtask amd-card-bundle` builds that test folder;
+the external original-source card adapter. `cargo xtask amd-card-bundle` builds that test folder;
 the example's `compare` command compares actual output bytes for both history
 precisions and removes each passing case's raw files.
 `compare-formats` additionally covers byte/sRGB formats and `compare-engine`
@@ -128,25 +127,25 @@ configuration and pipeline caches are private per case; immutable shaders and
 the user's prepared pack are hard-linked into that temporary root, because its
 canonical-path checks reject symlinks outside the root. An explicit allocation limit is not a guaranteed
 driver-inclusive VRAM ceiling; see the bundle README and NFAMD report.
-The test-only original C++ planner is under `.tracker/plan-oracle`, outside the product.
+The test-only original C++ planner is under the external plan oracle, outside the product.
 The CPU `plan_parity` example checks complete plan text against that original;
 it does not compare network pixels or measure GPU performance.
 The separate `weight_parity` example compares only the listed load-time byte
 transforms against original C++ functions and loops, using synthetic inputs.
 The ignored integration tests in `tests/{arena,blob,lowering,push}.rs` extract
 original blocks from the task's source checkout, with test-only scaffolds in
-`.tracker/lowering-oracle`. None is the original whole-network runtime runner.
+the external lowering oracle. None is the original whole-network runtime runner.
 They require that scaffold folder when invoked explicitly; ordinary tests have
-no compile-time dependency on the ignored `.tracker` directory.
+no compile-time dependency on private evidence directories.
 `tests/materialize.rs` additionally extracts the ORIGINAL complete initial
 lowering loop through matrix packing, persistent merging, arena placement,
 tile-counter linking and final shader routing into
-`.tracker/lowering-oracle`'s test-only adapter. It uses synthetic records and
+the external lowering oracle's test-only adapter. It uses synthetic records and
 no Vulkan calls; it is not a frame runner.
 
 ## Neural Forge integration
 
-Imported from the task's `peng-nfamd` amd-rdna4 worktree on 28 December 2026.
+Imported from the accepted RDNA 4 Rust reference on 28 December 2026.
 The shared GUI/CLI model operation invokes the existing preparation code on
 its background executor. Doctor/window admission findings reuse Support::query.
 `device_contract.rs` reuses the NVIDIA port's proven read-only chain copier with
@@ -159,6 +158,5 @@ release. No neural shader, SPIR-V or weight table changed. Layer controls retain
 the application's existing 0..4 range at the owner boundary.
 
 Ignored original-source CPU comparisons read their scaffolds from the explicit
-`NEURAL_FORGE_TEST_AMD_ORACLES` directory (the reference job's external
-`.tracker/lowering-oracle`), with original source at `NEURAL_FORGE_TEST_AMD_SOURCE`.
+`NEURAL_FORGE_TEST_AMD_ORACLES` directory (the external lowering oracle), with original source at `NEURAL_FORGE_TEST_AMD_SOURCE`.
 No C++ scaffold or original host is copied back into this application tree.

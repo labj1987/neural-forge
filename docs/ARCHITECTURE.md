@@ -31,7 +31,7 @@ flowchart LR
 | Part | Crate | What it does |
 |---|---|---|
 | Vulkan layer, inside the game | `crates/layer` | Hooks device creation, command recording, `vkQueueSubmit` and `vkQueuePresentKHR`. Holds DLSS's input and runs the network on it before the upscaler; after the upscaler, captures frames, answers them with the network on a thread of its own (`preupscale/native_post.rs`) and composites the answer back. x86_64 only. |
-| Network | `crates/native`, `crates/network` | Rust implementation of the OpenDLSS-NR graph and device owners, with GLSL and Rust-generated PTX kernels: loads the extracted weights, records the graph, runs it on the game's device. The native facade passed frozen-oracle comparison; see `.tracker/NFRUST-REPORT.md` for evidence and remaining driver work. |
+| Network | `crates/native`, `crates/network` | Rust implementation of the OpenDLSS-NR graph and device owners, with GLSL and Rust-generated PTX kernels: loads the extracted weights, records the graph, runs it on the game's device. The native facade passed frozen-oracle comparison; see [the validation results](MEASURED_RESULTS.md) for game measurements. |
 | GUI | `crates/gui` | Settings app (GPUI, through gpui-kit). Reads and writes live settings in shared memory, shows status, extracts the model. |
 | CLI | `crates/cli` | `neural-forge-cli`: install, model extraction, `doctor`, profiles, and `shmctl` for live settings. |
 | Supervisor | `crates/supervisor` | Library shared by GUI and CLI: paths, config, the channel's path, the model's extraction, installs the layer. |
@@ -1048,7 +1048,7 @@ owner's float output feeds the common compositor directly, without applying
 NVIDIA's residual or style a second time. Every completed primary is reset
 before its finished-frame claim is released, so rebuild/close retains no
 executable recording naming retired AMD resources. Card proof is the ignored
-`amd_finished_card_proof` test; see `.tracker/NFRUST-REPORT.md` for actual results.
+`amd_finished_card_proof` test; see [the validation results](MEASURED_RESULTS.md) for game measurements.
 
 At full model resolution, AMD capture, network input and answer composition share
 device-local buffers through `resident_frame`. SHM carries request metadata; its

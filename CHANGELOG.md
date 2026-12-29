@@ -1,34 +1,22 @@
 # Neural Forge changelog
 
-Development work (not released): the network now runs in Rust. The C++
-backend and its build toolchain are removed. Frozen C++ comparisons cover both
-networks on NVIDIA's driver and the tested patched NVK driver. NVK prepares missing
-kernels in the background on first start and reports preparation or failures in
-Status and diagnosis. RDNA 4 with RADV
-runs on the finished frame without history; full-resolution frames stay on the
-GPU at full and reduced model resolutions. Frame hold and pipelined mode are slower on AMD.
-Status reports GPU and CPU time separately and shows initial network preparation
-progress. Private installs leave other installs' Proton copies untouched and
-explain skipped copies. Games that present on the only queue available to the
-network now receive edited frames on NVK and AMD too.
-The model starts on shared queues without waiting for GPU completion in the game's
-present call; a frame passes through untouched while its network slot is busy.
-Shared-queue captures and series read back in the background after the GPU finishes.
-Setup warms the AMD pipeline cache for the local RDNA 4/RADV card.
-Reduced model resolutions also compose on shared queues. Resize and stalled-frame
-teardown retain the correct GPU resources, and an unsupported second card no longer
-puts its error on the running card's status.
+## 5.0.0 — 2026-12-29
 
-Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
-2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;
-RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
-RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
-stock NVK is untested and lacks the support listed in
-[the NVK capability inventory](.tracker/NVK-CAPABILITIES.md).
+**Neural Forge now runs on AMD, and its network is written in Rust**
 
-One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
-previously filed under "Unreleased" phase headings and are grouped by the release that
-first shipped them; their phase is kept as a subheading.
+- AMD: Radeon RX 9000 and other RDNA 4 cards with Mesa's RADV driver run the network on the finished frame. It works in any Vulkan game the layer supports and needs nothing from the game. Placement before the upscaler stays NVIDIA only. There is no history between frames there, so the picture can be a little less steady than on NVIDIA. Frame hold and pipelined mode are slower on AMD.
+- NVIDIA's open driver (NVK): the network runs on RTX 50 when the driver has what it needs. A stock Mesa may not have it yet; Diagnose says what is missing. Tested with PengVIn's patched NVK only.
+- The network's C++ code is gone. The Rust version gives the same picture on NVIDIA's driver, compared at nine sizes from 640x360 to 4K with both networks, at the same speed.
+- Games that offer only one graphics queue now get the network too. The game never waits for the network there: a frame it is not ready for is shown unchanged.
+- The first start on a new driver or card prepares the network in the background and says so in the Status tab. Setup does it ahead of time on AMD.
+- The Status tab, Diagnose and `shmctl status` say which network runs, why it does not, and show GPU and CPU time separately.
+- An unsupported second card no longer puts its error on the card the game runs on.
+- Captures and capture series work on every route.
+- Installing into another data folder leaves the Proton copies of your normal install alone.
+
+**Thanks**
+
+- The AMD network is based on DLSSNR-AMD by mochizuki0323 (MIT).
 
 ## 4.7.1 — 2026-12-13
 

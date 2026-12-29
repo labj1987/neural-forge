@@ -1,7 +1,7 @@
 # PTX generator source
 
-Copied from peng-nrport commit `33463871a163d6d53eb818ddc096ff6c3dc62b2e`:
-`crates/pengvin-vk/native/ptx-generator`. Its Rust generators and tests match
+Copied from the accepted Rust reference commit `33463871a163d6d53eb818ddc096ff6c3dc62b2e`:
+the reference PTX generator. Its Rust generators and tests match
 Neural Forge `0ac89023`'s `third_party/opendlss-nr/ptx`. The package/module name
 and source-location documentation change here; the test interpreter's equivalent
 guard is expressed with `is_some_and` to satisfy this toolchain's clippy.

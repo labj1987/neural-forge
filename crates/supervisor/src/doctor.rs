@@ -2857,10 +2857,10 @@ mod tests {
     }
 
     const XID_LOG: &str = "\
-2026-10-10T10:25:59-04:00 LordNikon kernel: NVRM: Xid (PCI:0000:01:00): 13, pid=1, name=Wukong.exe, Graphics Exception
-2026-10-10T10:26:00-04:00 LordNikon kernel: usb 1-1: a line that says Xid (PCI:0000:01:00): 99, but is not the driver's
-2026-10-10T14:03:24-04:00 LordNikon kernel: NVRM: Xid (PCI:0000:01:00): 32, pid=2, name=Remnant2.exe, Channel ID 0x15
-2026-10-10T14:15:00-04:00 LordNikon kernel: NVRM: Xid (PCI:0000:01:00): 109, pid=860236, name=HogwartsLegacy., channel 0x00000015, errorString CTX SWITCH TIMEOUT, Info 0x1c018
+2026-10-10T10:25:59-04:00 test-host kernel: NVRM: Xid (PCI:0000:01:00): 13, pid=1, name=Wukong.exe, Graphics Exception
+2026-10-10T10:26:00-04:00 test-host kernel: usb 1-1: a line that says Xid (PCI:0000:01:00): 99, but is not the driver's
+2026-10-10T14:03:24-04:00 test-host kernel: NVRM: Xid (PCI:0000:01:00): 32, pid=2, name=Remnant2.exe, Channel ID 0x15
+2026-10-10T14:15:00-04:00 test-host kernel: NVRM: Xid (PCI:0000:01:00): 109, pid=860236, name=HogwartsLegacy., channel 0x00000015, errorString CTX SWITCH TIMEOUT, Info 0x1c018
 ";
 
     #[test]

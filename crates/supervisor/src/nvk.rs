@@ -1,4 +1,4 @@
-//! Background NVX preparation, reusing peng-nrport 33463871 setup/kernels.rs:
+//! Background NVX preparation, reusing the setup kernel compiler from the accepted Rust reference 33463871:
 //! pinned ptxas archive, SHA-256, extraction and compiler flags (GPL-3.0-or-later;
 //! crates/network/NOTICE-PENGVIN and LICENSE-GPL). No compiler or
 //! downloaded NVIDIA file is embedded. Compilation stays on a background worker.

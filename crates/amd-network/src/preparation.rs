@@ -366,11 +366,10 @@ mod oracle {
     fn unpacking_matches_original_linux_tools() {
         let source = PathBuf::from(std::env::var_os("NEURAL_FORGE_TEST_AMD_SOURCE").expect("read-only DLSSNR-AMD v0.1.2 source directory"));
         let tools = source.join("linux/package/model-tools");
-        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
         let mut total_bytes = 0u64;
         let mut total_entries = 0;
         for model in [Model::Full, Model::Small] {
-            let work = tempfile::Builder::new().prefix("amd-unpack-oracle-").tempdir_in(&scratch).unwrap();
+            let work = tempfile::Builder::new().prefix("amd-unpack-oracle-").tempdir().unwrap();
             let root = work.path();
             std::fs::create_dir_all(root.join("inventory/weights")).unwrap();
             std::fs::create_dir_all(root.join("graph")).unwrap();

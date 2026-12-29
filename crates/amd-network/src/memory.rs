@@ -544,7 +544,7 @@ mod lavapipe_tests {
     fn pipeline_cache_roundtrip_replacement_and_bad_files() {
         let owner = fixture();
         let ctx = owner.ctx.as_ref().unwrap();
-        let work = tempfile::Builder::new().prefix("amd-cache-test-").tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tracker")).unwrap();
+        let work = tempfile::Builder::new().prefix("amd-cache-test-").tempdir().unwrap();
         let path = work.path().join("pipelines.bin");
         assert!(!ctx.load_pipeline_cache(&path).unwrap(), "missing starts fresh");
         let saved = ctx.save_pipeline_cache(&path).unwrap();

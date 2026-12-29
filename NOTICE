@@ -1,6 +1,6 @@
 Neural Forge is licensed under AGPL-3.0-or-later (LICENSE).
 
-The Rust network source is reused from peng-nrport commit
+The Rust network source is reused from the accepted Rust reference commit
 33463871a163d6d53eb818ddc096ff6c3dc62b2e, derived from Neural Forge
 0ac89023d4800cf179a4d0c1850f2336573658af and OpenDLSS-NR by maan,
 9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1.
@@ -29,7 +29,7 @@ OpenDLSS-NR's MIT graph; the application's capture readback/ownership adapter
 remains AGPL-3.0-or-later.
 
 The RDNA 4 Rust network/model pack preparation in crates/amd-network is reused
-from peng-nfamd (amd-rdna4), derived from DLSSNR-AMD v0.1.2-alpha-hotfix
+from the accepted RDNA 4 Rust reference (amd-rdna4), derived from DLSSNR-AMD v0.1.2-alpha-hotfix
 abefa733b86ade1a494f1a1d333a01c81adf4720, Copyright (c) 2026 mochizuki0323.
 Its original MIT licence is retained in crates/amd-network/LICENSE-MIT.
 The shaders and structural tables retain that notice; no base model weights or
@@ -43,7 +43,7 @@ crates/network/NOTICE-PENGVIN and LICENSE-GPL. The covered parts retain those
 terms; the combined application is AGPL-3.0-or-later (GPLv3 section 13).
 
 NVX shared-memory/workgroup route selection and split-512 PTX weight layouts
-follow PengVIn nrjoin round 5 (29 December 2026), preserving the numerical
+follow the accepted PengVIn reference (29 December 2026), preserving the numerical
 OpenDLSS-NR MIT notices above. No new third-party dependency was introduced.
 
 The same credited NVX setup operation is reused by first-start background

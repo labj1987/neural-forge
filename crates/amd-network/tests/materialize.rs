@@ -229,8 +229,7 @@ fn graph_recipes_cover_real_linked_schedules() {
 #[test]
 #[ignore = "explicit original C++ whole weight-prefix oracle; run through the build wrapper"]
 fn all_weight_prefixes_match_original_lowering() {
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
-    let temp = tempfile::Builder::new().prefix("materialize-oracle-").tempdir_in(tracker).unwrap();
+    let temp = tempfile::Builder::new().prefix("materialize-oracle-").tempdir().unwrap();
     let cpp = temp.path().join("main.cpp");
     let bin = temp.path().join("oracle");
     std::fs::write(&cpp, oracle_source()).unwrap();

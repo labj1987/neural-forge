@@ -1,4 +1,4 @@
-//! GPU ownership for the accepted Rust graph, adapted from peng-nrport 33463871.
+//! GPU ownership for the accepted Rust graph, adapted from the accepted Rust reference 33463871.
 //! The scheduler, transforms, launch records and arena planner remain shared;
 //! Vulkan calls use the game's borrowed device and NVIDIA's NV launch interface.
 use super::{

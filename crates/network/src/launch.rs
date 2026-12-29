@@ -1,6 +1,6 @@
 //! The small native-kernel launch border. Both interfaces operate on the game's
 //! VkDevice and the same typed scalar arguments. NVX ownership/ABI follows
-//! peng-nrport 33463871 vk/cuda.rs (GPL-3.0-or-later) and native/execution.rs
+//! the accepted Rust reference 33463871 Vulkan module owner (GPL-3.0-or-later) and execution records
 //! (OpenDLSS-NR MIT). See NOTICE-PENGVIN and LICENSE-GPL for the former.
 use crate::launch_args::Launch;
 use ash::vk;

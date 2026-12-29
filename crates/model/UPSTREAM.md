@@ -1,6 +1,6 @@
 # Shared model source
 
-Reused from peng-nrport commit `33463871a163d6d53eb818ddc096ff6c3dc62b2e`:
+Reused from the accepted Rust reference commit `33463871a163d6d53eb818ddc096ff6c3dc62b2e`:
 `crates/neural-forge-model`. That crate was extracted from Neural Forge
 `0ac89023d4800cf179a4d0c1850f2336573658af`. It retains AGPL-3.0-or-later.
 

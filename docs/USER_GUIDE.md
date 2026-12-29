@@ -391,6 +391,10 @@ running game uses is never replaced or removed. `PROTON_NO_NEURAL_FORGE_NGX=1 %c
 that game while it keeps the copy. Online games with anti-cheat may refuse a changed module: use the copy for
 single-player games. From the CLI: `neural-forge-cli proton-tool list|create SOURCE|update|remove NAME`.
 
+A normal install adopts Proton copies made without an ownership record and updates
+their wrapper. An install into another data folder leaves those unowned copies alone.
+Both leave copies owned by another data folder untouched and report the skip.
+
 ### Settings for one game
 
 Every game uses the same settings unless it has some of its own. **Settings for**, the bar under the tab
@@ -421,7 +425,12 @@ Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
 RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
 RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
 stock NVK is untested and lacks the support listed in
-[the NVK capability inventory](../.tracker/NVK-CAPABILITIES.md).
+[the NVK capability inventory](NVK_DRIVER.md).
+
+Shadow Warrior 3: Definitive Edition is tested under Proton on RTX 5070 with
+NVIDIA 620.85.02: 88 fps in the first level at 2560×1440, before the upscaler
+at 1488×836 inside DLSS (29 December 2026, Neural Forge 5.0.0). F11 also toggles
+the game's own window mode.
 
 
 The DLSS games below were run on the test machine (RTX 5070, 2560x1440 or 3840x2160, Proton) with its own settings as found:
@@ -447,7 +456,7 @@ Great Circle and Clair Obscur: Expedition 33 (#51); the list carries them too.
 | Metro Last Light Redux | 4A Engine, DX12 | Super Resolution (the game's own DLSS 5 NR off) | Before the upscaler, inside DLSS's buffer |
 | God of War (2018) | Santa Monica Studio, DX11 | Super Resolution | Before the upscaler, inside DLSS's buffer |
 | Marvel's Spider-Man Remastered | Insomniac, DX12 | Super Resolution, Frame Generation | Before the upscaler |
-| Shadow Warrior 3: Definitive Edition | Unreal Engine 4, DX12 | Super Resolution | Before the upscaler |
+| Shadow Warrior 3: Definitive Edition | Unreal Engine 4, DX12 (Proton) | Super Resolution | Before the upscaler, 1488×836 inside DLSS; RTX 5070 / NVIDIA 620.85.02, 88 fps at 2560×1440; F11 also toggles window mode |
 | Lords of the Fallen (2023) | Unreal Engine 5, DX12 | Super Resolution, Frame Generation (launch option `-DLSSFG`) | Before the upscaler, inside DLSS's buffer |
 | Remnant II | Unreal Engine 5, DX12 | Super Resolution, Frame Generation | Before the upscaler, inside DLSS's buffer |
 | Hogwarts Legacy | Unreal Engine 4, DX12 | Super Resolution, Ray Reconstruction, Frame Generation | After DLSS with Ray Reconstruction on; before the upscaler, inside DLSS's buffer, with it off |
@@ -850,7 +859,7 @@ Frame hold and explicit pipelined mode use host transport and are slower on AMD.
 If a game still needs to build pipelines, Status shows preparation progress; this can take about a minute,
 and frames pass through untouched while it works in the background. Inside the upscaler is NVIDIA only. The diagnosis shows
 exact missing driver features, and Status names the network that actually ran.
-Hardware validation is tracked in `.tracker/NFRUST-REPORT.md`.
+Hardware validation is tracked in [the validation results](MEASURED_RESULTS.md).
 
 
 ### Kernel interfaces in the Rust backend
@@ -868,4 +877,4 @@ show the exact unsupported extension/feature rather than selecting another math
 implementation. Stock NVK does not normally advertise its experimental binary
 import extension and cannot use the proprietary driver's Float8 shader route.
 The stock/patched-driver inventory and frozen-head hardware comparisons are recorded
-in `.tracker/NVK-CAPABILITIES.md` and `.tracker/NFRUST-REPORT.md`.
+in [NVK_DRIVER.md](NVK_DRIVER.md) and [the validation results](MEASURED_RESULTS.md).

@@ -21,8 +21,14 @@ AMD runs at the finished frame only, without history. Its full and reduced-resol
 stay on the GPU; frame hold and explicit pipelined mode are slower. Setup warms its disk pipeline cache; any remaining first-start pipeline
 build runs in the background and reports progress in Status.
 A distribution's stock NVK is untested and lacks the support listed in
-[the capability inventory](../.tracker/NVK-CAPABILITIES.md).
+[the capability inventory](NVK_DRIVER.md).
 These are manager-reported game measurements, not a paired driver benchmark.
+
+## Shadow Warrior 3: Definitive Edition at 1440p
+
+The maintainer's 2026-12-29 first-level run under Proton, RTX 5070 with NVIDIA
+620.85.02, at 2560×1440: 88 fps. The network runs before the upscaler at 1488×836
+inside DLSS. F11 also toggles the game's own window mode.
 
 ## GTA V Enhanced at 4K, before the upscaler
 

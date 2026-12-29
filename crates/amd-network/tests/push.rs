@@ -1,7 +1,6 @@
 use neural_forge_amd_network::push::*;
 use std::{
     mem::{offset_of, size_of},
-    path::Path,
     process::Command,
 };
 mod common;
@@ -36,9 +35,8 @@ fn push_layouts_match_original_host() {
     // complete declaration, not the first field list.
     let end = end + graph[end..].find("};").unwrap() + 2;
     let noise = &graph[start..end];
-    let tracker = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tracker");
     let cpp = common::oracle_template("push.cpp.in").replace("@PUSH@", push).replace("@NOISE@", noise);
-    let temp = tempfile::Builder::new().prefix("push-oracle-").tempdir_in(tracker).unwrap();
+    let temp = tempfile::Builder::new().prefix("push-oracle-").tempdir().unwrap();
     let file = temp.path().join("main.cpp");
     let binary = temp.path().join("oracle");
     std::fs::write(&file, cpp).unwrap();
