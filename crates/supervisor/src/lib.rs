@@ -2,6 +2,7 @@
 //! settings channel, installation, the model extraction and the diagnosis (`doctor`), so both
 //! front ends do each of these the same way. Linux-only: reads XDG env vars.
 
+pub mod amd_setup;
 pub mod anti_cheat;
 pub mod appinfo;
 pub mod compat;
@@ -9,12 +10,14 @@ pub mod compat_tool;
 pub mod config;
 pub mod desktop_hdr;
 pub mod doctor;
+pub mod driver;
 pub mod game_settings;
 pub mod install;
 pub mod launch_options;
 pub mod model;
 pub mod model_shape;
 pub mod ngx_versions;
+pub mod nvk;
 pub mod paths;
 pub mod presets;
 pub mod profiles;

@@ -130,9 +130,8 @@ fn heal_parent_dir_of(path: &str, runtime_dir: &str) -> bool {
 /// `O_CLOEXEC` are always added); `mode` applies when `O_CREAT` creates the file.
 /// `None` on any failure or when any check does not hold.
 pub fn open_private_file(path: &str, flags: libc::c_int, mode: libc::mode_t) -> Option<OwnedFd> {
-    let (dir, name) = split(path)?;
-    mkdir_all(dir);
-    let dir_fd = open_dir_checked(dir)?;
+    let (_, name) = split(path)?;
+    let dir_fd = open_private_parent_dir(path)?;
     let c_name = CString::new(name).ok()?;
     // SAFETY: `dir_fd` is an open directory descriptor and `c_name` a valid C string.
     let raw = unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, libc::c_uint::from(mode)) };
@@ -143,6 +142,15 @@ pub fn open_private_file(path: &str, flags: libc::c_int, mode: libc::mode_t) -> 
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     let st = fstat(&fd)?;
     ((st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_uid == uid()).then_some(fd)
+}
+
+/// Open the checked, private parent of path, creating missing directories as
+/// ensure_private_parent_dir does. Retain this descriptor for non-regular
+/// entries such as an owned FIFO: use *at operations without re-resolving path.
+pub fn open_private_parent_dir(path: &str) -> Option<OwnedFd> {
+    let (dir, _) = split(path)?;
+    mkdir_all(dir);
+    open_dir_checked(dir)
 }
 
 /// Replaces `path` (inside a private parent directory) with `content`: written to a staged

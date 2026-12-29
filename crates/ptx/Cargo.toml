@@ -1,0 +1,16 @@
+[package]
+name = "neural-forge-ptx"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "OpenDLSS-NR's PTX kernel generators: the native backend's PTX kernels as text, generated at build time"
+
+
+
+[dev-dependencies]
+sha2 = "0.11"
+
+[lints]
+workspace = true

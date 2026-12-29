@@ -66,6 +66,7 @@ pub fn run() -> Res<ExitCode> {
     let path = format!("{tmp}/bin:{}", std::env::var("PATH").unwrap_or_default());
     let run = |xauthority: Option<&str>| {
         let env = Env {
+            pad: at("run/pad.fifo"),
             home: format!("{tmp}/home"),
             cli: at("bin/cli"),
             runtime_dir: at("run"),

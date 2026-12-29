@@ -362,6 +362,9 @@ pub fn present_fence_signals(result: vk::Result, gamescope_wsi: bool) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::X11Window;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ash::vk::Handle;
@@ -582,15 +585,26 @@ mod tests {
     }
 
     /// An X11 window for the WSI test, through libX11 loaded at run time; never mapped.
-    struct X11Window {
+    pub(crate) struct X11Window {
         lib: *mut std::ffi::c_void,
-        display: *mut std::ffi::c_void,
-        window: std::ffi::c_ulong,
+        pub(crate) display: *mut std::ffi::c_void,
+        pub(crate) window: std::ffi::c_ulong,
     }
 
     impl X11Window {
+        pub(crate) fn resize(&self, width: u32, height: u32) {
+            // SAFETY: symbols and handles belong to the live libX11 connection.
+            unsafe {
+                let resize: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_ulong, u32, u32) -> i32 =
+                    std::mem::transmute(libc::dlsym(self.lib, c"XResizeWindow".as_ptr()));
+                let sync: unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32 = std::mem::transmute(libc::dlsym(self.lib, c"XSync".as_ptr()));
+                resize(self.display, self.window, width, height);
+                sync(self.display, 0);
+            }
+        }
+
         /// On the X server `NEURAL_FORGE_TEST_DISPLAY` names (an Xvfb's, never the desktop's unasked).
-        fn open() -> Option<Self> {
+        pub(crate) fn open() -> Option<Self> {
             use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
             let name = CString::new(neural_forge_protocol::env::var("NEURAL_FORGE_TEST_DISPLAY")?).ok()?;
             // SAFETY: plain dlopen/dlsym; each symbol is cast to its libX11 signature.

@@ -1,0 +1,69 @@
+#version 450
+// Finished-frame HUD thumbnail and white-meter tile peaks. Only these reduced
+// statistics cross to the CPU; the captured frame stays in device memory.
+layout(local_size_x = 64) in;
+layout(set=0, binding=0, std430) readonly buffer Frame { uint p[]; } src;
+layout(set=0, binding=1, std430) buffer Summary { uint v[]; } dst;
+layout(set=0, binding=2, std430) buffer Previous { uint v[]; } prev;
+layout(push_constant) uniform Params { uint width; uint height; uint bgra; uint tiles; uint phase; uint valid; uint threshold; } pc;
+shared uint changed[64];
+shared uint difference[64];
+float linear(uint v) {
+    float c = float(v) / 255.0;
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.phase == 1) {
+        uint n = 0;
+        uint delta = 0;
+        for (uint t = i; t < pc.tiles; t += 64) {
+            uint d = uint(abs(int(dst.v[t]) - int(prev.v[t])));
+            if (d >= 4) n++;
+            delta += d;
+        }
+        changed[i] = n;
+        difference[i] = delta;
+        barrier();
+        for (uint stride = 32; stride > 0; stride /= 2) {
+            if (i < stride) changed[i] += changed[i+stride];
+            if (i < stride) difference[i] += difference[i+stride];
+            barrier();
+        }
+        if (i == 0) {
+            dst.v[pc.tiles+4096] = pc.valid != 0 && float(changed[0]) >= 0.3*float(pc.tiles) ? 1 : 0;
+            // Same integer mean and first-over-threshold rule as ScenePass
+            // and post_history::SlotHistory; repeated changes are a fade.
+            bool over = pc.valid != 0 && pc.threshold > 0 && difference[0] >= pc.threshold * pc.tiles;
+            dst.v[pc.tiles+4097] = over && prev.v[pc.tiles] == 0 ? 1 : 0;
+            prev.v[pc.tiles] = over ? 1 : 0;
+        }
+        return;
+    }
+    if (i < pc.tiles) {
+        uint nx = (pc.width + 7) / 8;
+        uvec2 lo = uvec2(i % nx, i / nx) * 8;
+        uvec2 hi = min(lo + 8, uvec2(pc.width, pc.height));
+        uint sum = 0;
+        for (uint y=lo.y; y<hi.y; y++) for (uint x=lo.x; x<hi.x; x++) {
+            uint p = src.p[y*pc.width+x];
+            sum += (p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255);
+        }
+        dst.v[i] = sum / (3 * (hi.x-lo.x) * (hi.y-lo.y));
+    }
+    if (i < 4096) {
+        uint tx = i % 64, ty = i / 64;
+        uvec2 lo = uvec2(tx*pc.width/64, ty*pc.height/64);
+        uvec2 hi = uvec2((tx+1)*pc.width/64, (ty+1)*pc.height/64);
+        float peak = 0;
+        for (uint y=0; y<8; y++) for (uint x=0; x<8; x++) {
+            uvec2 q = lo + (hi-lo) * (2*uvec2(x,y)+1) / 16;
+            uint p = src.p[q.y*pc.width+q.x];
+            uint r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
+            if (pc.bgra != 0) { uint t=r; r=b; b=t; }
+            precise float l = 0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b);
+            peak = max(peak, l);
+        }
+        dst.v[pc.tiles+i] = floatBitsToUint(peak);
+    }
+}

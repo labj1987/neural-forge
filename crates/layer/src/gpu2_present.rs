@@ -2060,7 +2060,10 @@ mod tests {
                 let (old, _) = pacing(ahead, cost, 3, true);
                 let (three, _) = pacing(ahead, cost, 3, false);
                 let (four, _) = pacing(ahead, cost, 4, false);
-                println!("presenter {} ms, CPU ahead {ahead}: fixed {rate:.2} fps ({skipped} skipped), old {old:.2}, fixed/3 slots {three:.2}, fixed/4 slots {four:.2}", cost / 1000);
+                println!(
+                    "presenter {} ms, CPU ahead {ahead}: fixed {rate:.2} fps ({skipped} skipped), old {old:.2}, fixed/3 slots {three:.2}, fixed/4 slots {four:.2}",
+                    cost / 1000
+                );
                 assert!((rate - 55.6).abs() < 0.1, "ahead {ahead}, cost {cost}: {rate} fps");
                 assert_eq!(skipped, 0);
                 if ahead > 0 {

@@ -2,16 +2,24 @@
 <component type="desktop-application">
   <id>io.github.labj1987.NeuralForge</id>
   <name>Neural Forge</name>
-  <summary>DLSS 5 Neural Rendering in Linux and Proton games</summary>
+  <summary>DLSS 5 Neural Rendering in Linux and Proton games, on NVIDIA and AMD</summary>
   <url type="homepage">https://github.com/labj1987/neural-forge</url>
   <developer id="io.github.labj1987"><name>Linnard Alex Brown Jr.</name></developer>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-or-later</project_license>
   <description>
     <p>
-      A Vulkan implicit layer and settings GUI for running the DLSS 5 Neural
-      Rendering model in native Linux and Proton games. The layer runs the network
-      itself on the game's GPU, from weights extracted once from NVIDIA's DLL.
+      Runs the DLSS 5 Neural Rendering model in native Linux and Proton games, on
+      NVIDIA RTX 40 and RTX 50 and on AMD RDNA 4 cards. A Vulkan layer runs the
+      network on the game's own graphics card, from weights extracted once from
+      your copy of NVIDIA's DLL. A settings window sets it up, tunes it per game
+      and shows what it does.
+    </p>
+    <p>
+      NVIDIA's driver supports placement inside DLSS or on the finished frame.
+      Compatible NVK drivers on RTX 50 and Mesa RADV on AMD RDNA 4 use the finished
+      frame. Diagnose reports missing driver features. Stock NVK is not tested;
+      NVK validation uses PengVIn's patched driver.
     </p>
   </description>
   <launchable type="desktop-id">io.github.labj1987.NeuralForge.desktop</launchable>
@@ -34,6 +42,7 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="5.0.0" date="2026-12-29"/>
     <release version="4.7.1" date="2026-12-13"/>
     <release version="4.7.0" date="2026-12-13"/>
     <release version="4.6.0" date="2026-11-19"/>

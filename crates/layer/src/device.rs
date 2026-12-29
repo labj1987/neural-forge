@@ -176,12 +176,11 @@ pub struct NeuralForgeDeviceInfo {
     /// (`crate::hdr_verdict`).
     surface_formats: Option<vk::PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>,
     physical_device: vk::PhysicalDevice,
-    /// False on any non-NVIDIA physical device: Neural Rendering is an NGX feature and the model server
-    /// only ever creates its own device on an NVIDIA GPU, so on anything else there is nothing for
-    /// the layer to do but cost a round trip. Hybrid machines are the case that matters -- an
-    /// implicit layer is loaded for every device the loader builds, including the integrated one
-    /// a game may be running on.
+    /// NVIDIA alone admits the NVX upscaler hold and second-GPU paths.
+    /// Finished-frame admission also accepts the separately negotiated AMD owner.
     nvidia: bool,
+    /// Successfully negotiated RDNA 4/RADV finished-frame backend.
+    amd: bool,
     next_create_swapchain_khr: Option<vk::PFN_vkCreateSwapchainKHR>,
     next_destroy_swapchain_khr: Option<vk::PFN_vkDestroySwapchainKHR>,
     next_queue_present_khr: Option<vk::PFN_vkQueuePresentKHR>,
@@ -902,6 +901,7 @@ pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
                 }
                 Err(error) => {
                     idle = false;
+                    crate::resident_frame::retain_stalled(handle);
                     crate::log!("[layer] teardown wait failed: {:?}; cannot safely free pending resources (the network is left open)", error);
                     // Its buffers may still be in use: leaked rather than closed.
                     if let Some(loader) = hold.preupscale.native.take() {
@@ -924,6 +924,7 @@ pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
         crate::log!("[layer] private device teardown complete {:?}", handle);
         crate::logging::flush();
     }
+    crate::resident_frame::forget(handle);
 }
 
 /// `NEURAL_FORGE_LOG_LAUNCH_QUEUES=1`: every 5 s, how many submitted command buffers carried CUDA launches,
@@ -1199,7 +1200,9 @@ unsafe fn capture_untouched(
     // SAFETY: per this function's contract; the relay (if any) is the only submission so far.
     unsafe {
         series.before(device, instance, physical_device, queue, queue_family, image, width, height);
-        if let crate::series::PresentWait::Instead(semaphore) = series.after(device, queue, image, width, height, bgr_order, None, why) {
+        if let crate::series::PresentWait::Instead(semaphore) | crate::series::PresentWait::Alongside(semaphore) =
+            series.after(device, queue, image, width, height, bgr_order, None, why)
+        {
             *series_wait = Some(semaphore);
         }
     }
@@ -1630,7 +1633,7 @@ unsafe fn relay_app_waits(
     let submit = vk::SubmitInfo::default().wait_semaphores(app_waits).wait_dst_stage_mask(&stages).signal_semaphores(std::slice::from_ref(&relay));
     // SAFETY: the batch references only live handles; `stages` and `app_waits` outlive
     // the call.
-    crate::note_vk(device.handle(), unsafe { device.queue_submit(queue, &[submit], vk::Fence::null()) }).ok()?;
+    crate::note_vk(device.handle(), unsafe { crate::shared_queue::submit(device, queue, &[submit], vk::Fence::null()) }).ok()?;
     Some(relay)
 }
 
@@ -1788,7 +1791,7 @@ impl NeuralForgeDeviceInfo {
             Some(instance) => {
                 let props = unsafe { instance.get_physical_device_properties(physical_device) };
                 let nvidia = props.vendor_id == 0x10DE;
-                if !nvidia {
+                if !nvidia && props.vendor_id != 0x1002 {
                     let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
                     crate::log!("[layer] inert on non-NVIDIA device (vendor {:#x}): {name}", props.vendor_id);
                 }
@@ -1799,6 +1802,22 @@ impl NeuralForgeDeviceInfo {
         };
         // The network's loader and the hold's worker only start where the layer is on and the
         // process is the game (`create_device` adds their queues only then too).
+        let native_setup = crate::take_native(handle);
+        let amd = native_setup.as_ref().is_some_and(|setup| setup.amd);
+        state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm = ShmClient::for_device(physical_device, native_setup.is_some());
+        hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shm = ShmClient::for_device(physical_device, native_setup.is_some());
+        if amd || native_setup.as_ref().is_some_and(|setup| setup.shared.is_some()) {
+            let families = instance.as_ref().map_or_else(Vec::new, |instance| {
+                // The framework has already retired parts of create_info here.
+                // Query physical families instead of retaining its queue array.
+                let count = unsafe { instance.get_physical_device_queue_family_properties(physical_device) }.len();
+                (0..count as u32).collect()
+            });
+            crate::resident_frame::enable(handle, families);
+        }
+        if let Some(setup) = native_setup.as_ref().filter(|setup| setup.shared.is_some()) {
+            crate::resident_frame::enable_shared(handle, unsafe { device.get_device_queue(setup.family, setup.post_index) }, !setup.amd);
+        }
         let active = crate::layer_enabled() && crate::ownership::eligible();
         // The holds recorded into DLSS's buffers that may still run: the network keeps the build they use.
         #[cfg(target_arch = "x86_64")]
@@ -1810,9 +1829,13 @@ impl NeuralForgeDeviceInfo {
         #[cfg(target_arch = "x86_64")]
         let mut gpu2_signal = None;
         #[cfg(target_arch = "x86_64")]
-        if let Some(setup) = crate::take_native(handle) {
+        if let Some(setup) = native_setup {
             // The layer's own second queue, for a swapchain the second GPU shows (never on that GPU's own record).
-            if setup.shared.is_none() && create_info.is_some() && crate::preupscale::offload::Choice::current() != crate::preupscale::offload::Choice::Off {
+            if !setup.amd
+                && setup.shared.is_none()
+                && create_info.is_some()
+                && crate::preupscale::offload::Choice::current() != crate::preupscale::offload::Choice::Off
+            {
                 // SAFETY: a queue this device's creation asked for; the loader's dispatch is set on it.
                 let queue = unsafe { device.get_device_queue(setup.family, setup.post_index) };
                 if queue != vk::Queue::null() && unsafe { crate::loader_data::initialize_queue(handle, queue) }.is_ok() {
@@ -1830,7 +1853,7 @@ impl NeuralForgeDeviceInfo {
             }
             // Also without DLSS's tracking (no VK_NVX_image_view_handle): the after-the-upscaler path
             // uses the network too (`preupscale::native_post`). Nothing loads until a path asks.
-            if nvidia && active {
+            if (nvidia || amd) && active {
                 frame_family = Some(setup.frame_family);
                 // Holds inside DLSS's buffer (below) run the network with barriers: opened so from the start, not
                 // chained and then built again (each build runs the network once on the layer's queue).
@@ -1878,6 +1901,7 @@ impl NeuralForgeDeviceInfo {
             surface_formats: surface.formats,
             physical_device,
             nvidia,
+            amd,
             next_create_swapchain_khr: create,
             next_destroy_swapchain_khr: destroy,
             next_queue_present_khr: present,
@@ -2823,7 +2847,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             crate::ownership::note_excluded_swapchain(create_info.image_extent.width, create_info.image_extent.height);
         }
         let eligible = crate::layer_enabled()
-            && self.nvidia
+            && (self.nvidia || self.amd)
             && crate::ownership::eligible()
             && swapchain::is_supported_format(create_info.image_format, create_info.image_color_space)
             && create_info.image_extent.width <= neural_forge_protocol::MAX_W
@@ -2862,11 +2886,18 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                 // begins with `VkStructureType sType`.
                 unsafe { (*create_info.p_next.cast::<vk::BaseInStructure>()).s_type }
             });
-            crate::log!("[layer] capture admission declined for {}x{} fmt={:?} usage={:?} present_mode={:?} extended_semantics={} p_next_type={:?} flags={:?} array_layers={}",
-                create_info.image_extent.width, create_info.image_extent.height,
-                create_info.image_format, create_info.image_usage, create_info.present_mode,
-                !crate::surface_usage::candidate(create_info), p_next_type, create_info.flags,
-                create_info.image_array_layers);
+            crate::log!(
+                "[layer] capture admission declined for {}x{} fmt={:?} usage={:?} present_mode={:?} extended_semantics={} p_next_type={:?} flags={:?} array_layers={}",
+                create_info.image_extent.width,
+                create_info.image_extent.height,
+                create_info.image_format,
+                create_info.image_usage,
+                create_info.present_mode,
+                !crate::surface_usage::candidate(create_info),
+                p_next_type,
+                create_info.flags,
+                create_info.image_array_layers
+            );
         }
         let mut swapchain = vk::SwapchainKHR::null();
         let alloc_ptr = allocator.map_or(std::ptr::null(), std::ptr::from_ref);
@@ -2910,8 +2941,9 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
         // the application's creation or recording path.
         let images = self.fetch_swapchain_images(swapchain);
         // The HDR verdict's facts, for a game's own swapchain: what its surface offered is asked once, here.
-        let game_swapchain =
-            self.nvidia && crate::ownership::eligible() && swapchain::is_plausible_game_size(create_info.image_extent.width, create_info.image_extent.height);
+        let game_swapchain = (self.nvidia || self.amd)
+            && crate::ownership::eligible()
+            && swapchain::is_plausible_game_size(create_info.image_extent.width, create_info.image_extent.height);
         let surface = if game_swapchain {
             crate::hdr_verdict::surface_offers(self.surface_formats, self.physical_device, create_info.surface)
         } else {
@@ -4509,16 +4541,9 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
         if let Some(result) = self.gpu2_present(queue, present_info) {
             return LayerResult::Handled(result);
         }
-        // A present on the queue the network shares: forwarded under its lock with nothing of the layer's (its work
-        // here would wait on the network, which waits on the lock). Never seen: games present on their graphics queue.
-        if let Some(_shared) = crate::shared_queue::guard_if(self.shared_queue, queue) {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                crate::log!("[layer] the application presents on the queue the network shares: those presents go out untouched");
-            }
-            // SAFETY: the application's own arguments, forwarded unchanged to the next layer, under the queue's lock.
-            return LayerResult::Handled(unsafe { next_present(queue, present_info) }.result());
-        }
+        // Only the individual queue calls take the shared lock. The post server must be able to
+        // submit while capture::run waits for its answer on this thread.
+        let _present_queue = crate::shared_queue::PresentScope::enter(self.shared_queue);
         // Set by `capture::run` only when `composition::gpu::GpuCompose::present_temporal_delta_async`
         // wrote this frame's composited result asynchronously -- see that function's
         // own doc comment. When `Some`, the real present call below *must* wait on it,
@@ -4553,7 +4578,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             crate::ownership::note_present();
         }
         if crate::layer_enabled()
-            && self.nvidia
+            && (self.nvidia || self.amd)
             && !crate::device_lost(self.device.handle())
             && present_info.swapchain_count > 0
             && !present_info.p_swapchains.is_null()
@@ -4768,6 +4793,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     break;
                 }
                 let Some(queue_family) = self.queue_family(queue) else {
+                    state.shm.set_layer_reason("Finished frame unavailable: presenting queue family is unknown");
                     // We've never seen this queue via a hooked `vkGetDeviceQueue`/
                     // `vkGetDeviceQueue2` call (e.g. an app using `VK_KHR_synchronization2`
                     // queue submission paths this layer doesn't intercept) -- no family
@@ -5032,6 +5058,7 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     match unsafe { relay_app_waits(&self.device, queue, relay_semaphores, image, app_waits) } {
                         Some(relay) => relay_semaphore = Some(relay),
                         None => {
+                            shm.set_layer_reason("Finished frame unavailable: could not synchronize the application's present waits");
                             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                                 crate::log!(
@@ -5110,6 +5137,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                             crate::series::PresentWait::ConsumedUnordered => {
                                 series_consumed = wait_semaphore.take().map(|s| (s, Some(crate::present_sync::LastUse::Unknown)));
                                 series_composed |= series_consumed.is_some();
+                            }
+                            crate::series::PresentWait::Alongside(semaphore) => {
+                                series_composed |= wait_semaphore.is_some();
+                                series_wait = Some(semaphore);
                             }
                             crate::series::PresentWait::Instead(semaphore) => {
                                 // The present waits on `semaphore`, signalled once the readback that
@@ -5240,7 +5271,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     let fenced = vk::PresentInfoKHR { p_next: std::ptr::from_ref(&fences.info).cast(), ..modified_info };
                     // SAFETY: as below; `fences` outlives the call, and the device has
                     // `swapchainMaintenance1` enabled (`State::present_fences`).
-                    let result = unsafe { next_present(queue, &fenced) };
+                    let result = unsafe {
+                        let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                        next_present(queue, &fenced)
+                    };
                     let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let ticket = if crate::present_sync::present_fence_signals(result, crate::present_sync::gamescope_wsi()) {
                         state.present_tickets.submitted(fence)
@@ -5259,7 +5293,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                     // SAFETY: `modified_info` is valid for the duration of this call --
                     // `combined` (which it borrows from) outlives it; `next_present` was
                     // resolved from the next layer/driver's own proc-addr table.
-                    unsafe { next_present(queue, &modified_info) }
+                    unsafe {
+                        let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                        next_present(queue, &modified_info)
+                    }
                 }
             }
         } else {
@@ -5275,7 +5312,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
             // SAFETY: `present_info` is valid for the duration of this call;
             // `next_present` was resolved from the next layer/driver's own
             // proc-addr table.
-            unsafe { next_present(queue, present_info) }
+            unsafe {
+                let _shared = crate::shared_queue::guard_if(self.shared_queue, queue);
+                next_present(queue, present_info)
+            }
         };
         LayerResult::Handled(result.result())
     }
@@ -6089,3 +6129,6 @@ mod submit_order_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shared_present_tests;

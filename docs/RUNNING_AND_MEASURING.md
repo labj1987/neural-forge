@@ -1,7 +1,7 @@
 # Running and measuring
 
 How to build Neural Forge, put a build on a test machine, measure it, and read what it reports.
-Everything here is how the numbers in [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) and
+The current game results are in [MEASURED_RESULTS.md](MEASURED_RESULTS.md). Dated procedures below explain the numbers in [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) and
 [PRE_UPSCALER_DESIGN.md](PRE_UPSCALER_DESIGN.md) were taken. The test machine in the examples is
 reached as `ssh <host>` (RTX 5070, NVIDIA 615.78.08, Steam with GTA V Enhanced and
 Proton-CachyOS); substitute your own host. Up to 2.0.10 the model ran in a Windows helper; sections
@@ -9,13 +9,21 @@ that measured it say so.
 
 ## 1. Build and test
 
-Once, the pinned tools the native backend (`crates/native`) builds with:
+Use the pinned Rust toolchain in `rust-toolchain.toml` (Rust 1.100 minimum), on x86_64 Linux.
+The application and both networks are Rust. Normal builds embed SPIR-V and generate PTX in Rust;
+they need no C++ compiler, volk, vendor Vulkan headers or native-source download.
+The GUI build needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev` on Ubuntu;
+GUI tests also need `libglib2.0-dev`. The NGX wrapper uses the MinGW linker for its Rust Windows DLL.
+See the system-package step in `.github/workflows/check.yml` for the full CI tool list.
+
+Only for shader development, fetch the pinned GLSL compiler and SPIR-V validator:
 
 ```bash
-cargo xtask fetch-native-tools
+cargo xtask fetch-shader-tools
+cargo xtask fetch-spirv-tools
 ```
 
-Every crate (protocol, layer, native, GUI, CLI, supervisor):
+Every workspace crate, including the NVIDIA and AMD networks:
 
 ```bash
 cargo build --release
@@ -31,13 +39,14 @@ Checks, in the order CI runs them (`.github/workflows/check.yml`, on every push 
 and again for a release tag):
 
 ```bash
-cargo xtask fetch-native-tools
+cargo xtask fetch-shader-tools
+cargo xtask fetch-spirv-tools
 VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:) cargo test --locked
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 ```bash
-for task in release-notes bench-iq bench-report agreement gen-third-party-crates check-pins check-proton-scripts; do
+for task in pad release-notes gen-device-chain bench-iq bench-report agreement gen-third-party-crates check-pins check-proton-scripts; do
     cargo xtask $task --self-test
 done
 cargo xtask hdr-encode selftest
@@ -45,6 +54,7 @@ cargo xtask gta-bench --self-test
 cargo xtask build-ngx-wrapper --self-test && cargo xtask game-sweep --self-test && cargo xtask smoke-gui --self-test
 cargo xtask test-apprun && cargo xtask test-game-reg
 cargo xtask check-shaders && cargo xtask sync-appdata-releases --check
+cargo xtask check-amd-shaders && cargo xtask check-amd-shaders --self-test
 cargo xtask gen-third-party-crates --check && cargo xtask check-namespace
 cargo fmt --all --check && (cd third_party/vk-layer-for-rust && cargo fmt --all --check)
 cargo xtask cargo-deny
@@ -52,11 +62,22 @@ cargo xtask vk-layer-codegen --check
 cargo xtask smoke-test
 ```
 
-Then the AppImage (`bash build-appimage.sh`), its glibc baseline, and its layer installed with its
+The workflow also runs layer tests under Khronos validation (`--test-threads=1`, zero messages),
+the framework's tests and clippy in its own workspace, the NGX wrapper's tests and Windows-target
+clippy, and `bash build-appimage.sh --self-test`. Then the AppImage (`bash build-appimage.sh`),
+AppRun's GUI smoke test on a private X display, its glibc baseline, and its layer installed with its
 own CLI into scratch XDG directories and run through the Vulkan loader
-(`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). The shader check needs `spirv-val`.
+(`NEURAL_FORGE_SMOKE_SO=<installed .so> cargo xtask smoke-test`). Both shader checks use SPIRV-Tools v2026.5 or newer for Float8EXT (capability 4212).
+`fetch-spirv-tools` builds only `spirv-val` from checked source and matching headers, using CMake,
+Ninja, Python 3 and a C++ compiler. These development tools are not needed for application builds.
+CI caches the validator with a key containing its source pin; Ubuntu 24.04's system validator is too old.
 `cargo xtask` (the alias in `.cargo/config.toml`) runs the repository's development tasks, `crates/xtask`;
 `cargo xtask` alone lists them.
+
+AppStream metadata is validated with `appstreamcli validate --no-net
+data/io.github.labj1987.NeuralForge.appdata.xml`; desktop metadata with `desktop-file-validate`.
+For a documentation change, check relative Markdown links and heading anchors, and run the GUI tests
+when app wording changes. Current UI and runtime contracts are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - `cargo xtask smoke-test` runs `crates/layer/examples/smoke.rs` through the real Vulkan loader
   with the layer enabled, in a debug build. Run it after any change near device creation: it
@@ -76,6 +97,16 @@ own CLI into scratch XDG directories and run through the Vulkan loader
   `NEURAL_FORGE_NATIVE_MODEL` picks the network's directory (the small one: only the heads and profile tests
   apply, the dump is the full network's); `NEURAL_FORGE_NATIVE_PROFILE=1` adds the per-kernel profile, with
   `NEURAL_FORGE_NATIVE_CHAIN=0` for each kernel alone. Run them with `--test-threads=1 --nocapture`.
+- The ignored `the_rust_graph_matches_cpp_and_releases_its_allocations` test is the offscreen Rust
+  migration check. It uses deterministic inputs and an explicit model directory, compares raw heads
+  with the external frozen reference in both chain modes, checks cleanup, and times 20 alternating pairs. For a failed size,
+  `NEURAL_FORGE_NATIVE_PROFILE_SIZE=960x540` selects that case and
+  `NEURAL_FORGE_NATIVE_TRACE=<scratch directory>` records launch arguments and hashes of per-launch
+  output readbacks from both backends through the same observing loader. Use
+  `NEURAL_FORGE_NATIVE_SHARED_ACTIVATIONS=0` for that trace: different aliased buffers can have the
+  same device address. Readbacks add transfer barriers, so a trace is diagnostic evidence; rerun
+  without the trace to prove the actual graph. Hold the exclusive GPU lock and use scratch HOME/XDG
+  directories. These network tests require the RTX 5070 and NVIDIA's driver, not lavapipe.
 
 ## 2. Deploy to a test machine
 
@@ -616,3 +647,18 @@ Each run takes the GPU lock (`--lock`, default `$NF_GPU_LOCK`, else `~/scratch/g
 while another run holds it) from before it changes anything until everything is put back, and lets it go between
 runs, so other work on the machine goes in between; a run whose game is already open is skipped. The sweep refuses
 to start while the Neural Forge window is open. A parent that holds the lock already sets `NF_GPU_LOCK_HELD=1`. A run takes 4 to 8 minutes, Steam's two restarts included.
+
+The ignored Rust/C++ migration comparator requires
+`NEURAL_FORGE_NATIVE_CPP_GOLDEN=/absolute/path/libneural_forge_cpp_golden.so`,
+the frozen original C++ ABI-7 oracle retained outside the checkout. It loads it
+with test-only `libloading`; this is not an application backend setting. Both
+Rust synchronization modes are checked against the reference. The default
+chained path is measured in alternating GPU timestamp pairs.
+
+The virtual controller helper is `cargo xtask pad serve`. It uses the same
+Xbox 360 identity and button/hat/stick command protocol as the former Python
+helper, through `/tmp/neural-forge-<uid>/pad.fifo`. `game-reg` writes that FIFO.
+The task needs access to `/dev/uinput`; it creates a controller only with `serve`.
+`cargo xtask pad --self-test` records commands and checks a private scratch FIFO
+without creating an input device, starting a game, or sleeping for command holds.
+The evdev crate owns uinput setup and event synchronization.

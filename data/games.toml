@@ -116,9 +116,12 @@ placement = "before"
 hdr = "unknown"
 notes = [
   "Its NVIDIA DLSS option is greyed out while FidelityFX CAS is on (Settings > Video): set CAS to Off.",
+  "F11 also toggles the game's own window mode.",
   "Its first launch benchmarks the machine and picks the Low preset under Proton: set Overall Quality yourself.",
 ]
-verified_by = "test machine"
+verified = "5.0.0"
+verified_on = "2026-12-29"
+verified_by = "maintainer, RTX 5070 / NVIDIA 620.85.02, Proton; first level, 2560x1440, DLSS input 1488x836, 88 fps"
 
 [[game]]
 name = "Lords of the Fallen (2023)"
@@ -188,7 +191,7 @@ hdr = "hdr10"
 hdr_route = "The game's HDR setting on its Vulkan renderer, with PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 (Proton-GE) or in gamescope with HDR on."
 notes = [
   "It runs on Vulkan (Settings > Graphics > Advanced > Graphics API); start it through Steam as usual (its Rockstar launcher checks Steam).",
-  "The model runs only before the upscaler there (it shares a compute queue with the game), so turn DLSS on.",
+  "The verified placement is before the upscaler with DLSS on; the model shares a compute queue with the game.",
 ]
 verified = "3.14.0"
 verified_on = "2026-11-10"
@@ -237,3 +240,17 @@ notes = ["It hands DLSS an already brightened frame; Neural Forge measures the b
 verified = "3.14.0 test build"
 verified_on = "2026-11-10"
 verified_by = "user report (#51)"
+
+[[game]]
+name = "Serious Sam Fusion 2017"
+steam_appid = 564310
+exe = ["Sam2017", "Sam2017_Unrestricted"]
+engine = "Serious Engine"
+api = "Vulkan"
+dlss = "None"
+placement = "finished-frame"
+hdr = "unknown"
+notes = ["Native Vulkan, 2560x1440, full network: RTX 5070 / NVIDIA 620.85.02 47-50 fps; RTX 5070 / tested patched NVK 54 fps; Radeon AI PRO R9700 / RADV Mesa 26.2.4 65 fps. AMD: finished frame only, no history. Stock NVK is not tested; see docs/NVK_DRIVER.md for missing support."]
+verified_on = "2026-12-29"
+verified = "5.0.0"
+verified_by = "maintainer"

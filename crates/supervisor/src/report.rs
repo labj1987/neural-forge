@@ -818,7 +818,7 @@ mod tests {
         let home = s.home.display().to_string();
         let status = format!("# live status\nlayer_reason=model at {home}/x\n");
         let findings = format!("[warn] the model in {home}/.local/share is old");
-        let redactor = Redactor::new(&[home.as_str()], "alex", "lordnikon");
+        let redactor = Redactor::new(&[home.as_str()], "alex", "test-host");
         let path = write_report(&root, &s, &inputs(&status, Some(findings.as_str()), Some("NVRM: Xid 79 for alex")), &redactor, 1_791_635_696).unwrap();
         assert_eq!(path, root.join("neural-forge-report-1791635696.zip"));
         let again = write_report(&root, &s, &inputs(&status, None, None), &redactor, 1_791_635_696).unwrap();
@@ -874,15 +874,17 @@ mod tests {
         assert_eq!(png.as_slice(), b"\x89PNG orig /home/alex", "a PNG is never rewritten");
         assert!(!names.iter().any(|n| n.contains("e4m3")), "never the weights");
 
-        // python3's zipfile agrees, when there is one (CI has it): an independent reader, which is the point; a Rust
-        // one written here would test the writer against itself.
-        let check = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(len(z.namelist()))";
-        match std::process::Command::new("python3").args(["-I", "-c", check]).arg(&path).output() {
-            Ok(out) => {
-                assert!(out.status.success(), "python3 zipfile: {}", String::from_utf8_lossy(&out.stderr));
-                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "11");
-            }
-            Err(_) => eprintln!("no python3: skipping the zipfile check"),
+        // zip-rs is an independent reader. Read every member through EOF so
+        // its decoder and CRC verification also check the archive's payloads.
+        let mut archive = ::zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 11);
+        for index in 0..archive.len() {
+            let mut member = archive.by_index(index).unwrap();
+            let name = member.name().unwrap().into_owned();
+            let expected = members.iter().find(|(expected, ..)| expected == &name).unwrap();
+            let mut decoded = Vec::new();
+            std::io::Read::read_to_end(&mut member, &mut decoded).unwrap();
+            assert_eq!(decoded, expected.2, "independent decoder: {name}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -927,9 +929,9 @@ mod tests {
 
     #[test]
     fn redaction_replaces_the_home_first_and_the_user_only_as_a_token() {
-        let r = Redactor::new(&["/home/alex/", "/var/home/alex"], "alex", "lordnikon");
+        let r = Redactor::new(&["/home/alex/", "/var/home/alex"], "alex", "test-host");
         assert_eq!(r.redact("/mnt/home/alex/x"), "/mnt/home/<user>/x", "a home inside another path is not the home");
-        assert_eq!(r.redact("2026-10-12T10:00:00+0200 lordnikon kernel: NVRM"), "2026-10-12T10:00:00+0200 <host> kernel: NVRM");
+        assert_eq!(r.redact("2026-10-12T10:00:00+0200 test-host kernel: NVRM"), "2026-10-12T10:00:00+0200 <host> kernel: NVRM");
         assert_eq!(r.redact("/home/alex"), "~");
         assert_eq!(r.redact("/home/alex/x and /var/home/alex/y"), "~/x and ~/y", "every spelling, the longest first");
         assert_eq!(r.redact("cwd=/home/alex, done"), "cwd=~, done");

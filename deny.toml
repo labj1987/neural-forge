@@ -38,6 +38,8 @@ allow = [
     "BSD-3-Clause",
     "CC0-1.0",
     "ISC",
+    # PengVIn import/setup source: GPLv3 section 13 permits the AGPLv3 combination.
+    "GPL-3.0-or-later",
     "MIT",
     "MPL-2.0",
     "Unicode-3.0",

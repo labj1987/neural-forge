@@ -98,6 +98,8 @@ use crate::shm::ShmClient;
 use neural_forge_protocol::Slot;
 
 #[cfg(target_arch = "x86_64")]
+mod backend;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod cache;
 pub(crate) mod cache_dump;
 #[cfg(target_arch = "x86_64")]
@@ -1096,16 +1098,30 @@ pub(crate) enum Hazard {
 impl Hazard {
     pub(crate) fn why(self) -> &'static str {
         match self {
-            Self::QueueFamilyTransfer => "the DLSS launch buffer transfers queue-family ownership of a DLSS input before its launch; not holding (the layer cannot run ahead of that transfer), frames go to DLSS untouched",
-            Self::SameLayoutBarrier => "the DLSS launch buffer has a same-layout barrier on a DLSS input before its launch; not holding (the layer cannot run ahead of that synchronization), frames go to DLSS untouched",
+            Self::QueueFamilyTransfer => {
+                "the DLSS launch buffer transfers queue-family ownership of a DLSS input before its launch; not holding (the layer cannot run ahead of that transfer), frames go to DLSS untouched"
+            }
+            Self::SameLayoutBarrier => {
+                "the DLSS launch buffer has a same-layout barrier on a DLSS input before its launch; not holding (the layer cannot run ahead of that synchronization), frames go to DLSS untouched"
+            }
             Self::LayoutTransition => "the DLSS launch buffer transitions a DLSS input's layout before its launch; not holding, frames go to DLSS untouched",
-            Self::MemoryBarrier => "the DLSS launch buffer has a global memory barrier with a write in its source access before its launch; not holding (it may be what makes the input visible), frames go to DLSS untouched",
+            Self::MemoryBarrier => {
+                "the DLSS launch buffer has a global memory barrier with a write in its source access before its launch; not holding (it may be what makes the input visible), frames go to DLSS untouched"
+            }
             Self::EventWait => "the DLSS launch buffer waits on an event before its launch; not holding, frames go to DLSS untouched",
-            Self::SuspendedRendering => "the DLSS launch buffer resumes dynamic rendering suspended in the buffer before it; not holding (nothing may be submitted between the two), frames go to DLSS untouched",
+            Self::SuspendedRendering => {
+                "the DLSS launch buffer resumes dynamic rendering suspended in the buffer before it; not holding (nothing may be submitted between the two), frames go to DLSS untouched"
+            }
             Self::NotSplittable => "the colour input is not an RGBA16F image in GENERAL; only the hold inside DLSS's buffer takes it",
-            Self::HeldInside => "this identification's holds run inside DLSS's buffer; every buffer is held there, so the hold keeps one set of resources and the network its history",
-            Self::RecordedBefore => "the DLSS launch buffer, or a buffer before it in the submit, was recorded before DLSS's inputs were identified, so its barriers on them were not seen; not holding it (buffers recorded since are held)",
-            Self::Subrect => "DLSS is given part of its colour input (a subrect); the split works on the whole image, so only the hold inside DLSS's buffer takes such frames, on the rectangle alone",
+            Self::HeldInside => {
+                "this identification's holds run inside DLSS's buffer; every buffer is held there, so the hold keeps one set of resources and the network its history"
+            }
+            Self::RecordedBefore => {
+                "the DLSS launch buffer, or a buffer before it in the submit, was recorded before DLSS's inputs were identified, so its barriers on them were not seen; not holding it (buffers recorded since are held)"
+            }
+            Self::Subrect => {
+                "DLSS is given part of its colour input (a subrect); the split works on the whole image, so only the hold inside DLSS's buffer takes such frames, on the rectangle alone"
+            }
         }
     }
 
@@ -1133,7 +1149,9 @@ impl Hazard {
             Self::NotSplittable | Self::HeldInside | Self::Subrect => self.why(),
             // Not "takes such buffers": the hold inside refuses a DLSS buffer begun before the identification
             // ([`InlineRefusal::BegunBefore`]); only one begun since, behind an earlier buffer begun before, is taken.
-            Self::RecordedBefore => "the DLSS launch buffer, or a buffer before it in the submit, was recorded before DLSS's inputs were identified, so its barriers on them were not seen and the submit is not split in front of it; the hold inside DLSS's buffer takes it only where DLSS's own buffer was begun since (\"holding inside DLSS's command buffer\" says when it holds), and buffers recorded since are held",
+            Self::RecordedBefore => {
+                "the DLSS launch buffer, or a buffer before it in the submit, was recorded before DLSS's inputs were identified, so its barriers on them were not seen and the submit is not split in front of it; the hold inside DLSS's buffer takes it only where DLSS's own buffer was begun since (\"holding inside DLSS's command buffer\" says when it holds), and buffers recorded since are held"
+            }
         }
     }
 }
@@ -1547,7 +1565,9 @@ impl InlineRefusal {
             Self::Extent(have, want) => format!("the colour input is {}x{}, the identified one {}x{}", have.0, have.1, want.0, want.1),
             Self::SuspendedRendering => "a render pass is suspended across DLSS's launch in its buffer".into(),
             Self::LayoutUnknown => "the colour input's layout at DLSS's launch is unknown".into(),
-            Self::Layout(l) => format!("the colour input is in {l:?} at DLSS's launch (the copies take GENERAL, SHADER_READ_ONLY, COLOR_ATTACHMENT or TRANSFER layouts)"),
+            Self::Layout(l) => {
+                format!("the colour input is in {l:?} at DLSS's launch (the copies take GENERAL, SHADER_READ_ONLY, COLOR_ATTACHMENT or TRANSFER layouts)")
+            }
             Self::LeftToSplit => "the buffer leaves the colour input in GENERAL with nothing in the way: the hold splits the submit instead".into(),
             Self::SubrectOutside(r, (w, h)) => {
                 format!("DLSS's render rectangle {}x{} at ({}, {}) does not fit its {w}x{h} colour input", r.size.0, r.size.1, r.at.0, r.at.1)
@@ -3340,7 +3360,10 @@ impl Tracker {
         let (bit, line) = if scan.is_some() && self.said_kinds & 1 == 0 {
             (1, "a launch-bearing submit carries DLSS Super Resolution's evaluate (a launch names the colour input of NGX's record): the hold point")
         } else if scan.is_none() && self.foreign_submits > 0 && self.said_kinds & 2 == 0 {
-            (2, "a launch-bearing submit without DLSS Super Resolution's evaluate (DLSS Frame Generation's, Ray Reconstruction's, or launches no record names) is forwarded untouched")
+            (
+                2,
+                "a launch-bearing submit without DLSS Super Resolution's evaluate (DLSS Frame Generation's, Ray Reconstruction's, or launches no record names) is forwarded untouched",
+            )
         } else {
             return None;
         };
@@ -4203,21 +4226,24 @@ pub(crate) fn writeback_region(width: u32, height: u32) -> vk::BufferImageCopy {
 /// A buffer the GPU copies into or out of, readable and writable by the CPU at `ptr`: either the
 /// SHM region itself, imported (`VK_EXT_external_memory_host`, zero-copy), or a mapped host-visible
 /// allocation of the layer's own that the CPU copies to or from the region (`staged`).
-struct HostBuffer {
-    buffer: vk::Buffer,
+pub(crate) struct HostBuffer {
+    pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    ptr: *mut u8,
+    pub(crate) ptr: *mut u8,
     staged: bool,
+    resident: Option<std::sync::Arc<crate::resident_frame::Buffer>>,
 }
 
 impl HostBuffer {
     /// # Safety
     /// Nothing submitted may still use the buffer.
-    unsafe fn destroy(&self, device: &ash::Device) {
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded; freeing imported memory never unmaps the host pointer.
         unsafe {
-            device.destroy_buffer(self.buffer, None);
-            device.free_memory(self.memory, None);
+            if self.resident.is_none() {
+                device.destroy_buffer(self.buffer, None);
+                device.free_memory(self.memory, None);
+            }
         }
     }
 }
@@ -4228,12 +4254,23 @@ fn own_host_buffer(device: &ash::Device, instance: &ash::Instance, physical_devi
 }
 
 /// [`own_host_buffer`] with the given usage.
-fn own_host_buffer_with(
+pub(crate) fn own_host_buffer_with(
     device: &ash::Device,
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     bytes: u64,
     usage: vk::BufferUsageFlags,
+) -> Option<HostBuffer> {
+    own_buffer_with(device, instance, physical_device, bytes, usage, true)
+}
+
+fn own_buffer_with(
+    device: &ash::Device,
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    bytes: u64,
+    usage: vk::BufferUsageFlags,
+    host: bool,
 ) -> Option<HostBuffer> {
     let info = vk::BufferCreateInfo::default().size(bytes).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
     // SAFETY: `info` is valid.
@@ -4242,7 +4279,7 @@ fn own_host_buffer_with(
     let reqs = unsafe { device.get_buffer_memory_requirements(buffer) };
     // SAFETY: plain property query.
     let props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-    let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let wanted = if host { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT } else { vk::MemoryPropertyFlags::DEVICE_LOCAL };
     let pick = |extra: vk::MemoryPropertyFlags| {
         (0..props.memory_type_count).find(|&i| reqs.memory_type_bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(wanted | extra))
     };
@@ -4259,10 +4296,17 @@ fn own_host_buffer_with(
         return None;
     };
     // SAFETY: freshly created, sized for each other; mapping a host-visible allocation.
-    let mapped =
-        unsafe { device.bind_buffer_memory(buffer, memory, 0).and_then(|()| device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())) };
+    let mapped = unsafe {
+        device.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
+            if host {
+                device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            } else {
+                Ok(std::ptr::null_mut())
+            }
+        })
+    };
     match mapped {
-        Ok(ptr) => Some(HostBuffer { buffer, memory, ptr: ptr.cast(), staged: true }),
+        Ok(ptr) => Some(HostBuffer { buffer, memory, ptr: ptr.cast(), staged: host, resident: None }),
         Err(_) => {
             // SAFETY: nothing submitted uses either.
             unsafe {
@@ -4291,13 +4335,17 @@ unsafe fn region_buffer(
     bytes: u64,
     usage: vk::BufferUsageFlags,
 ) -> Option<HostBuffer> {
+    if let Some(buffer) = crate::resident_frame::acquire(device, instance, physical_device, region, bytes) {
+        let buffer = buffer.ok()?;
+        return Some(HostBuffer { buffer: buffer.raw, memory: buffer.memory, ptr: std::ptr::null_mut(), staged: false, resident: Some(buffer) });
+    }
     if import {
         if let Some(alignment) = crate::capture::min_imported_host_pointer_alignment(instance, physical_device) {
             let rounded = bytes.div_ceil(alignment) * alignment;
             if (region as u64).is_multiple_of(alignment) && rounded <= capacity as u64 {
                 // SAFETY: `region` is valid for `capacity >= rounded` bytes and aligned.
                 if let Some((buffer, memory)) = unsafe { crate::capture::import_host_buffer(device, instance, physical_device, region, rounded, usage) } {
-                    return Some(HostBuffer { buffer, memory, ptr: region, staged: false });
+                    return Some(HostBuffer { buffer, memory, ptr: region, staged: false, resident: None });
                 }
             }
         }
@@ -4653,7 +4701,9 @@ impl Resources {
         if reset.is_ok() && crate::note_vk(device.handle(), submit(Which::WriteBack, self.fence_cmd, self.writeback_fence)).is_ok() {
             self.writeback_pending = true;
         } else {
-            crate::log!("[preupscale] a hold's work went to the queue and no fence could be put after it: these hold resources are left behind and built again (unless the device is lost)");
+            crate::log!(
+                "[preupscale] a hold's work went to the queue and no fence could be put after it: these hold resources are left behind and built again (unless the device is lost)"
+            );
             self.unfenced = true;
         }
     }
@@ -4679,6 +4729,12 @@ impl Resources {
                 return true;
             }
         };
+        if crate::resident_frame::shared(device.handle())
+            && crate::shared_queue::presenting()
+            && !fences.iter().all(|&f| unsafe { device.get_fence_status(f) } == Ok(true))
+        {
+            return false;
+        }
         // SAFETY: the layer's own fences, each submitted (only `pending` after a successful submit).
         let wait = unsafe { device.wait_for_fences(fences, true, CLEANUP_WAIT.as_nanos() as u64) };
         if crate::note_fence_wait(device.handle(), wait, "preupscale::wait_idle").is_err() {
@@ -6234,6 +6290,10 @@ impl Session {
     /// In model mode, whether the post-upscaler compose must stay off for this device's present
     /// ([`post_off`]).
     pub(crate) fn suppresses_post(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.native.as_ref().is_some_and(|l| l.setup().amd) {
+            return false;
+        }
         let now = Instant::now();
         self.post_kept_off(mode() == Mode::Model, post_serves(now), sr_launches(), before_dlss(), now)
     }
@@ -7012,11 +7072,7 @@ impl Session {
                 s.misses,
                 rate,
                 match s.exposure_source.filter(|_| !s.exposure.is_empty()) {
-                    Some(source) => format!(
-                        " exposure median={:.4} ({})",
-                        median(&s.exposure),
-                        if source == ExposureSource::Auto { "auto" } else { "game" }
-                    ),
+                    Some(source) => format!(" exposure median={:.4} ({})", median(&s.exposure), if source == ExposureSource::Auto { "auto" } else { "game" }),
                     None => String::new(),
                 }
             );
@@ -7057,6 +7113,20 @@ impl Session {
         import: bool,
         shm: &ShmClient,
     ) {
+        if let Some(loader) = self.native.as_ref().filter(|l| !l.setup().amd && (!l.network_open() || l.failed().is_some())) {
+            shm.set_layer_reason(&loader.waiting_reason());
+        }
+        if let Some(loader) = self.native.as_ref().filter(|l| l.setup().amd) {
+            let line = loader.amd_status();
+            if shm.layer_reason() != neural_forge_protocol::stored_reason(&line) {
+                shm.set_layer_reason(&line);
+            }
+        }
+        if self.native.as_ref().is_some_and(|l| l.setup().shared.is_some())
+            && (self.post_stalled || self.post_server.as_ref().is_some_and(|s| s.status() == native_post::Status::Stalled))
+        {
+            shm.set_layer_reason("Finished frame unavailable: the network worker stalled on the shared queue; restart the game to retry");
+        }
         // The model on another GPU's state, on the Status tab's line and for `doctor` (`layer_reason`).
         #[cfg(target_arch = "x86_64")]
         // Only while the offload is what runs (serving at the finished-frame placement, or a hold sending
@@ -7186,7 +7256,8 @@ impl Session {
             // Given up for the process (`offload::given_up`): every device runs the network on its own GPU from then on.
             // (Never from the second GPU's own device while it shows the frames, `crate::gpu2_present`: the network runs on it.)
             // Not while the finished frame's trial runs on the game's GPU or kept the model there (`offload_trial`).
-            if offload::Choice::current() != offload::Choice::Off
+            if !loader.setup().amd
+                && offload::Choice::current() != offload::Choice::Off
                 && !offload::given_up()
                 && !offload_trial::finished_local()
                 && !crate::device::gpu2_hosts(device.handle())
@@ -7203,22 +7274,19 @@ impl Session {
                 }
                 static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::log!("[offload] NEURAL_FORGE_OFFLOAD_GPU: not every pass is at the Placement setting `present`: the holds before DLSS send their frames to the other GPU themselves; a pass after DLSS's output or on the finished frame beside them runs on the game's GPU");
+                    crate::log!(
+                        "[offload] NEURAL_FORGE_OFFLOAD_GPU: not every pass is at the Placement setting `present`: the holds before DLSS send their frames to the other GPU themselves; a pass after DLSS's output or on the finished frame beside them runs on the game's GPU"
+                    );
                 }
             }
 
-            // The network's queue is the application's, shared (`crate::shared_queue`): no after-the-upscaler server.
-            // Its frames are waited for at the present, and on that queue they run behind the application's own work,
-            // which can wait on what the application does only after that present: Red Dead Redemption 2 froze at its
-            // loading screen. The holds before the upscaler record into DLSS's buffer and never wait there.
-            if loader.setup().shared.is_some() {
-                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::log!("[native] no model on the finished frame on this device: its queue is shared with the application, and a frame waited for there could wait on the application itself; the model runs before the upscaler only");
-                }
-                return;
-            }
+            // Shared queues use the resident exchange: the answer is published
+            // after submission, before completion. Only the worker waits for the
+            // GPU; capture/composition on the present thread only try-poll reuse.
             self.post_server = native_post::PostServer::start(device.clone(), instance.clone(), physical_device, loader.setup(), import, loader, view);
+            if self.post_server.is_none() {
+                shm.set_layer_reason("Finished frame unavailable: the model worker thread could not start");
+            }
             // The game's GPU serves the finished frame: a trial waiting for a hand-over (the other GPU's server ended
             // another way, or this device is new) has it now.
             offload_trial::handed_over();

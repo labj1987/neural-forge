@@ -149,6 +149,9 @@ vec3 historyAt(uvec2 xy, out vec3 proxy) {
   vec4 texel = unpackUnorm4x8(u_proxy.texel[at]);
   proxy = p.frame.y != 0u ? texel.bgr : texel.rgb;
   uint feature = (xy.y * p.dims.x + xy.x) * 4u;
+  // AMD's frame owner has already applied style/intensity in the encoded
+  // domain. It returns RGBA32F; the shared colour/HUD stages still follow.
+  if (p.frame.x == 1u) return saturateOrZero(vec3(u_head.head[feature], u_head.head[feature + 1u], u_head.head[feature + 2u]));
   vec3 h = vec3(u_head.head[feature], u_head.head[feature + 1u], u_head.head[feature + 2u]);
   vec3 neural = saturateOrZero(fma(h, vec3(0.03125), fma(proxy, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5);
   if (p.frame.z != 0u) {
@@ -167,6 +170,7 @@ vec3 historyAt(uvec2 xy, out vec3 proxy) {
 // The style operator on the history, then the intensity blend toward it from the proxy: the answer before
 // quantisation.
 vec3 publish(vec3 history, vec3 proxy) {
+  if (p.frame.x == 1u) return history;
   float style = p.control.x;
   float intensity = p.control.z;
   vec3 styled = style != 0.0 ? nrStyle(history, style, p.control.y) : history;

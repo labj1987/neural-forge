@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::backend::Network;
 use ash::vk;
 use ash::vk::Handle;
 use neural_forge_native as nn;
@@ -143,6 +144,8 @@ pub(crate) struct Setup {
     pub shared: Option<&'static crate::shared_queue::SharedQueue>,
     /// The application enables `VK_EXT_buffer_device_address` (Red Dead Redemption 2): the network uses its feature.
     pub bda_ext: bool,
+    /// True only after successful RDNA 4/RADV feature negotiation.
+    pub amd: bool,
 }
 
 #[cfg(test)]
@@ -161,6 +164,7 @@ impl Setup {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         }
     }
 }
@@ -185,7 +189,9 @@ pub(crate) struct Built {
 struct LoaderState {
     /// `None` while the worker has it out (opening, building), before it is opened, and after a
     /// re-initialisation closed it.
-    network: Option<nn::Network>,
+    network: Option<Network>,
+    post_result: Option<u32>,
+    progress: Option<String>,
     /// Why the network is not usable right now (the Status tab shows it); cleared by a success.
     failed: Option<String>,
     /// The graphs built, one per size (empty: none); one build makes them all (`nn::Network::build_sizes`).
@@ -541,7 +547,26 @@ pub(crate) fn epoch_ms_for_test() -> u64 {
     epoch_ms()
 }
 
+#[cfg(test)]
+thread_local! { static TEST_EPOCH: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)}; }
+#[cfg(test)]
+pub(super) struct EpochGuard(Option<u64>);
+#[cfg(test)]
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        TEST_EPOCH.set(self.0);
+    }
+}
+#[cfg(test)]
+pub(super) fn fixed_epoch_for_test(now: u64) -> EpochGuard {
+    EpochGuard(TEST_EPOCH.replace(Some(now)))
+}
+
 fn epoch_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_EPOCH.get() {
+        return now;
+    }
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u64 + 1
 }
@@ -711,7 +736,7 @@ fn failed_miss(why: &str, dead: bool) -> &'static str {
     }
 }
 
-/// The words of `nf_native_open`'s refusal while another network is open in the process (crates/native/cpp/nf_native.cpp).
+/// The words of `nf_native_open`'s refusal while another network is open in the process (crates/native/src/lib.rs).
 const OPEN_ELSEWHERE: &str = "another network is open in this process";
 
 /// This process's loaders by device ([`Loader::register`]), for [`Loader::lend`].
@@ -722,7 +747,7 @@ fn sizes_text(sizes: &[(u32, u32)]) -> String {
     sizes.iter().map(|(w, h)| format!("{w}x{h}")).collect::<Vec<_>>().join(" and ")
 }
 
-unsafe extern "C" fn init_dispatchable(_user: *mut std::ffi::c_void, device: vk::Device, object: *mut std::ffi::c_void) {
+pub(super) unsafe extern "C" fn init_dispatchable(_user: *mut std::ffi::c_void, device: vk::Device, object: *mut std::ffi::c_void) {
     // SAFETY: a dispatchable object of `device` the network just got from below the loader.
     let _ = unsafe { crate::loader_data::initialize_object(device, object) };
 }
@@ -766,6 +791,36 @@ impl Loader {
         loader
     }
 
+    #[cfg(test)]
+    pub(super) fn for_card(setup: Setup, built: Built, network: Network) -> Self {
+        let loader = Self::for_test(setup, vec![built], HoldCounts::default(), Box::new(|_, _| {}));
+        {
+            let mut st = loader.shared.0.lock().unwrap();
+            st.network = Some(network);
+            st.choice = built.network;
+            st.running = built.network;
+            st.opened_for = Some(built.network);
+        }
+        loader
+    }
+    #[cfg(test)]
+    pub(crate) fn test_memory_probe(&self) -> nn::MemoryProbe {
+        let state = self.shared.0.lock().unwrap();
+        match state.network.as_ref().unwrap() {
+            Network::Nvidia(n) => n.memory_probe(),
+            Network::Amd(_) => panic!("NVIDIA card proof"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_card_nvidia(setup: Setup, built: Built, network: nn::Network) -> Self {
+        Self::for_card(setup, built, Network::Nvidia(Box::new(network)))
+    }
+    #[cfg(test)]
+    pub(super) fn take_card_network(&self) -> Network {
+        self.shared.0.lock().unwrap().network.take().unwrap()
+    }
+
     /// More than `reserved` holds recorded (or being recorded) into DLSS's buffers may still run: a hold being
     /// recorded counts itself from before it asks for the network (`inline::Inline::record_outcome`), and passes
     /// 1 here, so only the others keep a rebuild off.
@@ -801,6 +856,30 @@ impl Loader {
         let network = st.network.as_mut().ok_or("the network is being built")?;
         // SAFETY: forwarded; the build stays while holds recorded with it may run (`holds`).
         unsafe { network.record_graph_at(slot as u32, hold, cmd) }
+    }
+
+    /// # Safety
+    /// The finished-frame claim keeps this build alive; work is serial on its
+    /// own primary and that primary is reset before releasing the claim.
+    pub(crate) unsafe fn record_amd_post(&self, cmd: vk::CommandBuffer, input: vk::Buffer, bgra: bool, c: &Conditioning) -> Result<(), String> {
+        let mut st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe { st.network.as_mut().ok_or("AMD owner is being built")?.record_post(cmd, input, bgra, c) }
+    }
+
+    pub(crate) fn note_post_result(&self, network: Option<u32>) {
+        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).post_result = network;
+    }
+    pub(crate) fn amd_status(&self) -> String {
+        let st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(progress) = &st.progress {
+            return format!("AMD: finished frame only. Inside the upscaler: NVIDIA only; {progress}");
+        }
+        let state = match (&st.failed, st.post_result) {
+            (Some(why), _) => format!("network unavailable: {why}"),
+            (_, Some(n)) => format!("running {}", network::name(n)),
+            _ => "network waiting or disabled".into(),
+        };
+        format!("AMD: finished frame only. Inside the upscaler: NVIDIA only; {state}")
     }
 
     pub(crate) fn setup(&self) -> Setup {
@@ -847,6 +926,7 @@ impl Loader {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         Self::start(vk::Device::null(), setup, HoldCounts::default(), true)
     }
@@ -1049,7 +1129,10 @@ impl Loader {
     /// which network it is.
     /// `said_substitute`: the choice whose stand-in network was said last, so a refused open asked again every second
     /// does not say it each time.
-    fn open(device: vk::Device, setup: Setup, choice: u32, chain: bool, said_substitute: &mut Option<u32>) -> Result<(nn::Network, u32), nn::OpenError> {
+    fn open(device: vk::Device, setup: Setup, choice: u32, chain: bool, said_substitute: &mut Option<u32>) -> Result<(Network, u32), nn::OpenError> {
+        if setup.amd {
+            return unsafe { super::backend::Amd::open(device, setup, choice) }.map(|n| (n, choice));
+        }
         let Some(running) = network_to_load(choice, network_present) else {
             let message = format!("no model at {}: extract it in the Setup tab (neural-forge-cli extract-model)", network_dir(choice).display());
             return Err(nn::OpenError { message, stalled: false });
@@ -1061,7 +1144,11 @@ impl Loader {
                 network::name(running)
             );
         }
+        if unsafe { nn::device_launch(setup.gipa, setup.instance, vk::API_VERSION_1_3, setup.physical) } == Ok(nn::LaunchKind::Binary) {
+            neural_forge_supervisor::nvk::prepare(&model_dir(), |_, _| {}).map_err(|message| nn::OpenError { message, stalled: false })?;
+        }
         let dir = network_dir(running);
+        let cache = crate::dump::captures_dir().with_file_name("cache").join("network");
         let open = nn::OpenInfo {
             gipa: setup.gipa,
             instance: setup.instance,
@@ -1071,6 +1158,7 @@ impl Loader {
             queue_index: setup.index,
             frame_family: setup.frame_family,
             model_dir: &dir,
+            cache_dir: &cache,
             chain: chain_wanted() && chain,
             // On a shared queue the network's work runs behind the application's own there, which may wait on the
             // application (a pause, a loading screen): a longer bound before the network is given up for good.
@@ -1093,7 +1181,7 @@ impl Loader {
             if open.chain { "on" } else { "off" }
         );
         crate::log!("[native] model source: {}", model_source(&std::fs::read_to_string(dir.join("manifest.json")).unwrap_or_default()));
-        Ok((network, running))
+        Ok((Network::Nvidia(Box::new(network)), running))
     }
 
     fn work(shared: &(Mutex<LoaderState>, Condvar), device: vk::Device, setup: Setup, claims: &Claims) {
@@ -1252,6 +1340,7 @@ impl Loader {
             let choice = state.target().unwrap_or(state.choice);
             let barriers_from_start = state.barriers_from_start;
             state.built = Vec::new();
+            state.progress = Some("Preparing the network for this driver".into());
             drop(state);
             if step == Step::ReinitThenBuild && network.take().is_some() {
                 // Owned again ([`NETWORK_OWNER`]) only if the attempt after the reopen succeeds or the loader still holds
@@ -1308,7 +1397,18 @@ impl Loader {
                         // drained; neither path takes the network while the other's work may run).
                         // One size is the single build it always was.
                         let made = match sizes.as_slice() {
-                            &[(w, h)] => unsafe { n.build(w, h) }.map(|f| vec![f]),
+                            &[(w, h)] => {
+                                let highest = std::sync::atomic::AtomicUsize::new(0);
+                                unsafe {
+                                    n.build(w, h, &|done, total| {
+                                        if setup.amd && done > highest.fetch_max(done, std::sync::atomic::Ordering::Relaxed) {
+                                            shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).progress =
+                                                Some(format!("Preparing AMD shaders: {done} of {total}"));
+                                        }
+                                    })
+                                }
+                                .map(|f| vec![f])
+                            }
                             _ => unsafe { n.build_sizes(&sizes) },
                         };
                         match made {
@@ -1333,7 +1433,7 @@ impl Loader {
             let refused = matches!(&result, Err(why) if why.contains(OPEN_ELSEWHERE));
             let asked = (refused && opened.is_none() && !open_stalled && network.is_none()).then(|| Loader::ask_owner(device)).flatten();
             let vram_after = vram.as_ref().filter(|_| matches!(result, Ok((_, Some(_))))).map(crate::vram::reading);
-            let stalled = result.is_err() && (open_stalled || network.as_ref().is_some_and(nn::Network::stalled));
+            let stalled = result.is_err() && (open_stalled || network.as_ref().is_some_and(Network::stalled));
             // The state log, written before the loader's lock is taken again: holds take it on the game's thread.
             match &result {
                 Ok((_, Some(_))) => note_recovered(),
@@ -1345,6 +1445,7 @@ impl Loader {
             let mut lines = Vec::new();
             state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.opened = true;
+            state.progress = None;
             if let Some(running) = loaded {
                 // The network now open (kept below whether its build succeeds) is the one for `choice` (the
                 // network to run: the setting's, or the VRAM guard's in its place).
@@ -1402,12 +1503,16 @@ impl Loader {
                             }
                         ));
                         let weights = n.weight_bytes();
-                        lines.push(format!(
-                            "[native] weights on the GPU: {} MiB of matrices, {} KiB of scale vectors (the records were {} MiB as loaded)",
-                            weights.matrices >> 20,
-                            weights.raw >> 10,
-                            weights.raw_loaded >> 20
-                        ));
+                        if setup.amd {
+                            lines.push(format!("[native] AMD packed weights on the GPU: {} MiB", weights.raw_loaded >> 20));
+                        } else {
+                            lines.push(format!(
+                                "[native] weights on the GPU: {} MiB of matrices, {} KiB of scale vectors (the records were {} MiB as loaded)",
+                                weights.matrices >> 20,
+                                weights.raw >> 10,
+                                weights.raw_loaded >> 20
+                            ));
+                        }
                         retry.succeeded();
                         if let Some(streak) = retry.take_recovered() {
                             lines.push(format!("[native] the network is up again after {streak} failed attempt(s)"));
@@ -1551,6 +1656,11 @@ impl Loader {
     /// A wait on the network's own queue timed out: its work may still run, so nothing of it may be freed.
     pub(crate) fn dead(&self) -> bool {
         self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead
+    }
+
+    pub(crate) fn waiting_reason(&self) -> String {
+        let st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.progress.clone().or_else(|| st.failed.clone()).unwrap_or_else(|| "Network waiting for a frame or disabled".into())
     }
 
     pub(crate) fn failed(&self) -> Option<String> {
@@ -2053,8 +2163,8 @@ const BUFFERS_PER_SET: u32 = 13;
 
 /// A device-local buffer of the layer's own.
 pub(crate) struct OwnBuffer {
-    pub(super) buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
 }
 
 impl OwnBuffer {
@@ -2067,7 +2177,23 @@ impl OwnBuffer {
         bytes: u64,
         usage: vk::BufferUsageFlags,
     ) -> Option<Self> {
-        let info = vk::BufferCreateInfo::default().size(bytes).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+        unsafe { Self::with_families(device, instance, physical_device, bytes, usage, &[]) }
+    }
+
+    /// # Safety
+    /// Same as new; families are valid physical queue families of this device.
+    pub(crate) unsafe fn with_families(
+        device: &ash::Device,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        families: &[u32],
+    ) -> Option<Self> {
+        let mut info = vk::BufferCreateInfo::default().size(bytes).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if families.len() > 1 {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families);
+        }
         // SAFETY: valid create info.
         let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
         // SAFETY: just created.
@@ -2098,7 +2224,7 @@ impl OwnBuffer {
 
     /// # Safety
     /// Nothing submitted may still use it.
-    pub(super) unsafe fn destroy(&self, device: &ash::Device) {
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded.
         unsafe {
             device.destroy_buffer(self.buffer, None);
@@ -4785,7 +4911,9 @@ unsafe fn native_hold(
             if !cache {
                 static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::log!("[offload] NEURAL_FORGE_EDIT_CACHE=off: the edit cache is what carries the other GPU's edit to the next frame; the model runs on the game's GPU");
+                    crate::log!(
+                        "[offload] NEURAL_FORGE_EDIT_CACHE=off: the edit cache is what carries the other GPU's edit to the next frame; the model runs on the game's GPU"
+                    );
                 }
             }
             cache
@@ -6021,6 +6149,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         let loader = Loader::start(vk::Device::null(), setup, HoldCounts::default(), true);
         // No hold for longer than the path switch: the post path may claim.
@@ -6057,6 +6186,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         let holds = HoldCounts::default();
         let loader = Loader::start(vk::Device::null(), setup, holds.clone(), true);
@@ -6104,6 +6234,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         use std::sync::atomic::Ordering::SeqCst;
         let holds = HoldCounts::default();
@@ -6149,6 +6280,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         use std::sync::atomic::Ordering::SeqCst;
         let loader = Loader::for_test(setup, vec![built((64, 32), 1, network::FULL)], HoldCounts::default(), Box::new(|_, _| {}));
@@ -6334,6 +6466,7 @@ mod tests {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         use std::sync::atomic::Ordering::SeqCst;
         let holds = HoldCounts::default();

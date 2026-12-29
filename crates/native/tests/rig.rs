@@ -19,14 +19,50 @@ use ash::vk;
 use neural_forge_native::{device_extend, device_supported, Frame, Network, OpenInfo, HOLD_SLOTS};
 use std::path::{Path, PathBuf};
 
+#[path = "support/cpp_golden.rs"]
+mod cpp_golden;
+#[path = "support/launch_trace.rs"]
+mod launch_trace;
+
+fn network_loader(g: &Gpu) -> vk::PFN_vkGetInstanceProcAddr {
+    let real = g._entry.static_fn().get_instance_proc_addr;
+    if std::env::var_os("NEURAL_FORGE_NATIVE_TRACE").is_some() {
+        launch_trace::loader(real)
+    } else {
+        real
+    }
+}
+
 const WIDTH: u32 = 1486;
 const HEIGHT: u32 = 836;
 
 /// Held by every test for its whole run: one network (and one rig device) at a time.
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+struct RigGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+impl Drop for RigGuard {
+    fn drop(&mut self) {
+        let cache = rig_cache_path(false);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+fn one_at_a_time() -> RigGuard {
+    RigGuard { _guard: ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+}
+
+fn rig_cache_path(heads: bool) -> PathBuf {
+    std::env::temp_dir().join(format!("neural-forge-native-rig-{}{}", if heads { "heads-" } else { "" }, std::process::id()))
+}
+
+#[test]
+fn frozen_heads_can_start_after_another_native_test_used_the_cache() {
+    let _one = one_at_a_time();
+    std::fs::create_dir_all(rig_cache_path(false)).unwrap();
+    let heads = rig_cache_path(true);
+    std::fs::create_dir(&heads).expect("exclusive frozen-head scratch after an ordinary network cache");
+    std::fs::remove_dir(heads).unwrap();
 }
 
 /// An instance kept for the whole process, never destroyed. Without it the loader unloads the NVIDIA
@@ -41,12 +77,17 @@ struct Gpu {
     device: ash::Device,
     physical: vk::PhysicalDevice,
     family: u32,
-    /// A compute family without graphics, where the network loads (as in the layer).
+    /// Prefer a compute-only family; NVX also admits a combined family.
     compute: u32,
+    compute_index: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
 
 fn gpu() -> Gpu {
+    gpu_from_contract(false)
+}
+
+fn gpu_from_contract(rust: bool) -> Gpu {
     let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
     KEEP_DRIVER_LOADED.get_or_init(|| {
         // SAFETY: the system Vulkan loader.
@@ -72,25 +113,32 @@ fn gpu() -> Gpu {
     let compute = families
         .iter()
         .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-        .expect("a compute-only family") as u32;
+        .map_or(family, |index| index as u32);
+    let compute_index = families[compute as usize].queue_count.min(2) - 1;
     let gipa = entry.static_fn().get_instance_proc_addr;
     // SAFETY: the loader's gipa for this instance.
     unsafe { device_supported(gipa, instance.handle(), vk::API_VERSION_1_3, physical) }.expect("device support");
     let priorities = [1.0f32; 2];
-    // The compute family's queue 0 is the network's own; queue 1 runs the recordings of that family.
-    let queues = [
-        vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..1]),
-        vk::DeviceQueueCreateInfo::default().queue_family_index(compute).queue_priorities(&priorities),
-    ];
+    // The network loads on queue 0; use a second queue when that family offers one.
+    let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(compute).queue_priorities(&priorities[..=compute_index as usize])];
+    if family != compute {
+        queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..1]));
+    }
     let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
     // SAFETY: valid create info, outlives the extension.
-    let extension = unsafe { device_extend(gipa, instance.handle(), vk::API_VERSION_1_3, physical, &info) }.expect("extend");
-    // SAFETY: the extended create info is valid while `extension` lives.
-    let device = unsafe { instance.create_device(physical, &extension.info, None) }.expect("vkCreateDevice with the network's additions");
-    drop(extension);
+    let device = if rust {
+        // SAFETY: same live next loader and valid input as the C++ path.
+        let extension = unsafe { neural_forge_network::device_contract::device_extend(gipa, instance.handle(), vk::API_VERSION_1_3, physical, &info) }
+            .expect("Rust extend");
+        unsafe { instance.create_device(physical, &extension.info, None) }.expect("vkCreateDevice with Rust network requirements")
+    } else {
+        let extension = unsafe { device_extend(gipa, instance.handle(), vk::API_VERSION_1_3, physical, &info) }.expect("extend");
+        // SAFETY: the extended create info is valid while `extension` lives.
+        unsafe { instance.create_device(physical, &extension.info, None) }.expect("vkCreateDevice with the network's additions")
+    };
     // SAFETY: as above.
     let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-    Gpu { _entry: entry, instance, device, physical, family, compute, memory }
+    Gpu { _entry: entry, instance, device, physical, family, compute, compute_index, memory }
 }
 
 impl Gpu {
@@ -146,8 +194,9 @@ impl std::ops::DerefMut for Drained<'_> {
 
 /// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
 fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
+    let cache = rig_cache_path(false);
     let open = OpenInfo {
-        gipa: g._entry.static_fn().get_instance_proc_addr,
+        gipa: network_loader(g),
         instance: g.instance.handle(),
         physical: g.physical,
         device: g.device.handle(),
@@ -155,6 +204,7 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
         queue_index: 0,
         frame_family: g.family,
         model_dir: model,
+        cache_dir: &cache,
         chain,
         fence_timeout_ms: 5000,
         init_dispatchable: None,
@@ -164,6 +214,30 @@ fn open_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> Drained<'a> {
     };
     // SAFETY: the device was made with device_extend; the compute family's queue 0 is the network's alone.
     Drained { net: unsafe { Network::open(&open) }.expect("open"), device: &g.device }
+}
+
+/// The network on the rig's device, loading on the compute family's queue 0 (as the layer opens it).
+fn open_cpp_network<'a>(g: &'a Gpu, model: &Path, chain: bool) -> cpp_golden::Network<'a> {
+    let cache = rig_cache_path(false);
+    let open = OpenInfo {
+        gipa: network_loader(g),
+        instance: g.instance.handle(),
+        physical: g.physical,
+        device: g.device.handle(),
+        queue_family: g.compute,
+        queue_index: 0,
+        frame_family: g.family,
+        model_dir: model,
+        cache_dir: &cache,
+        chain,
+        fence_timeout_ms: 5000,
+        init_dispatchable: None,
+        queue_lock: None,
+        queue_user: std::ptr::null_mut(),
+        buffer_device_address_ext: false,
+    };
+    // SAFETY: the device was made with device_extend; the compute family's queue 0 is the network's alone.
+    unsafe { cpp_golden::Network::open(&open, &g.device) }.expect("open frozen C++ oracle")
 }
 
 /// Forgets a fall back to barriers when dropped: the tests after one that falls back (passing or
@@ -600,7 +674,8 @@ fn the_heads_at_the_layers_sizes_match_a_saved_run() {
 
 /// `device_extend` only reads the application's create info: its own feature structure keeps its flags,
 /// the copy the extended chain carries has the network's set, and the device is created with it. An
-/// application enabling VK_EXT_buffer_device_address gets no additions.
+/// application enabling VK_EXT_buffer_device_address gets its extension feature
+/// instead of the incompatible core/KHR buffer-address feature.
 #[test]
 fn device_extend_copies_the_applications_chain() {
     if std::env::var_os("NEURAL_FORGE_NATIVE_RIG").is_none() {
@@ -615,16 +690,24 @@ fn device_extend_copies_the_applications_chain() {
     let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
     let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).push_next(&mut v12).push_next(&mut v11);
+    // SAFETY: info retains the application's live feature nodes. Observe them
+    // through its shared chain while the extension borrows that create info.
+    let original11 = unsafe { &*info.p_next.cast::<vk::PhysicalDeviceVulkan11Features>() };
+    let original12 = unsafe { &*original11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>() };
     // SAFETY: valid create info, outliving the extension.
     let extension = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &info) }.expect("extend");
-    assert_eq!((v12.buffer_device_address, v12.shader_float16, v11.storage_buffer16_bit_access), (0, 0, 0), "the application's structures are untouched");
-    assert!(std::ptr::eq(v11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>(), &v12), "and so is their chain");
+    assert_eq!(
+        (original12.buffer_device_address, original12.shader_float16, original11.storage_buffer16_bit_access),
+        (0, 0, 0),
+        "the application's structures are untouched"
+    );
+    assert!(std::ptr::eq(original11.p_next.cast::<vk::PhysicalDeviceVulkan12Features>(), original12), "and so is their chain");
     // SAFETY: the extended chain is valid while `extension` lives; every node starts with sType and pNext.
     let (mut copied12, mut copied11) = (None, None);
     unsafe {
         let mut node = extension.info.p_next.cast::<vk::BaseInStructure>();
         while !node.is_null() {
-            assert_ne!(node.cast::<vk::PhysicalDeviceVulkan12Features>(), std::ptr::addr_of!(v12), "not the application's own");
+            assert_ne!(node.cast::<vk::PhysicalDeviceVulkan12Features>(), std::ptr::from_ref(original12), "not the application's own");
             match (*node).s_type {
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => copied12 = Some(*node.cast::<vk::PhysicalDeviceVulkan12Features>()),
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => copied11 = Some(*node.cast::<vk::PhysicalDeviceVulkan11Features>()),
@@ -641,11 +724,30 @@ fn device_extend_copies_the_applications_chain() {
     let ext = [c"VK_EXT_buffer_device_address".as_ptr()];
     let with_ext = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ext);
     // SAFETY: valid create info.
-    let refused = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &with_ext) };
-    assert!(refused.is_err_and(|e| e.contains("VK_EXT_buffer_device_address")));
+    let extended = unsafe { device_extend(gipa, g.instance.handle(), vk::API_VERSION_1_3, g.physical, &with_ext) }.expect("the EXT buffer-address route");
+    // SAFETY: every node is retained by extended through device creation.
+    let ext_device = unsafe {
+        let mut node = extended.info.p_next.cast::<vk::BaseInStructure>();
+        let mut enabled = false;
+        while !node.is_null() {
+            match (*node).s_type {
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT => {
+                    enabled = (*node.cast::<vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT>()).buffer_device_address == vk::TRUE;
+                }
+                vk::StructureType::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
+                    assert_eq!((*node.cast::<vk::PhysicalDeviceBufferDeviceAddressFeatures>()).buffer_device_address, vk::FALSE);
+                }
+                _ => {}
+            }
+            node = (*node).p_next;
+        }
+        assert!(enabled);
+        g.instance.create_device(g.physical, &extended.info, None).expect("vkCreateDevice with EXT buffer-address features")
+    };
     // SAFETY: nothing of either device is in use.
     unsafe {
         device.destroy_device(None);
+        ext_device.destroy_device(None);
         g.device.destroy_device(None);
         g.instance.destroy_instance(None);
     }
@@ -1009,7 +1111,7 @@ impl Drop for SharedActivations {
     }
 }
 
-/// The graph's captures (the copies of every block's and transition's output, and of the tensors inside each block)
+/// The graph's boundary captures (copies of every block's and transition's output)
 /// with the activations sharing memory by lifetime are, byte for byte, what they are with each activation in its own
 /// allocation, and so is the head. Each capture is copied into a buffer of its full size (checked before anything
 /// runs), and a copy's source lives until the copy has read it: the copies are uses the lifetimes see.
@@ -1030,8 +1132,8 @@ fn captures_with_shared_activations_match_own_allocations() {
         let reset = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
         let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(reset), None).unwrap();
         let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
-        for intermediates in [false, true] {
-            net.set_captures(true, intermediates);
+        {
+            net.set_captures(true);
             let mut runs = Vec::new();
             for shared in [false, true] {
                 let _shared = SharedActivations::set(shared);
@@ -1048,7 +1150,7 @@ fn captures_with_shared_activations_match_own_allocations() {
                 runs.push((head, copies));
             }
             let ((own_head, own), (shared_head, shared)) = (&runs[0], &runs[1]);
-            let what = if intermediates { "with the tensors inside the blocks" } else { "the blocks' outputs" };
+            let what = "the blocks' outputs";
             eprintln!("{what}: {} captures, {} head values", own.len(), own_head.len() / 4);
             assert_eq!(differing(shared_head, own_head), 0, "{what}: the head differs with shared activations");
             assert_eq!(own.iter().map(|c| &c.0).collect::<Vec<_>>(), shared.iter().map(|c| &c.0).collect::<Vec<_>>());
@@ -1056,7 +1158,7 @@ fn captures_with_shared_activations_match_own_allocations() {
                 assert_eq!(differing(b, a), 0, "{what}: capture {name} differs with shared activations");
             }
         }
-        net.set_captures(false, false);
+        net.set_captures(false);
         drop(net);
         d.destroy_command_pool(pool, None);
         d.destroy_device(None);
@@ -1070,6 +1172,47 @@ fn differing(got: &[u8], expected: &[u8]) -> usize {
         return got.len().max(expected.len()) / 4;
     }
     got.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count()
+}
+
+/// GPU-only timings in alternating C++/Rust pairs, after both feature buffers
+/// have been uploaded. Both recordings and their operands survive this call.
+///
+/// # Safety
+/// cmd and queue belong to g's graphics family, are idle, and both secondaries
+/// are executable on that family. The caller drains on failure as well.
+unsafe fn paired_graph_times(g: &Gpu, queue: vk::Queue, cmd: vk::CommandBuffer, graphs: [vk::CommandBuffer; 2]) -> [f64; 2] {
+    let d = &g.device;
+    // SAFETY: device and query/fence ownership are this helper's contract.
+    unsafe {
+        let period = f64::from(g.instance.get_physical_device_properties(g.physical).limits.timestamp_period);
+        let queries = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap();
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        let mut times = [Vec::new(), Vec::new()];
+        for pair in 0usize..24 {
+            for index in if pair.is_multiple_of(2) { [0, 1] } else { [1, 0] } {
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+                d.cmd_reset_query_pool(cmd, queries, 0, 2);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
+                d.cmd_execute_commands(cmd, &[graphs[index]]);
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
+                d.end_command_buffer(cmd).unwrap();
+                d.reset_fences(&[fence]).unwrap();
+                d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence).unwrap();
+                d.wait_for_fences(&[fence], true, 10_000_000_000).expect("paired graph submit completes");
+                let mut stamps = [0u64; 2];
+                d.get_query_pool_results(queries, 0, &mut stamps, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).unwrap();
+                if pair >= 4 {
+                    times[index].push((stamps[1] - stamps[0]) as f64 * period / 1e6);
+                }
+            }
+        }
+        d.destroy_fence(fence, None);
+        d.destroy_query_pool(queries, None);
+        times.map(|mut samples| {
+            samples.sort_by(f64::total_cmp);
+            (samples[9] + samples[10]) / 2.0
+        })
+    }
 }
 
 /// The hold inside DLSS's command buffer (`record_graph_at`): the graph recorded straight into a primary of
@@ -1098,7 +1241,7 @@ fn the_graph_recorded_into_the_applications_buffer_gives_the_secondarys_head() {
     // what it used, and before anything is destroyed.
     unsafe {
         let queue = d.get_device_queue(g.family, 0);
-        let own_queue = d.get_device_queue(g.compute, 1);
+        let own_queue = d.get_device_queue(g.compute, g.compute_index);
         let reset = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
         let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(reset), None).unwrap();
         let own_pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.compute).flags(reset), None).unwrap();
@@ -1224,6 +1367,534 @@ fn invalid_sizes_keep_the_current_build() {
         assert!(net.frame().is_some(), "kept after a zero build too");
         drop(net);
         g.device.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}
+
+/// Explicit offscreen port check. Run under the GPU lock with an explicit
+/// NEURAL_FORGE_NATIVE_MODEL directory; no installed model or XDG state is used.
+/// Each backend closes before the other opens, so even large fields fit on the
+/// same card. This checks raw heads; the layer's frame/temporal tests are separate.
+#[test]
+#[ignore = "RTX 5070 offscreen, explicit model directory, and exclusive gpu.lock required"]
+fn the_rust_graph_matches_cpp_and_releases_its_allocations() {
+    use neural_forge_network::{device, runtime::Runtime};
+    use sha2::{Digest, Sha256};
+    let digest = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("set an explicit scratch model directory");
+    let cache = std::env::temp_dir().join(format!("neural-forge-port-{}", std::process::id()));
+    struct CacheDirectory(PathBuf);
+    impl Drop for CacheDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // An exclusive directory: never clean up a directory this test did not make.
+    std::fs::create_dir(&cache).expect("create private transformed-weight cache");
+    let _cache = CacheDirectory(cache.clone());
+    let g = gpu_from_contract(true);
+    let d = &g.device;
+    struct Drain<'a>(&'a ash::Device);
+    impl Drop for Drain<'_> {
+        fn drop(&mut self) {
+            // SAFETY: device outlives this guard. This also covers unwinding
+            // after an external run_head fence wait fails, before graph drop.
+            let _ = unsafe { self.0.device_wait_idle() };
+        }
+    }
+    // SAFETY: matching loader/device/families. The rig's queues are exclusive,
+    // and each run_head waits for completion before resources are released.
+    let ctx = unsafe {
+        device::Context::borrow(&device::Open {
+            gipa: network_loader(&g),
+            instance: g.instance.handle(),
+            physical: g.physical,
+            device: d.handle(),
+            queue_family: g.compute,
+            queue_index: 0,
+            frame_family: g.family,
+            fence_timeout_ms: 5000,
+            init_dispatchable: None,
+            init_user: std::ptr::null_mut(),
+            queue_lock: None,
+            queue_user: std::ptr::null_mut(),
+            buffer_device_address_ext: false,
+        })
+    }
+    .expect("borrow rig device");
+    let sizes = [[640, 360], [960, 540], [1280, 720], [1486, 836], [1708, 960], [1920, 1080], [2228, 1253], [2560, 1440], [3840, 2160]];
+    // The existing diagnostic size selector also permits isolating one failed
+    // port case, without weakening the default all-size acceptance check.
+    let only = std::env::var("NEURAL_FORGE_NATIVE_PROFILE_SIZE").ok().map(|s| {
+        let (w, h) = s.split_once('x').expect("NEURAL_FORGE_NATIVE_PROFILE_SIZE is <w>x<h>");
+        [w.parse::<u32>().expect("width"), h.parse::<u32>().expect("height")]
+    });
+    assert!(only.is_none_or(|size| sizes.contains(&size)), "diagnostic size is outside the acceptance size list");
+    let mut slower = Vec::new();
+    // SAFETY: live device; command pool is reset only after each submit completes.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for [width, height] in sizes {
+            if only.is_some_and(|size| size != [width, height]) {
+                continue;
+            }
+            let mut expected: Option<Vec<u8>> = None;
+            let mut cpp_trace = Vec::new();
+            let trace_directory = std::env::var_os("NEURAL_FORGE_NATIVE_TRACE").map(PathBuf::from);
+            let mut features = Vec::new();
+            for chain in [false, true] {
+                let heap_before = device_local_usage(&g);
+                let mut net = open_cpp_network(&g, &model, chain);
+                let frame = net.build(width, height).expect("C++ build");
+                assert_eq!(frame.chained, u32::from(chain), "C++ mode as requested");
+                features = pattern(frame.features_bytes);
+                let head = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                    if let Some(directory) = &trace_directory {
+                        launch_trace::capture_with(&g);
+                        launch_trace::begin();
+                        net.record_graph(cmd).expect("C++ diagnostic recording");
+                        let trace = launch_trace::end();
+                        std::fs::create_dir_all(directory).unwrap();
+                        std::fs::write(directory.join(format!("cpp-{width}x{height}-chain-{chain}.txt")), trace.join("\n")).unwrap();
+                        if !chain {
+                            cpp_trace = trace;
+                        }
+                    } else {
+                        d.cmd_execute_commands(cmd, &[net.graph_commands()]);
+                    }
+                });
+                if let Some(directory) = &trace_directory {
+                    std::fs::write(
+                        directory.join(format!("cpp-{width}x{height}-chain-{chain}-snapshots.txt")),
+                        launch_trace::snapshots(&g, directory, &format!("cpp-chain-{chain}")).join("\n"),
+                    )
+                    .unwrap();
+                }
+                assert!(head.as_chunks::<4>().0.iter().all(|v| f32::from_ne_bytes(*v).is_finite()), "C++ produced a non-finite head");
+                assert_eq!(net.chain_timeout_count(), 0, "C++ counter waits completed");
+                eprintln!("C++ {width}x{height} chain={chain}: features {}; head {} bytes {}", digest(&features), head.len(), digest(&head));
+                if let Some(previous) = &expected {
+                    assert_eq!(differing(&head, previous), 0, "C++ chained and barrier heads differ");
+                }
+                // Explicit scratch output only. Preserve or compare a golden
+                // head without writing into a model directory or installed XDG.
+                if let Some(directory) = std::env::var_os("NEURAL_FORGE_NATIVE_HEADS") {
+                    let directory = PathBuf::from(directory);
+                    std::fs::create_dir_all(&directory).unwrap();
+                    let path = directory.join(format!("head-{width}x{height}-chain-{}.f32", u32::from(chain)));
+                    if path.exists() {
+                        assert_eq!(differing(&head, &std::fs::read(path).unwrap()), 0, "C++ differs from the saved golden head");
+                    } else {
+                        std::fs::write(path, &head).unwrap();
+                    }
+                }
+                expected = Some(head);
+                drop(net);
+                let heap_after = device_local_usage(&g);
+                eprintln!("C++ {width}x{height} chain={chain}: heap before {heap_before}, after close {heap_after} bytes");
+                assert_eq!(heap_after, heap_before, "C++ retained device-local memory after closing");
+            }
+            let expected = expected.unwrap();
+            let heap_before = device_local_usage(&g);
+            for chain in [false, true] {
+                let mut runtime = Runtime::open(&ctx, &model, &cache, chain).expect("Rust runtime");
+                let shared = neural_forge_protocol::env::var("NEURAL_FORGE_NATIVE_SHARED_ACTIVATIONS").as_deref() != Some("0");
+                runtime.build_sizes(&[[width, height]], shared).expect("Rust graph build");
+                let before_invalid = runtime.frame_at(0).unwrap();
+                assert!(runtime.build_sizes(&[[0, height]], shared).is_err());
+                assert_eq!(runtime.frame_at(0).unwrap().head, before_invalid.head, "invalid rebuild kept the current graph");
+                let graph = runtime.graph().unwrap();
+                let _drain = Drain(d);
+                assert_eq!(graph.chained(), chain, "Rust mode as requested");
+                let f = graph.frame;
+                let frame = Frame {
+                    field_width: f.field_width,
+                    field_height: f.field_height,
+                    features: f.features,
+                    features_bytes: f.features_bytes,
+                    head: f.head,
+                    head_bytes: f.head_bytes,
+                    blend_scale: f.blend_scale,
+                    chained: u32::from(graph.chained()),
+                };
+                for inline in [false, true] {
+                    let got = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                        if let Some(directory) = &trace_directory {
+                            launch_trace::begin();
+                            graph.record(cmd, true).expect("Rust diagnostic recording");
+                            let trace = launch_trace::end();
+                            std::fs::write(directory.join(format!("rust-{width}x{height}.txt")), trace.join("\n")).unwrap();
+                            eprintln!("launch counts: C++ {}, Rust {}", cpp_trace.len(), trace.len());
+                            if let Some(index) = cpp_trace.iter().zip(&trace).position(|(a, b)| a != b) {
+                                eprintln!("first differing launch {index}:\nC++ {}\nRust {}", cpp_trace[index], trace[index]);
+                            }
+                        } else if inline {
+                            graph.record(cmd, true).expect("Rust inline recording");
+                        } else {
+                            d.cmd_execute_commands(cmd, &[graph.commands(false)]);
+                        }
+                    });
+                    if let Some(directory) = &trace_directory {
+                        std::fs::write(
+                            directory.join(format!("rust-{width}x{height}-snapshots.txt")),
+                            launch_trace::snapshots(&g, directory, "rust").join("\n"),
+                        )
+                        .unwrap();
+                    }
+                    let n = differing(&got, &expected);
+                    assert_eq!(graph.chain_timeout_count(), 0, "Rust counter waits completed");
+                    if n != 0 {
+                        let mut max = 0f32;
+                        let mut sum = 0f64;
+                        for (a, b) in got.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0) {
+                            let delta = (f32::from_ne_bytes(*a) - f32::from_ne_bytes(*b)).abs();
+                            max = max.max(delta);
+                            sum += f64::from(delta);
+                        }
+                        eprintln!("Rust/C++ mismatch: {n} f32 values, max absolute {max:e}, mean absolute {:e}", sum / (expected.len() / 4) as f64);
+                        if let Some(directory) = std::env::var_os("NEURAL_FORGE_NATIVE_HEADS") {
+                            std::fs::write(PathBuf::from(directory).join(format!("rust-{width}x{height}-inline-{inline}.f32")), &got).unwrap();
+                        }
+                    }
+                    assert_eq!(n, 0, "Rust/C++ {width}x{height}, chain={chain}, inline={inline}: differing bytes");
+                    eprintln!("Rust {width}x{height} chain={chain} inline={inline}: exact head");
+                }
+                if !chain {
+                    continue;
+                }
+                // Keep both live only for paired timings. No other C++ network
+                // is open, and Rust's loader tables are per borrowed device.
+                let mut cpp = open_cpp_network(&g, &model, true);
+                let cpp_frame = cpp.build(width, height).expect("C++ timing build");
+                let cpp_head = run_head(&g, queue, cmd, &cpp_frame, &features, |cmd| d.cmd_execute_commands(cmd, &[cpp.graph_commands()]));
+                assert_eq!(differing(&cpp_head, &expected), 0, "C++ timing input changed");
+                let [cpp_ms, rust_ms] = paired_graph_times(&g, queue, cmd, [cpp.graph_commands(), graph.commands(false)]);
+                let ratio = rust_ms / cpp_ms;
+                assert_eq!(graph.chain_timeout_count(), 0, "Rust timing counter waits completed");
+                eprintln!("paired {width}x{height}: C++ {cpp_ms:.6} ms; Rust {rust_ms:.6} ms; ratio {ratio:.6} (20 alternating pairs, four warm-ups)");
+                if ratio > 1.02 {
+                    slower.push((width, height, ratio));
+                }
+                assert_eq!(cpp.chain_timeout_count(), 0, "C++ timing counter waits completed");
+                if width == 640 {
+                    let mut profile = None;
+                    let got = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                        profile = Some(graph.record_profiled_at(0, cmd, true, 4096).expect("Rust profiled recording"));
+                    });
+                    assert_eq!(differing(&got, &expected), 0, "profiling changed the head");
+                    let samples = profile.as_ref().unwrap().results().expect("completed Rust timestamps");
+                    assert!(!samples.is_empty() && samples.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0));
+                    eprintln!("Rust profile: {} GPU dispatch timestamps", samples.len());
+                }
+                drop(cpp);
+                if width == 640 {
+                    struct ResetRustPolicy;
+                    impl Drop for ResetRustPolicy {
+                        fn drop(&mut self) {
+                            neural_forge_network::runtime::forget_fall_back();
+                        }
+                    }
+                    let _reset_policy = ResetRustPolicy;
+                    runtime.fake_chain_timeout(false);
+                    assert_eq!(runtime.chain_timeouts().0, 1, "frame watchdog injection");
+                    let rebuilt = runtime.build_sizes(&[[width, height]], shared).expect("rebuild after frame timeout");
+                    assert!(!runtime.graph().unwrap().chained(), "frame timeout switched to barriers");
+                    assert_eq!(runtime.chain_timeouts().0, 0);
+                    assert_eq!(rebuilt[0].head_bytes, frame.head_bytes);
+                    // Exercise one live Rust owner, as the layer does. Keeping
+                    // this completed watchdog fixture as well would introduce
+                    // a third simultaneous model during the C++ comparison.
+                    drop(runtime);
+                    neural_forge_network::runtime::forget_fall_back();
+                    let mut warm_up = Runtime::open(&ctx, &model, &cache, true).expect("warm-up watchdog runtime");
+                    warm_up.fake_chain_timeout(true);
+                    warm_up.build_sizes(&[[width, height]], shared).expect("warm-up timeout retries with barriers");
+                    assert!(!warm_up.graph().unwrap().chained(), "warm-up timeout switched to barriers");
+                    assert_eq!(warm_up.chain_timeouts().0, 0);
+                    let sizes = [[960, 540], [480, 270]];
+                    eprintln!("multi-size before Rust build: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    let frames = warm_up.build_sizes(&sizes, shared).expect("two sizes on the same Rust owner");
+                    eprintln!("multi-size after Rust build: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    let mut heads = Vec::new();
+                    for [w, h] in sizes {
+                        let cpp_heap_before = device_local_usage(&g);
+                        let mut baseline = open_cpp_network(&g, &model, false);
+                        let f = baseline.build(w, h).expect("C++ two-size baseline");
+                        heads.push(run_head(&g, queue, cmd, &f, &pattern(f.features_bytes), |cmd| d.cmd_execute_commands(cmd, &[baseline.graph_commands()])));
+                        drop(baseline);
+                        assert_eq!(device_local_usage(&g), cpp_heap_before, "C++ reference retained heap bytes after close");
+                    }
+                    for slot in [1, 0, 1] {
+                        let f = frames[slot];
+                        let frame = Frame {
+                            field_width: f.field_width,
+                            field_height: f.field_height,
+                            features: f.features,
+                            features_bytes: f.features_bytes,
+                            head: f.head,
+                            head_bytes: f.head_bytes,
+                            blend_scale: f.blend_scale,
+                            chained: 0,
+                        };
+                        let got = run_head(&g, queue, cmd, &frame, &pattern(frame.features_bytes), |cmd| {
+                            d.cmd_execute_commands(cmd, &[warm_up.graph().unwrap().commands_at(slot, false)]);
+                        });
+                        assert_eq!(differing(&got, &heads[slot]), 0, "serial Rust size slot {slot} differs from C++");
+                    }
+                    drop(warm_up);
+                    eprintln!("multi-size after Rust close: heap {}, owned {:?}", device_local_usage(&g), ctx.allocation_stats());
+                    eprintln!("Rust lifecycle: invalid rebuild preserved graph; frame/warm-up watchdogs fell back; two sizes alternated exactly against C++");
+                }
+            }
+            let allocations = ctx.allocation_stats();
+            eprintln!("Rust released allocation accounting: {allocations:?}");
+            let heap_after = device_local_usage(&g);
+            eprintln!("Rust {width}x{height}: heap before {heap_before}, after close {heap_after} bytes");
+            assert_eq!(heap_after, heap_before, "Rust retained device-local memory after closing");
+            assert_eq!(allocations.live_bytes, 0, "Rust {width}x{height} leaked device memory");
+            assert_eq!(allocations.allocated, allocations.freed, "Rust {width}x{height} leaked allocations");
+            eprintln!(
+                "Rust/C++ {width}x{height}: raw heads identical against C++ barriers and chaining, Rust inline and secondary; zero live Rust allocations"
+            );
+        }
+        d.destroy_command_pool(pool, None);
+    }
+    drop(ctx);
+    // SAFETY: each run_head and graph warm-up completed; all network owners died.
+    unsafe {
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+    assert!(slower.is_empty(), "Rust exceeds the 2% paired timing limit: {slower:?}");
+}
+
+/// Final public native facade proof, separate from the graph/runtime migration
+/// probe. Run once per model under exclusive gpu.lock with the external ABI-7
+/// oracle and scratch model/cache paths. It never starts a game or installs.
+#[test]
+#[ignore = "RTX 5070/NVIDIA driver, explicit model/oracle paths, and exclusive gpu.lock required"]
+fn the_native_rust_facade_matches_the_frozen_cpp_api() {
+    let _one = one_at_a_time();
+    let _fallback = ForgetFallBack;
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path required");
+    let g = gpu();
+    let d = &g.device;
+    // SAFETY: the private rig device and each queue survive all drained owners;
+    // run_head and paired_graph_times wait for every submission they make.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for (width, height) in [(640, 360), (960, 540), (1280, 720), (1486, 836), (1708, 960), (1920, 1080), (2228, 1253), (2560, 1440), (3840, 2160)] {
+            for shared in [false, true] {
+                let _shared = SharedActivations::set(shared);
+                for chained in [false, true] {
+                    let baseline = device_local_usage(&g);
+                    let mut reference = open_cpp_network(&g, &model, chained);
+                    let reference_frame = reference.build(width, height).unwrap();
+                    let features = pattern(reference_frame.features_bytes);
+                    let expected = run_head(&g, queue, cmd, &reference_frame, &features, |cmd| d.cmd_execute_commands(cmd, &[reference.graph_commands()]));
+                    let mut native = open_network(&g, &model, chained);
+                    let probe = native.memory_probe();
+                    let frame = native.build(width, height).unwrap();
+                    assert_eq!(frame.chained, u32::from(chained));
+                    for inline in [false, true] {
+                        let head = run_head(&g, queue, cmd, &frame, &features, |cmd| {
+                            if inline {
+                                native.record_graph_at(0, HOLD_SLOTS - 1, cmd).unwrap();
+                            } else {
+                                d.cmd_execute_commands(cmd, &[native.graph_commands()]);
+                            }
+                        });
+                        assert!(head == expected, "native facade {width}x{height}, shared={shared}, chained={chained}, inline={inline}");
+                        assert_eq!(native.chain_timeout_count(), 0);
+                    }
+                    let head_before_invalid = frame.head;
+                    assert!(native.build_sizes(&[(width, height), (0, height)]).is_err());
+                    assert_eq!(native.frame().unwrap().head, head_before_invalid);
+                    assert!(native.record_graph_at(0, HOLD_SLOTS, cmd).is_err());
+                    let [cpp_ms, rust_ms] = paired_graph_times(&g, queue, cmd, [reference.graph_commands(), native.graph_commands()]);
+                    assert!(rust_ms <= cpp_ms * 1.02, "native facade {width}x{height}, shared={shared}, chained={chained}: {rust_ms} ms vs C++ {cpp_ms} ms");
+                    eprintln!(
+                        "native facade {width}x{height} shared={shared} chain={chained}: exact; 20 timing pairs, C++ {cpp_ms:.6} ms, Rust {rust_ms:.6} ms"
+                    );
+                    drop(native);
+                    assert_eq!(probe.live_bytes(), 0, "native facade retained tracked GPU allocations");
+                    drop(reference);
+                    assert_eq!(device_local_usage(&g), baseline, "native/oracle pair retained device-local heap");
+                }
+            }
+        }
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}
+
+#[test]
+#[ignore = "RTX 5070/NVIDIA driver, explicit model/oracle paths, and exclusive gpu.lock required"]
+fn rust_boundary_captures_match_the_frozen_cpp_graph() {
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path required");
+    let g = gpu();
+    let d = &g.device;
+    // SAFETY: private device and drained submissions throughout the test.
+    unsafe {
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        for (width, height) in [(640, 360), (960, 540)] {
+            let mut expected = std::collections::BTreeMap::new();
+            let baseline = device_local_usage(&g);
+            let mut cpp = open_cpp_network(&g, &model, false);
+            cpp.set_captures(true);
+            let frame = cpp.build(width, height).unwrap();
+            let features = pattern(frame.features_bytes);
+            let head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[cpp.graph_commands()]));
+            for c in cpp.captures(0) {
+                expected.insert(c.name.clone(), cpp.capture(0, &c.name).unwrap());
+            }
+            drop(cpp);
+            assert_eq!(device_local_usage(&g), baseline);
+            for shared in [false, true] {
+                for chained in [false, true] {
+                    let _shared = SharedActivations::set(shared);
+                    let mut rust = open_network(&g, &model, chained);
+                    let probe = rust.memory_probe();
+                    rust.set_captures(true);
+                    let frame = rust.build(width, height).unwrap();
+                    assert_eq!(frame.chained, u32::from(chained));
+                    let got_head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[rust.graph_commands()]));
+                    assert!(got_head == head, "boundary head {width}x{height}, shared={shared}");
+                    let mut got = std::collections::BTreeMap::new();
+                    for c in rust.captures(0) {
+                        assert!(c.buffer_bytes >= c.bytes);
+                        got.insert(c.name.clone(), rust.capture(0, &c.name).unwrap());
+                    }
+                    assert_eq!(got.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>(), "capture names {width}x{height}");
+                    for (name, bytes) in &expected {
+                        assert!(got[name] == *bytes, "boundary {name} at {width}x{height}, shared={shared}");
+                    }
+                    eprintln!("boundary {width}x{height}, shared={shared}, chained={chained}: {} captures and head exact", got.len());
+                    drop(rust);
+                    assert_eq!(probe.live_bytes(), 0);
+                    assert_eq!(device_local_usage(&g), baseline);
+                }
+            }
+        }
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
+        g.instance.destroy_instance(None);
+    }
+}
+
+/// The same file-only frozen head proof on CUDA launch and binary import. The
+/// external oracle is read-only; no C++ module needs to run on the NVX device.
+#[test]
+#[ignore = "offscreen NVIDIA card, explicit model/frozen-head paths, and exclusive gpu.lock required"]
+fn the_native_facade_matches_saved_heads_on_either_kernel_interface() {
+    let _one = one_at_a_time();
+    let model = std::env::var_os("NEURAL_FORGE_NATIVE_MODEL").map(PathBuf::from).expect("explicit model path");
+    let heads = std::env::var_os("NEURAL_FORGE_NATIVE_HEADS").map(PathBuf::from).expect("explicit read-only frozen heads");
+    let cache = rig_cache_path(true);
+    std::fs::create_dir(&cache).expect("exclusive scratch cache");
+    struct Cache(PathBuf);
+    impl Drop for Cache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cache = Cache(cache);
+    let g = gpu_from_contract(true);
+    let d = &g.device;
+    // SAFETY: private rig handles and queues, completed submissions and explicit
+    // recording reset precede each owner close and device teardown.
+    unsafe {
+        let kind = neural_forge_network::device_contract::device_launch(
+            g._entry.static_fn().get_instance_proc_addr,
+            g.instance.handle(),
+            vk::API_VERSION_1_3,
+            g.physical,
+        )
+        .unwrap();
+        let pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let own_pool = d
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(g.compute).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let own = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(own_pool).command_buffer_count(1)).unwrap()[0];
+        let queue = d.get_device_queue(g.family, 0);
+        let own_queue = d.get_device_queue(g.compute, g.compute_index);
+        for (w, h) in [(640, 360), (960, 540), (1280, 720), (1486, 836), (1708, 960), (1920, 1080), (2228, 1253), (2560, 1440), (3840, 2160)] {
+            for shared in [false, true] {
+                let _shared = SharedActivations::set(shared);
+                for chain in [false, true] {
+                    let expected =
+                        std::fs::read(heads.join(format!("head-{w}x{h}-chain-{}.f32", u32::from(chain)))).expect("required frozen head is read, never created");
+                    let before = device_local_usage(&g);
+                    let mut net = open_network(&g, &model, chain);
+                    let probe = net.memory_probe();
+                    let f = net.build(w, h).unwrap();
+                    let input = pattern(f.features_bytes);
+                    assert_eq!(f.head_bytes as usize, expected.len());
+                    for inline in [false, true] {
+                        let actual = run_head(&g, queue, cmd, &f, &input, |cb| {
+                            if inline {
+                                net.record_graph_at(0, HOLD_SLOTS - 1, cb).unwrap()
+                            } else {
+                                d.cmd_execute_commands(cb, &[net.graph_commands()])
+                            }
+                        });
+                        assert!(actual.as_chunks::<4>().0.iter().all(|v| f32::from_ne_bytes(*v).is_finite()));
+                        assert!(
+                            actual == expected,
+                            "{kind:?} {w}x{h} shared={shared} chain={chain} inline={inline}: frozen head differs in {} bytes; first {:?}",
+                            differing(&actual, &expected),
+                            actual.iter().zip(&expected).position(|(a, b)| a != b)
+                        );
+                        d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
+                    }
+                    let actual = run_head(&g, own_queue, own, &f, &input, |cb| d.cmd_execute_commands(cb, &[net.graph_commands_own()]));
+                    assert!(actual == expected, "{kind:?} own-family frozen head differs");
+                    d.reset_command_buffer(own, vk::CommandBufferResetFlags::empty()).unwrap();
+                    assert_eq!(net.chain_timeout_count(), 0);
+                    drop(net);
+                    assert_eq!(probe.live_bytes(), 0);
+                    drop(probe);
+                    assert_eq!(device_local_usage(&g), before, "zero added device-local heap after close");
+                    eprintln!("frozen head {kind:?} {w}x{h} shared={shared} chain={chain}: inline/secondary/own exact, tracked=0 added_heap=0");
+                }
+            }
+        }
+        d.destroy_command_pool(own_pool, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_device(None);
         g.instance.destroy_instance(None);
     }
 }

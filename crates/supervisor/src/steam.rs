@@ -1103,7 +1103,9 @@ mod tests {
             }
             blocks += "\t\t\t\t\t\t\"Playtime\"\t\t\"6916\"\n\t\t\t\t\t}\n";
         }
-        format!("\"UserLocalConfigStore\"\n{{\n\t\"Broadcast\"\n\t{{\n\t\t\"Permissions\"\t\t\"1\"\n\t}}\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"apps\"\n\t\t\t\t{{\n{blocks}\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n\t\"apps\"\n\t{{\n\t\t\"3240220\"\n\t\t{{\n\t\t\t\"OverlayAppEnable\"\t\t\"1\"\n\t\t}}\n\t}}\n}}\n")
+        format!(
+            "\"UserLocalConfigStore\"\n{{\n\t\"Broadcast\"\n\t{{\n\t\t\"Permissions\"\t\t\"1\"\n\t}}\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"apps\"\n\t\t\t\t{{\n{blocks}\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n\t\"apps\"\n\t{{\n\t\t\"3240220\"\n\t\t{{\n\t\t\t\"OverlayAppEnable\"\t\t\"1\"\n\t\t}}\n\t}}\n}}\n"
+        )
     }
 
     fn options_in(file: &Path, appid: &str) -> Option<String> {
@@ -1172,7 +1174,11 @@ mod tests {
         std::fs::create_dir_all(other.join("steamapps")).unwrap();
         write(
             &root.join("steamapps/libraryfolders.vdf"),
-            &format!("\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"2\"\n\t{{\n\t\t\"path\"\t\t\"/nonexistent\"\n\t}}\n}}\n", root.display(), other.display()),
+            &format!(
+                "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"2\"\n\t{{\n\t\t\"path\"\t\t\"/nonexistent\"\n\t}}\n}}\n",
+                root.display(),
+                other.display()
+            ),
         );
         write(&root.join("steamapps/appmanifest_228980.acf"), &manifest("228980", "Steamworks Common Redistributables"));
         write(&root.join("steamapps/appmanifest_990080.acf"), &manifest("990080", "Hogwarts Legacy"));

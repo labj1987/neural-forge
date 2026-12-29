@@ -6,29 +6,26 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Native backend: the vendored OpenDLSS-NR host code, its SPIR-V and PTX kernels embedded, behind a small C API"
-build = "build.rs"
-links = "neural_forge_native"
+description = "Rust NVIDIA network facade on the application's Vulkan device"
 
 [lints]
 workspace = true
 
 [lib]
 name = "neural_forge_native"
-crate-type = ["rlib"]
-
-[build-dependencies]
-cc = { version = "1.2", features = ["parallel"] }
-# The PTX kernel generators (third_party/opendlss-nr/ptx).
-opendlss-nr-ptx = { path = "../../third_party/opendlss-nr/ptx" }
 
 [dependencies]
 # The same ash as the layer (its handles cross this crate's API).
 ash = "=0.38.0"
-# The model directory's manifest and stage digests (src/model_file.rs), as the supervisor writes them.
+neural-forge-network = { path = "../network" }
+neural-forge-protocol = { path = "../protocol" }
+
+[dev-dependencies]
+# Observe the reference backend's wider PTX catalogue in migration diagnostics.
+neural-forge-ptx = { path = "../ptx" }
+# Manifest fixtures for the frozen oracle and the rig's measured VRAM table.
 serde_json = "1.0.157"
 sha2 = "0.11"
 
-[dev-dependencies]
-# The rig's memory test reads the measured VRAM table it checks.
-neural-forge-protocol = { path = "../protocol" }
+# Load the frozen C++ oracle only in the offscreen migration comparison.
+libloading = "0.8.9"

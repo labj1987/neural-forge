@@ -1,0 +1,26 @@
+[package]
+name = "neural-forge-amd-network"
+description = "RDNA 4 neural network host for Neural Forge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+ash = "=0.38.0"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2.7.1"
+rayon = "1.12.0"
+# Reuse the proven loader-chain copier; ash remains the single Vulkan binding.
+neural-forge-network = { path = "../network" }
+neural-forge-model = { path = "../model" }
+sha2 = "0.11"
+tempfile = "3.27.0"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+# Test-only ORIGINAL C++ host loading in the card comparison example.
+libloading = "0.8.9"
+[lints]
+workspace = true

@@ -699,7 +699,9 @@ impl Inline {
     /// No more holds are recorded: their buffers go to more than one queue (logged once).
     fn stop(&self) {
         if !self.stopped.swap(true, Ordering::Relaxed) {
-            crate::log!("[preupscale] DLSS's buffers with a hold inside are submitted on more than one queue; no more holds are recorded into them (their work would overlap), and those recorded run one after another");
+            crate::log!(
+                "[preupscale] DLSS's buffers with a hold inside are submitted on more than one queue; no more holds are recorded into them (their work would overlap), and those recorded run one after another"
+            );
             crate::logging::flush();
         }
     }

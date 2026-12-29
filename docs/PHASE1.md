@@ -1,17 +1,16 @@
 # Neural Forge Phase 1
 
-> **Note (2026-10-07, 3.0.0):** the namespace, installation and target-ownership sections are
-> current for 3.0, which has no Windows helper, Wine prefix or runner. The Phase 1 benchmark plan
+> **Note (2026-12-29):** the namespace, installation and target-ownership sections describe the current
+> application, which has no Windows helper, private Wine prefix or runner. The Phase 1 benchmark plan
 > moved to [history/phase1-benchmark-plan.md](history/phase1-benchmark-plan.md); benchmarks now run
 > unattended with `cargo xtask gta-bench` ([RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md)), and
-> the matched comparator is 2.0.10 against the native backend ([NATIVE_BACKEND.md](NATIVE_BACKEND.md),
-> Phase 3).
+> historical comparisons with the 2.0.10 helper are in [the retired backend record](history/native-backend-cpp.md).
 
 Neural Forge is the Rust application in `labj1987/neural-forge`. The GitHub repository
 has been renamed from `labj1987/dlssnr`. Historical handoffs are evidence, not deployment instructions.
 No installed upstream package or game setting is changed by this work.
-See [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) for the current RTX 5070
-validation evidence before GTA benchmarking.
+See [MEASURED_RESULTS.md](MEASURED_RESULTS.md) for current card/driver game results and
+[HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) for dated RTX 5070 evidence.
 
 ## Namespace contract
 
@@ -25,7 +24,7 @@ validation evidence before GTA benchmarking.
 | Configuration | `$XDG_CONFIG_HOME/neural-forge/{config.ini,profiles.ini}` |
 | Data | `$XDG_DATA_HOME/neural-forge/{bin,lib,model,binaries,captures}` |
 | Runtime / control / lease | `/tmp/neural-forge-$UID/{shm.bin,shm.bin.owner}` |
-| Wire magic | `NFR1` (layout v2 retained) |
+| Wire magic | `NFR1` (append-only header, layout v31) |
 | AppImage | `neural-forge-<version>-x86_64.AppImage` |
 
 XDG variables fall back to the usual directories under HOME. Shared memory stays
@@ -36,7 +35,8 @@ External `nvngx_dlssnr.dll`, other NVIDIA DLL names, exported NGX functions,
 
 ## Installation
 
-Build with `bash build-appimage.sh` (after `cargo xtask fetch-native-tools` once). The
+Build with `bash build-appimage.sh`; committed shaders and Rust-generated PTX
+need no C++ compiler or native-tool fetch. The
 AppImage launches the GUI directly and, each time it starts, installs its layer into persistent
 user storage, since Steam games launched later cannot see inside an AppImage mount. It installs from
 `APPDIR` only when the running GUI is inside it: the installed GUI started from another AppImage

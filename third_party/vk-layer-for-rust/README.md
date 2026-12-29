@@ -1,5 +1,9 @@
 # Vulkan Layer for Rust
 
+Modified for Neural Forge: local maintenance and contribution instructions are in
+[`UPSTREAM.md`](UPSTREAM.md). The build examples below describe the original upstream framework,
+not Neural Forge's Linux application.
+
 [![postsubmit](https://github.com/google/vk-layer-for-rust/actions/workflows/postsubmit.yml/badge.svg)](https://github.com/google/vk-layer-for-rust/actions/workflows/postsubmit.yml)
 [![postsubmit miri](https://github.com/google/vk-layer-for-rust/actions/workflows/postsubmit-miri.yml/badge.svg?branch=main)](https://github.com/google/vk-layer-for-rust/actions/workflows/postsubmit-miri.yml)
 [![Linux coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgoogle%2Fvk-layer-for-rust%2Fstatic_resource%2Fcoverage-Linux%2Fcoverage_badge.json)](https://google.github.io/vk-layer-for-rust/coverage-Linux/llvm-cov/html/index.html)
@@ -12,7 +16,7 @@ This project provides a way to use safe Rust to write a
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
+See [`UPSTREAM.md`](UPSTREAM.md) for local contribution and test instructions.
 
 ## License
 

@@ -496,7 +496,9 @@ fn self_test_steam(root: &Path) -> Result<(), Fail> {
         put(&format!("compatibilitytools.d/{d}/proton"), "")?;
         put(
             &format!("compatibilitytools.d/{d}/compatibilitytool.vdf"),
-            &format!("\"compatibilitytools\"\n{{\n  \"compat_tools\"\n  {{\n    \"{internal}\" // Internal name\n    {{\n      \"install_path\" \".\"\n    }}\n  }}\n}}\n"),
+            &format!(
+                "\"compatibilitytools\"\n{{\n  \"compat_tools\"\n  {{\n    \"{internal}\" // Internal name\n    {{\n      \"install_path\" \".\"\n    }}\n  }}\n}}\n"
+            ),
         )?;
     }
     put("steamapps/appmanifest_1493710.acf", "\"AppState\"\n{\n\t\"appid\"\t\t\"1493710\"\n\t\"installdir\"\t\t\"Proton - Experimental\"\n}\n")?;
@@ -519,7 +521,10 @@ fn self_test_steam(root: &Path) -> Result<(), Fail> {
     // A // inside a string is not a comment; a // comment is skipped.
     check(vdf_value(&vdf_block("\"a\" // note\n{\n \"path\" \"//srv/x\" // c\n}\n", &["a"]), "path").as_deref() == Some("//srv/x"), "comments")?;
     // No entry for the game: Steam's default for every game ("0").
-    put("config/config.vdf", "\"InstallConfigStore\"\n{\n\"Software\"\n{\n\"Valve\"\n{\n\"Steam\"\n{\n\"CompatToolMapping\"\n{\n\"0\"\n{\n\"name\" \"proton_experimental\"\n}\n}\n}\n}\n}\n}\n")?;
+    put(
+        "config/config.vdf",
+        "\"InstallConfigStore\"\n{\n\"Software\"\n{\n\"Valve\"\n{\n\"Steam\"\n{\n\"CompatToolMapping\"\n{\n\"0\"\n{\n\"name\" \"proton_experimental\"\n}\n}\n}\n}\n}\n}\n",
+    )?;
     check(mapped_proton(&r, &roots, "4000") == Ok(at("steamapps/common/Proton - Experimental")), "default mapping")?;
     // Valve's Proton in another library, found through libraryfolders.vdf though not passed in.
     let lib2 = at("lib2");

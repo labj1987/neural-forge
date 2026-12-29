@@ -1,0 +1,246 @@
+#version 450
+// The native backend's composite (docs/NATIVE_BACKEND.md, "Phase 1"): the network's head turned into the
+// answer the write-back decodes, and the history the next frame reprojects. Ported from OpenDLSS-NR's
+// demo/shaders/nr_composite.comp (MIT, commit 9d08f41), up to the published picture: the residual
+// (neural = clamp(proxy + rgb/4)), the blend toward the reprojected history by sigmoid(logit) *
+// blendScale, the truncation to the half grid, the Natural/Cinematic style operator and the intensity
+// blend are theirs, bit for bit. NGX applies the same two after its network (style 1 and 2, intensity
+// 0.5 checked against NGX's answers: within one half-float step; NATIVE_BACKEND.md, "2.2"). The demo's
+// tone upgrade and display transform are not needed: the answer is a proxy-domain picture, as NGX's
+// was, and preupscale_decode.comp turns it back into scene-linear values.
+//
+// Shares the set layout, Params and the common functions with native_preprocess.comp (see there).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D u_encoded;
+layout(set = 0, binding = 1) uniform sampler2D u_history;
+// The motion back to the previous network frame (preupscale_cache_motion.comp's accumulated field), valid
+// extent, f32 x and y per texel in the motion vectors' own units (times p.more.yz = render pixels; NaN where
+// the cache's chain left the frame). At interval 1 it holds DLSS's vectors of this frame converted exactly, so
+// the reprojection is the same as reading the packed halves. MOTION_HALF (set with the edit cache off,
+// NEURAL_FORGE_EDIT_CACHE=off) reads DLSS's packed half2 vectors directly, as this shader did before the
+// field existed (3.2.0).
+layout(constant_id = 0) const bool MOTION_HALF = false;
+layout(set = 0, binding = 2, std430) readonly buffer Motion { uint mv[]; } u_motion;
+// f32 [field][4]: RGB residual, blend logit. (Binding 3 is the preprocess's features.)
+layout(set = 0, binding = 9, std430) readonly buffer Head { float head[]; } u_head;
+layout(set = 0, binding = 4, std140) uniform Params {
+  uvec4 dims;
+  uvec4 frame;
+  vec4 motion;
+  vec4 control;
+  vec4 more;
+  uvec4 mask;
+  vec4 sky;
+  vec4 dark;
+  vec4 moving;
+  uvec4 full;        // the render extent (width, height), its padded width, the depth copy's kind
+  vec4 ratio;        // the pass's extent over the render extent (x, y), the enlarge's guide sigma, unused
+  vec4 colour;
+  uvec4 colour_flags;
+  vec4 lut_scale;
+  vec4 lut_offset;
+} p;
+// The control mask (native_mask.comp): r scales the intensity blend per pixel. Read only while p.mask.x
+// names a rule.
+layout(set = 0, binding = 10, std430) readonly buffer Mask { uint m[]; } u_mask;
+// As native_preprocess.comp's: this shader writes ok[] and exposure[] for its frame's parity.
+layout(set = 0, binding = 5, std430) buffer State { uint ok[2]; uint cut; uint last; uint changing; uint exposure[2]; } u_state;
+// The exposure texel the encode used (R16_SFLOAT in the low 16 bits). `jump`: this shader's report of an exposure
+// jump that took this frame's history (the previous network frame's exposure in the low 16 bits, this one's in
+// the high), else 0; the host reads it once the frame ran (`native::apply_exposure_jump`).
+layout(set = 0, binding = 6, std430) buffer Exposure { uint bits; uint jump; } u_exposure;
+// The next frame's history, valid extent.
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D u_next;
+// The answer for preupscale_decode.comp: RGBA16F rows of the padded width, as packed half4.
+layout(set = 0, binding = 8, std430) writeonly buffer Answer { uvec2 texel[]; } u_answer;
+
+float truncateHalf(float value) {
+  uint bits = floatBitsToUint(value);
+  uint signBit = (bits >> 16u) & 0x8000u;
+  uint exponent = (bits >> 23u) & 0xffu;
+  uint mantissa = bits & 0x7fffffu;
+  uint halfBits;
+  if (exponent == 0xffu) {
+    halfBits = signBit | (mantissa != 0u ? 0x7e00u : 0x7c00u);
+  } else {
+    int halfExponent = int(exponent) - 112;
+    if (halfExponent >= 31) halfBits = signBit | 0x7c00u;
+    else if (halfExponent <= 0) {
+      if (halfExponent < -10) halfBits = signBit;
+      else halfBits = signBit | ((mantissa | 0x800000u) >> uint(14 - halfExponent));
+    } else halfBits = signBit | (uint(halfExponent) << 10u) | (mantissa >> 13u);
+  }
+  return unpackHalf2x16(halfBits).x;
+}
+
+// ---- cg2r styles (Natural / Cinematic), OpenDLSS-NR's nrHsl / nrHue / nrRgb / nrStyle.
+vec3 nrHsl(vec3 rgb) {
+  float high = max(max(rgb.r, rgb.g), rgb.b);
+  float low = min(min(rgb.r, rgb.g), rgb.b);
+  float sum = high + low;
+  float light = sum * 0.5;
+  float hue = 0.0, saturation = 0.0;
+  if (high > low) {
+    float delta = high - low;
+    saturation = light > 0.5 ? delta / ((2.0 - high) - low) : delta / sum;
+    if (high == rgb.r) hue = fma(rgb.g - rgb.b, 1.0 / delta, rgb.g < rgb.b ? 6.0 : 0.0) / 6.0;
+    else if (high == rgb.g) hue = fma(rgb.b - rgb.r, 1.0 / delta, 2.0) / 6.0;
+    else hue = fma(rgb.r - rgb.g, 1.0 / delta, 4.0) / 6.0;
+  }
+  return vec3(hue, saturation, light);
+}
+
+float nrHue(float p, float q, float hue) {
+  float h = hue;
+  if (h < 0.0) h += 1.0;
+  if (h > 1.0) h -= 1.0;
+  if (h < uintBitsToFloat(0x3e2aaaabu)) return fma(h, (q - p) * 6.0, p);
+  if (h < 0.5) return q;
+  if (h < uintBitsToFloat(0x3f2aaaabu)) return fma((uintBitsToFloat(0x3f2aaaabu) - h) * (q - p), 6.0, p);
+  return p;
+}
+
+vec3 nrRgb(vec3 hsl) {
+  if (hsl.y <= 0.0) return vec3(hsl.z);
+  float q = hsl.z < 0.5 ? hsl.z * (hsl.y + 1.0) : fma(-hsl.z, hsl.y, hsl.z + hsl.y);
+  float p = (hsl.z + hsl.z) - q;
+  return vec3(nrHue(p, q, hsl.x + uintBitsToFloat(0x3eaaaaabu)), nrHue(p, q, hsl.x), nrHue(p, q, hsl.x - uintBitsToFloat(0x3eaaaaabu)));
+}
+
+vec3 nrStyle(vec3 neural, float style, float tone) {
+  float styleTone = clamp(tone, 0.0, 1.0);
+  float exposure = style == 1.0 ? -0.1 * styleTone : 0.0;
+  float contrast = style == 1.0 ? -0.25 * styleTone : 0.0;
+  float saturation = style == 1.0 ? -0.1 * styleTone : -0.15 * styleTone;
+  vec3 color;
+  for (int c = 0; c < 3; c++) {
+    float value = clamp(neural[c], 0.0, 1.0);
+    float exposed = clamp(value * exp2(exposure), 0.0, 1.0);
+    float square = exposed * exposed;
+    float curveDelta = fma(square, 3.0 - (exposed + exposed), -exposed);
+    float curved = clamp(fma(contrast, curveDelta, exposed), 0.0, 1.0);
+    float firstGamma = exp2(log2(curved));
+    color[c] = exp2(log2(max(0.0, firstGamma)));
+  }
+  vec3 hsl = nrHsl(color);
+  vec3 adjusted = nrRgb(vec3(hsl.x, clamp(hsl.y * (saturation + 1.0), 0.0, 1.0), hsl.z));
+  vec3 again = nrHsl(adjusted);
+  return clamp(nrRgb(vec3(again.x, clamp(exp2(log2(again.y)), 0.0, 1.0), again.z)), vec3(0.0), vec3(1.0));
+}
+
+bool exposure_ok(float e) {
+  return e > 1e-6 && e < 65504.0;
+}
+
+// clamp() of a NaN is undefined (FClamp): a NaN the network's head gives reads as 0, as the decode reads
+// one, so it never reaches the history (and through it the next frame's input lanes).
+float saturateOrZero(float x) {
+  return isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+}
+
+vec3 saturateOrZero(vec3 x) {
+  return vec3(saturateOrZero(x.r), saturateOrZero(x.g), saturateOrZero(x.b));
+}
+
+vec2 previousPosition(uvec2 xy) {
+  uint at = xy.y * p.dims.z + xy.x;
+  vec2 motion = MOTION_HALF ? unpackHalf2x16(u_motion.mv[at]) : vec2(uintBitsToFloat(u_motion.mv[2u * at]), uintBitsToFloat(u_motion.mv[2u * at + 1u]));
+  vec2 mv = motion * p.more.yz;
+  return vec2(xy) + 0.5 + mv + p.motion.xy;
+}
+
+// As native_preprocess.comp's.
+bool exposureJumped() {
+  if (p.more.w <= 0.0) return false;
+  float now = unpackHalf2x16(u_exposure.bits).x;
+  float before = unpackHalf2x16(u_state.exposure[1u - p.frame.w]).x;
+  if (!exposure_ok(now) || !exposure_ok(before)) return false;
+  return max(now, before) > min(now, before) * p.more.w;
+}
+
+bool hasHistory(uvec2 xy) {
+  if (p.frame.z == 0u || u_state.cut != 0u || u_state.ok[1u - p.frame.w] == 0u || exposureJumped()) return false;
+  vec2 at = previousPosition(xy);
+  vec2 valid = vec2(p.dims.zw);
+  return all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, valid));
+}
+
+vec3 historySample(uvec2 xy) {
+  vec2 valid = vec2(p.dims.zw);
+  vec2 position = previousPosition(xy);
+  vec2 base = floor(position - 0.5) + 0.5;
+  vec2 f = clamp(position - base, vec2(0.0), vec2(1.0));
+  vec2 square = f * f; vec2 cube = f * square;
+  vec2 w0 = fma(f + cube, vec2(-0.5), square);
+  vec2 w1 = (cube * 1.5 - square * 2.5) + 1.0;
+  vec2 w3 = (cube - square) * 0.5;
+  vec2 w2 = ((1.0 - w0) - w1) - w3;
+  vec2 middle = w1 + w2;
+  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
+  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec3 left = textureLod(u_history, vec2(low.x, center.y), 0.0).rgb;
+  vec3 top = textureLod(u_history, vec2(center.x, low.y), 0.0).rgb;
+  vec3 mid = textureLod(u_history, center, 0.0).rgb;
+  vec3 bottom = textureLod(u_history, vec2(center.x, high.y), 0.0).rgb;
+  vec3 right = textureLod(u_history, vec2(high.x, center.y), 0.0).rgb;
+  float a = w0.x * middle.y; float b = w0.y * middle.x;
+  float c = middle.x * middle.y; float d = w3.y * middle.x; float e = w3.x * middle.y;
+  vec3 value = fma(left, vec3(a), top * b);
+  value = fma(mid, vec3(c), value);
+  value = fma(bottom, vec3(d), value);
+  value = fma(right, vec3(e), value);
+  return value * (1.0 / (e + (d + (c + (a + b)))));
+}
+
+void main() {
+  uvec2 id = gl_GlobalInvocationID.xy;
+  if (id.x >= p.dims.z || id.y >= p.dims.w) return;
+  if (id == uvec2(0u)) {
+    u_state.ok[p.frame.w] = exposure_ok(unpackHalf2x16(u_exposure.bits).x) ? 1u : 0u;
+    u_state.exposure[p.frame.w] = u_exposure.bits & 0xffffu;
+    // Reported only where the jump is what took the history (not a reset, a cut or an unusable exposure).
+    bool jumped = p.frame.z != 0u && u_state.cut == 0u && u_state.ok[1u - p.frame.w] != 0u && exposureJumped();
+    u_exposure.jump = jumped ? (u_state.exposure[1u - p.frame.w] & 0xffffu) | ((u_exposure.bits & 0xffffu) << 16) : 0u;
+  }
+  vec3 proxy = imageLoad(u_encoded, ivec2(id)).rgb;
+  // As native_preprocess.comp: a NaN or an infinity in the proxy must not reach the answer through the clamps
+  // below (a clamp leaves a NaN undefined); a no-op on every valid frame, whose encode is in [0, 1].
+  proxy = clamp(mix(proxy, vec3(0.0), isnan(proxy)), 0.0, 1.0);
+  uint feature = (id.y * p.dims.x + id.x) * 4u;
+  vec3 h = vec3(u_head.head[feature], u_head.head[feature + 1u], u_head.head[feature + 2u]);
+  vec3 neural = saturateOrZero(fma(h, vec3(0.03125), fma(proxy, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5);
+  // Without a history (a reset, the previous frame unusable, or a pixel whose previous position was off
+  // screen) the blend weight is 0.
+  if (hasHistory(id)) {
+    float scale = clamp(p.motion.z, 0.0, 1.0);
+    float weight = saturateOrZero((1.0 / (1.0 + exp2(u_head.head[feature + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale);
+    vec3 hist = historySample(id);
+    neural = fma(vec3(weight), hist - neural, neural);
+  }
+  vec3 history = vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b));
+  imageStore(u_next, ivec2(id), vec4(history, 1.0));
+  // The style operator on the history, then the intensity blend toward it from the proxy, as the demo
+  // publishes them (the defaults, style 0 and intensity 1, publish the history itself).
+  float style = p.control.x;
+  float intensity = p.motion.w;
+  if (p.mask.x != 0u) intensity *= unpackUnorm4x8(u_mask.m[id.y * p.dims.z + id.x]).r;
+  vec3 styled = style != 0.0 ? nrStyle(history, style, p.control.y) : history;
+  vec3 published = history;
+  if (style != 0.0 || intensity != 1.0) {
+    for (int c = 0; c < 3; c++) published[c] = truncateHalf(clamp(fma(intensity, styled[c] - proxy[c], proxy[c]), 0.0, 1.0));
+  }
+  uvec2 texel = uvec2(packHalf2x16(published.rg), packHalf2x16(vec2(published.b, 1.0)));
+  u_answer.texel[id.y * p.frame.x + id.x] = texel;
+  // The answer's padding (an odd extent's last column and row, up to the even padded extent) repeats
+  // the edge, as the encode's does, so nothing reading the padded answer finds it unwritten. (The
+  // network's field padding, native_preprocess.comp's, mirrors instead: that is OpenDLSS-NR's geometry,
+  // not the proxy's.)
+  uvec2 padded_size = uvec2(p.frame.x, p.dims.w + (p.dims.w & 1u));
+  bool right = id.x + 1u == p.dims.z && id.x + 1u < padded_size.x;
+  bool below = id.y + 1u == p.dims.w && id.y + 1u < padded_size.y;
+  if (right) u_answer.texel[id.y * p.frame.x + id.x + 1u] = texel;
+  if (below) u_answer.texel[(id.y + 1u) * p.frame.x + id.x] = texel;
+  if (right && below) u_answer.texel[(id.y + 1u) * p.frame.x + id.x + 1u] = texel;
+}

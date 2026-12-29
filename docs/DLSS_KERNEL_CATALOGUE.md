@@ -120,7 +120,7 @@ grep -F '[probe-ngx] layout' launch.log
 The sections above are DLSS Super Resolution's kernels seen from Vulkan. This one is DLSS-NR's network
 kernels, read from the PTX text `nvngx_dlssnr.dll` carries, to see what NVIDIA changed in 310.9.16 (its
 release notes claim half the GPU overhead of the September build and 20% less memory at 4K) and whether
-OpenDLSS-NR's generators (now `third_party/opendlss-nr/ptx`, `third_party/opendlss-nr/UPSTREAM.md`) lack any of it.
+OpenDLSS-NR's generators (now `crates/ptx`, `third_party/opendlss-nr/UPSTREAM.md`) lack any of it.
 
 **The DLLs.** 310.9.16.0 (266,424,944 bytes, SHA-256 `2BC19BC0…E28789F`, the build `extract-model` reads
 both networks from) and 310.8.0.0 (165,840,496 bytes, SHA-256 `E16BCF15…6E1FC8E`, the build the 2.x

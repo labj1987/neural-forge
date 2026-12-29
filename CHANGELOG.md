@@ -1,8 +1,22 @@
 # Neural Forge changelog
 
-One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
-previously filed under "Unreleased" phase headings and are grouped by the release that
-first shipped them; their phase is kept as a subheading.
+## 5.0.0 — 2026-12-29
+
+**Neural Forge now runs on AMD, and its network is written in Rust**
+
+- AMD: Radeon RX 9000 and other RDNA 4 cards with Mesa's RADV driver run the network on the finished frame. It works in any Vulkan game the layer supports and needs nothing from the game. Placement before the upscaler stays NVIDIA only. There is no history between frames there, so the picture can be a little less steady than on NVIDIA. Frame hold and pipelined mode are slower on AMD.
+- NVIDIA's open driver (NVK): the network runs on RTX 50 when the driver has what it needs. A stock Mesa may not have it yet; Diagnose says what is missing. Tested with PengVIn's patched NVK only.
+- The network's C++ code is gone. The Rust version gives the same picture on NVIDIA's driver, compared at nine sizes from 640x360 to 4K with both networks, at the same speed.
+- Games that offer only one graphics queue now get the network too. The game never waits for the network there: a frame it is not ready for is shown unchanged.
+- The first start on a new driver or card prepares the network in the background and says so in the Status tab. Setup does it ahead of time on AMD.
+- The Status tab, Diagnose and `shmctl status` say which network runs and why it does not. `shmctl status` shows GPU and CPU time separately.
+- An unsupported second card no longer puts its error on the card the game runs on.
+- Captures and capture series work on every route.
+- Installing into another data folder leaves the Proton copies of your normal install alone.
+
+**Thanks**
+
+- The AMD network is based on DLSSNR-AMD by mochizuki0323 (MIT).
 
 ## 4.7.1 — 2026-12-13
 

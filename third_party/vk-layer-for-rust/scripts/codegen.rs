@@ -13,7 +13,7 @@
 // limitations under the License.
 //
 // Modified for Neural Forge (2026): the pinned toolchain's rustfmt, a fixed copyright year, imara-diff 0.2;
-// the vk.xml generators in Rust (genvk/, was Python) (UPSTREAM.md).
+// the vk.xml generators in Rust (genvk/, was Python); frozen Rust loader ABI, no bindgen (UPSTREAM.md).
 
 mod genvk;
 
@@ -30,7 +30,6 @@ use std::{
 };
 use tempfile::TempDir;
 
-use bindgen::EnumVariation;
 use clap::Parser;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
@@ -58,174 +57,6 @@ fn create_file_all(path: impl AsRef<Path>) -> io::Result<File> {
         fs::create_dir_all(parent)?;
     }
     File::create(path)
-}
-
-// The year in the generated files' copyright notice: Google's, from when upstream last generated them
-// (2025). Not the current year: regenerating must not rewrite the notice.
-const COPYRIGHT_YEAR: u64 = 2025;
-
-fn generate_vulkan_layer_header_binding(
-    vulkan_headers_dir: &Path,
-    out_dir: &Path,
-    completed_files: mpsc::Sender<PathBuf>,
-) -> Vec<Task> {
-    info!("Preparing the task to generate vulkan_layer.h...");
-
-    let out_file_relative_path = PathBuf::from_iter(["bindings", "vk_layer", "generated.rs"]);
-    let out_file = PathBuf::from_iter([out_dir.to_owned(), out_file_relative_path.clone()]);
-    let mut platform_specific_out_relative_path =
-        PathBuf::from_iter(["bindings", "vk_layer", "generated"]);
-    #[cfg(windows)]
-    platform_specific_out_relative_path.push("windows.rs");
-    #[cfg(unix)]
-    platform_specific_out_relative_path.push("unix.rs");
-    let platform_specific_out = PathBuf::from_iter([
-        out_dir.to_owned(),
-        platform_specific_out_relative_path.clone(),
-    ]);
-
-    // The rustfmt of the pinned toolchain (rust-toolchain.toml), not a nightly: the generated files must
-    // not change with whatever nightly is installed.
-    let rustfmt_path = {
-        let output = Command::new("rustup")
-            .args(["which", "rustfmt"])
-            .output()
-            .expect("Could not spawn `rustup` command");
-        assert!(
-            output.status.success(),
-            "Unsuccessful status code when running `rustup`: {:?}",
-            output
-        );
-        String::from_utf8(output.stdout).expect("The `rustfmt` path is not valid `utf-8`")
-    };
-    let rustfmt_path = rustfmt_path.trim_end();
-
-    let mut vulkan_headers_include_dir = PathBuf::from(vulkan_headers_dir);
-    vulkan_headers_include_dir.push("include");
-    let mut vk_layer_h_path = vulkan_headers_include_dir.clone();
-    vk_layer_h_path.push("vulkan");
-    vk_layer_h_path.push("vk_layer.h");
-
-    let license_comments = format!(
-        "// Copyright {} Google LLC\n\
-         //\n\
-         // Licensed under the Apache License, Version 2.0 (the \"License\");\n\
-         // you may not use this file except in compliance with the License.\n\
-         // You may obtain a copy of the License at\n\
-         //\n\
-         //     http://www.apache.org/licenses/LICENSE-2.0\n\
-         //\n\
-         // Unless required by applicable law or agreed to in writing, software\n\
-         // distributed under the License is distributed on an \"AS IS\" BASIS,\n\
-         // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n\
-         // See the License for the specific language governing permissions and\n\
-         // limitations under the License.\n\
-         //\n\
-         // Modified for Neural Forge (2026): generated for ash 0.38 and Vulkan 1.3.281 (UPSTREAM.md).\n\n",
-        COPYRIGHT_YEAR
-    );
-    let set_common_bindgen_configs = {
-        let rustfmt_path = rustfmt_path.to_owned();
-        move |bindgen_builder: bindgen::Builder| -> bindgen::Builder {
-            bindgen_builder
-                .with_rustfmt(rustfmt_path)
-                .header(vk_layer_h_path.as_os_str().to_str().unwrap())
-                .clang_args(&[
-                    "-I",
-                    vulkan_headers_include_dir.as_os_str().to_str().unwrap(),
-                ])
-                .default_enum_style(EnumVariation::NewType {
-                    is_bitfield: false,
-                    is_global: false,
-                })
-                .derive_default(true)
-                // We expect ash to cover most type definitions for us.
-                .allowlist_recursively(false)
-        }
-    };
-
-    let mut tasks: Vec<Task> = vec![];
-    tasks.push(Box::new({
-        let license_comments = license_comments.clone();
-        let set_common_bindgen_configs = set_common_bindgen_configs.clone();
-        let completed_files = completed_files.clone();
-        move || {
-            info!("generating bindings for vk_layer.h...");
-            let mut out_file = create_file_all(out_file).unwrap();
-            let mut out_preamble = license_comments;
-            out_preamble.push_str(
-                "#![allow(missing_docs)]
-use super::*;
-use ash::vk::*;
-#[cfg(unix)]
-mod unix;
-#[cfg(windows)]
-mod windows;
-#[cfg(unix)]
-pub use unix::*;
-#[cfg(windows)]
-pub use windows::*;
-",
-            );
-            out_file.write_all(out_preamble.as_bytes()).unwrap();
-            set_common_bindgen_configs(Default::default())
-                .allowlist_file("vk_layer.h")
-                .allowlist_type("VkNegotiateLayerInterface")
-                .allowlist_type("VkLayerDeviceCreateInfo")
-                .allowlist_type("PFN_GetPhysicalDeviceProcAddr")
-                .allowlist_type("VkLayerInstanceLink_?")
-                .allowlist_type("PFN_vkSetInstanceLoaderData")
-                .allowlist_type("PFN_vkLayerCreateDevice")
-                .allowlist_type("PFN_vkLayerDestroyDevice")
-                .allowlist_type("VkLayerDeviceLink_?")
-                .allowlist_type("PFN_vkSetDeviceLoaderData")
-                .generate()
-                .unwrap()
-                .write(Box::new(out_file))
-                .unwrap();
-            info!("The binding for vk_layer.h completes generation.");
-            completed_files
-                .send(out_file_relative_path.clone())
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "Failed to send completed file for {}: {}",
-                        out_file_relative_path.display(),
-                        e
-                    )
-                });
-        }
-    }));
-
-    tasks.push(Box::new({
-        let platform_specific_out = platform_specific_out.to_owned();
-        move || {
-            info!("generating platform specific bindings for vk_layer.h...");
-            let mut platform_specific_out_file = create_file_all(platform_specific_out).unwrap();
-            platform_specific_out_file
-                .write_all(license_comments.as_bytes())
-                .unwrap();
-
-            set_common_bindgen_configs(Default::default())
-                .allowlist_type("VkLayerFunction_?")
-                .allowlist_type("VkNegotiateLayerStructType")
-                .generate()
-                .unwrap()
-                .write(Box::new(platform_specific_out_file))
-                .unwrap();
-            info!("The platform specific binding for vk_layer.h completes generation.");
-            completed_files
-                .send(platform_specific_out_relative_path.clone())
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "Failed to send completed file for {}: {}",
-                        platform_specific_out_relative_path.display(),
-                        e
-                    )
-                });
-        }
-    }));
-
-    tasks
 }
 
 /// Generates `target` from the registry `vk_xml` into `out_dir`, formatted with the pinned
@@ -265,7 +96,6 @@ struct Cli {
 fn main() -> ExitCode {
     env_logger::Builder::new()
         .filter_level(log::LevelFilter::Trace)
-        .filter_module("bindgen", log::LevelFilter::Error)
         .init();
     let cli = Cli::parse();
 
@@ -286,24 +116,9 @@ fn main() -> ExitCode {
 
     let mut tasks: Vec<Task> = vec![];
 
-    let mut vulkan_headers_dir = project_root_dir.clone();
-    vulkan_headers_dir.push("third_party");
-    vulkan_headers_dir.push("Vulkan-Headers");
-
-    let mut vulkan_layer_src_dir = target_root_dir.clone();
-    vulkan_layer_src_dir.push("vulkan-layer");
-    vulkan_layer_src_dir.push("src");
-
+    let vulkan_layer_src_dir = target_root_dir.join("vulkan-layer/src");
     let (completed_files_tx, completed_files_rx) = mpsc::channel();
-    tasks.append(&mut generate_vulkan_layer_header_binding(
-        &vulkan_headers_dir,
-        &vulkan_layer_src_dir,
-        completed_files_tx.clone(),
-    ));
-
-    let mut vk_xml_path = vulkan_headers_dir.clone();
-    vk_xml_path.push("registry");
-    vk_xml_path.push("vk.xml");
+    let vk_xml_path = project_root_dir.join("scripts/vk.xml");
 
     for target in genvk::Target::ALL {
         let vk_xml_path = vk_xml_path.clone();

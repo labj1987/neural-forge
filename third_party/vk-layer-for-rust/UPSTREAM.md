@@ -18,8 +18,9 @@ this project's own code: upstream is no longer tracked.
 - `vulkan-layer/`: the framework. `src/bindings/vk_layer/generated*`, `src/layer_trait/generated.rs` and
   `src/global_simple_intercept/generated.rs` are generated; everything else is written by hand.
 - `vulkan-layer-macros/`: its procedural macros (`auto_deviceinfo_impl` and the others).
-- `scripts/`: the generator: `codegen.rs` (bindgen for `vk_layer.h`, then the generators in `genvk/` over
-  `vk.xml`, then rustfmt). All Rust; it needs no Python.
+- `scripts/`: the Rust hook generator over the committed `vk.xml` registry specification.
+  The loader ABI is frozen Rust in `vulkan-layer/src/bindings/vk_layer/loader_abi*`,
+  preserved from the previously verified bindgen output with compile-time layout assertions.
 - `Cargo.toml`, `Cargo.lock`: their own workspace, apart from Neural Forge's (the root workspace excludes this
   directory and depends on `vulkan-layer` by path). Its tests need their own build settings (they unwind; the
   root workspace aborts on panic) and run one at a time: several share mock expectations held in statics.
@@ -32,11 +33,12 @@ this project's own code: upstream is no longer tracked.
   upstream commit by that commit.
 - Check: `cargo clippy --locked --workspace --all-targets [--all-features] -- -D warnings` and
   `cargo test --locked --workspace --all-features -- --test-threads=1`, in this directory. CI runs both.
-- The generated files are never edited by hand: change the generator and run `cargo xtask vk-layer-codegen`
-  from the repository root (`--check` compares instead of writing; CI runs that). It fetches Vulkan-Headers at
-  commit `38899bf6` (1.3.281, the headers ash 0.38.0 was generated from; SHA-256 pinned) once into `tools/native/`,
-  and needs libclang and the pinned toolchain's rustfmt. The generated code is written against ash 0.38.0: newer
-  headers need an ash generated from them too (ash's own registry must have every type the hooks name).
+- The hook-generated files are never edited by hand: change the generator and run
+  `cargo xtask vk-layer-codegen` from the root (`--check` compares; CI runs it).
+  It reads `scripts/vk.xml`, copied from the previously pinned Khronos registry at
+  `38899bf6` (Vulkan 1.3.281, matching ash 0.38.0). This specification data is not
+  executable source and cannot be replaced with Rust without losing the registry contract.
+  The generator needs only Rust and rustfmt, with no vendor C headers or libclang.
 
 ## Left out when it was taken in
 
@@ -134,3 +136,13 @@ this project's own code: upstream is no longer tracked.
    Regenerating needs no Python.
    The registry logic follows Khronos `reg.py` 1.3.281 and was checked identical up to vk.xml 1.4.321; a header bump past
    that may need `registry.rs` updated (1.4.335 and 1.4.368 already stop with errors).
+9. **Loader create-info sizes for the Rust network** (2026-12-28). The public
+   `loader_create_info_size` returns the sizes of this framework's existing
+   loader-private instance/device chain nodes. The network uses them when
+   shallow-copying an application's device-create chain, without duplicating
+   the loader's layouts or relying on vendor C headers at build time.
+
+10. **Retired C header tooling** (2026-12-28). The loader ABI's existing bindgen
+    output and layout assertions are frozen as ordinary Rust source, without ABI
+    changes. The hook generator retains the exact XML specification it used before;
+    bindgen, libclang discovery, header downloads and symlinks are removed.

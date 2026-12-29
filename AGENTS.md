@@ -9,8 +9,7 @@ target-ownership rules. Benchmarks run with `cargo xtask gta-bench`
 game sweep sets it to 2560x1440 (since 2026-11-12: at 4K the 12 GB card runs out of video memory with Ray
 Reconstruction and the model after DLSS); `cargo xtask gta-bench` sets none and uses GTA's `settings.xml` as found. Games that have HDR are tested with their HDR on; video memory is sampled. Every release is
 checked in Cyberpunk 2077, GTA V Enhanced, Red Dead Redemption 2 and Crimson Desert; the old Phase 1 plan is in
-[docs/history/phase1-benchmark-plan.md](docs/history/phase1-benchmark-plan.md). The former app name was dlssnr; upstream DLSS5VKLayer remains a
-separate application and must not be modified or uninstalled by this project.
+[docs/history/phase1-benchmark-plan.md](docs/history/phase1-benchmark-plan.md). Other applications must not be modified or uninstalled by this project.
 
 All documentation is indexed in [docs/README.md](docs/README.md); start with docs/ARCHITECTURE.md and docs/LESSONS.md.
 
@@ -37,15 +36,67 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 
 ## Build and test
 
-- Run `cargo xtask fetch-native-tools` once before building: it fetches the pinned glslang,
-  Vulkan-Headers and volk that `crates/native` builds with into `tools/native/`; the build is offline
-  after that. The network's source (C++, GLSL, PTX generators) is this project's own, in
-  `third_party/opendlss-nr`: edit it there directly. That directory stays MIT (keep its `LICENSE` and
-  `NOTICE`); record notable changes in CHANGELOG.md, and credit anything ported from a later upstream
-  OpenDLSS-NR commit by that commit. `UPSTREAM.md` there says where it came from. Its PTX generators are Rust (the
-  `opendlss-nr-ptx` crate in `third_party/opendlss-nr/ptx`, a build-dependency of `crates/native`; `kernels()` lists
-  every kernel the backend embeds): after a kernel change, diff the generated PTX against the previous code's
-  (`cargo run -p opendlss-nr-ptx --example write_ptx DIR`).
+- Normal builds embed committed SPIR-V and Rust-generated PTX without a C++ compiler,
+  volk or Vulkan headers. The application's `crates/native` facade calls the Rust graph and device owners
+  in `crates/network`. The former native sources and header toolchain are removed; the Rust production
+  API passed frozen-reference comparison. Shader development alone uses
+  `cargo xtask fetch-shader-tools` (pinned glslang); normal builds fetch nothing.
+  OpenDLSS-NR's Rust source and shaders stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`,
+  and `crates/ptx/LICENSE` and `NOTICE`).
+  Record notable changes in CHANGELOG.md and credit later upstream OpenDLSS-NR ports by commit.
+  Its PTX generators are Rust (`crates/ptx` and `crates/network/ptx`): after a kernel change,
+  diff the generated PTX against the previous code's
+  (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
+- The imported RDNA 4 implementation is `crates/amd-network`, from the accepted RDNA 4 reference. Keep its MIT notice, committed shaders and tested model preparation. The shared Setup/CLI
+  operation prepares packs from the same explicit user DLL. The layer admits RDNA 4/RADV
+  through its successful device-create feature snapshot and runs the AMD Owner at the finished
+  frame only (`preupscale/backend.rs`). Inside the upscaler stays NVIDIA-only. AMD uses no
+  motion or depth, resets history every frame and fixes its seed; NVIDIA history is unchanged.
+  Reuse the reference runtime's compute-blit shader on spare compute queues, never a graphics
+  blit on RADV's compute-only queue or a synchronous wait on the game's queue.
+  Its shader assets are checked by `cargo xtask check-amd-shaders` (and `--self-test`).
+  Full and reduced-resolution AMD frames use `resident_frame` leases and binary semaphores between
+  capture, compute and composition; SHM frame pointers are identities, never CPU-accessed
+  frames. Keep HUD movement in compute. `server_gpu_ms` is timestamp time and
+  `server_cpu_ms` is worker thread CPU time; `server_eval_ms` remains wall time.
+  Owners and resources survive completion AND reset/free of every recording naming them.
+  The manager's R9700 proof is `amd_finished_card_proof` (ignored in lavapipe tests).
+- `crates/network/src/launch.rs` is the kernel interface border: prefer an offered
+  `VK_NV_cuda_kernel_launch`, otherwise `VK_NVX_binary_import`. Keep ash and typed
+  parameters for both. NVX uses setup-compiled, source-keyed Blackwell cubins and
+  never creates the proprietary route's Float8/cooperative-matrix GLSL programs.
+  NVX graph planning follows offered shared-memory/workgroup limits: use the
+  existing `_m96` GEMM and split C256 routes when required. Its split-512 PTX
+  reads permuted W1/tiled W2; the CUDA native GLSL layout stays unchanged.
+  NVX admits combined graphics/compute families and uses the existing queue
+  lock if it must share; CUDA keeps its dedicated-compute policy.
+  Model setup and first-start background preparation reuse the pinned ptxas archive/flags;
+  frames pass through while kernels are prepared. Normal builds fetch nothing. `check-pins` covers the compiler URL, SHA and
+  cache version together. Preserve GPL-3.0-or-later for imported setup code
+  (licence and provenance notices in `crates/network`) alongside the numerical MIT code.
+  A shared presenting queue uses resident frames: publish the answer after the network submit,
+  compose behind it on the GPU and leave completion/reset to the worker. Try-poll busy resources
+  and present untouched when none is free; never wait for GPU completion in the present call.
+  Same-queue opening barriers replace redundant resident binary waits; distinct queues retain
+  semaphores. Do not read timestamp queries on the shared present thread (lavapipe can flush
+  later queued work even without WAIT). Lock each queue call only. Prefer even one unused compute
+  queue over sharing. AMD uses the same reserve-or-share selection.
+  Physical features and successful create inputs decide admission, not a driver name.
+  See [docs/NVK_DRIVER.md](docs/NVK_DRIVER.md) for the stock/patched-driver distinction and
+  hardware validation scope. No older NVIDIA or AMD card path
+  is added by the NVX cache.
+- The Rust graph's counter edges and activation lifetimes change together: launches between actual
+  barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4
+  conversion follows the native GLSL's non-saturating overflow; replacing it with a saturating conversion
+  changes the full model's answer. The native tensor GLSL and its helpers are retained in `crates/network/shaders`;
+  `check-shaders` includes local GLSL helpers in each including shader's receipt.
+- The Rust device negotiation is in `crates/network/src/device_contract.rs`.
+  Keep ash as the single Vulkan binding. `features.rs` defines the two required
+  newer feature structures transcribed from Khronos, with fixed ABI assertions. Their size and layout
+  were compared with the pinned headers before removal; keep the committed ABI assertions.
+  `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs` regenerates the ash size queries,
+  retaining the committed receipt for newer opaque nodes. Reuse the layer framework's loader layouts.
+  Its loader ABI is frozen Rust; hook regeneration uses the committed XML registry, without headers or libclang.
 - The layer framework (`vulkan-layer`, Google's vk-layer-for-rust, Apache-2.0) is this project's own too, in
   `third_party/vk-layer-for-rust`: its own workspace, excluded from the root one. Edit it there directly and
   mark each file changed for the first time with a "Modified for Neural Forge" note (Apache-2.0 asks for one);
@@ -65,7 +116,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   no version bump, no release). main is branch-protected and requires the status "check / build" on the
   commit: a workflow's own check runs are filed under the commit it started from, so the land job records
   the passed check.yml result on the bump commit (Checks API, linked to the run) before it pushes, and retries a
-  refused push with growing waits (protection can lag the recorded check by a few seconds). Vulkan-Headers and volk are pinned to the same `vulkan-sdk-*` tag. It keeps
+  refused push with growing waits (protection can lag the recorded check by a few seconds). It keeps
   one issue about pins behind upstream, left open only when a bump failed; it must never comment or open
   more than that one (each notification is an email).
 - `cargo test` and `cargo build --release` build every crate (x86_64 Linux only; there is no
@@ -76,6 +127,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   sessions) and `libvulkan.so.1` or `libEGL.so.1` by name at run time, all from the system. The only shared object
   in the AppImage is the layer, in `usr/lib/neural-forge/` (the installer copies all of it); CI checks that. Build
   dependencies are the toolkit's headers (`libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev`).
+  GUI tests also need `libglib2.0-dev`: the `glib` dev-dependency calls GLib's own GVariant parser to verify
+  notification arguments. It is not linked into the shipped GUI.
   Release builds run on Ubuntu 24.04, whose glibc is the floor the README states (CI's glibc baseline step).
 - `data/AppRun` checks the system, then `exec`s the GUI with its arguments, and changes no environment variable: the
   GUI and every program it starts see the environment the AppImage was started with (start programs with a plain
@@ -102,7 +155,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 - Run `cargo xtask check-namespace`, `cargo test -p neural-forge-cli --test install`
   and `cargo xtask smoke-test` for namespace, installation and Vulkan checks.
 - Shaders: `cargo xtask check-shaders --update` rebuilds the committed SPIR-V with the pinned
-  glslang only (never one on PATH) and needs `spirv-val`.
+  glslang only (never one on PATH). Both shader checks need SPIRV-Tools v2026.5 or newer
+  (`cargo xtask fetch-spirv-tools` builds only the development validator with CMake/Ninja, Python 3 and a C++ compiler).
 - Every component compiled or linked into the shipped binaries must have its licence text in the
   AppImage: `cargo xtask gen-third-party-crates --licences` collects them from the crates' and the
   native sources at build time and fails on one without.
@@ -114,10 +168,10 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `steam::target_for`), and an explicit target wins over the layer's built-in exclusions.
 - `extract-model` gates on the network's shape, not the DLL's version: it takes any build of
   `nvngx_dlssnr.dll` whose weights resource holds exactly the tensors in
-  `crates/supervisor/src/model_shape.rs` (names and byte lengths): `WEIGHTS_HT` for the full network
+  `crates/model/src/model_shape.rs` (names and byte lengths): `WEIGHTS_HT` for the full network
   (`EXPECTED`, 71 blocks), `WEIGHTS_CC_SMALL_FP8` for the small one (`EXPECTED_SMALL`, 31 blocks,
   `--network small`). The graph picks its block ranges from the model's block count
-  (`nr::Topology` in `third_party/opendlss-nr/src/nr_graph.*`); a third network needs a new `Topology` and stage table. That table
+  (`neural_forge_network::topology`); a third network needs a new `Topology` and stage table. That table
   changes together with the graph: regenerate it with `cargo xtask gen-model-shape` when the graph takes a new network. `VERIFIED` only marks the networks and builds compared with
   NVIDIA's runtime; it gates nothing.
 
@@ -129,6 +183,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   the model-shape table, the benchmark and image-quality reports, the tool fetches, the smoke tests, the benchmark and
   game runners, the deploy to a rig) are Rust, in `crates/xtask`: `cargo xtask <task>` (the
   alias in `.cargo/config.toml`; `cargo xtask` alone lists them). A new one is a subcommand there, not a Python or shell script.
+  The virtual controller is `cargo xtask pad serve`; its `--self-test` records events and never opens uinput.
   Shell is kept only where nothing else can run: `data/AppRun` (it runs first on a user's system), `build-appimage.sh`
   and the part of `cargo xtask deploy-rig` that runs on the rig (`crates/xtask/src/deploy_rig/remote.sh`).
   A task that replaced a script keeps that script's output, files and exit codes (`crates/xtask/src/sh.rs` has what
@@ -308,7 +363,7 @@ shared memory, or Wine prefixes. Import DLLs explicitly into Neural Forge's data
 Target-process filtering and the kernel ownership lease must remain effective before
 any process can resize or write a channel. Preserve the GTA baseline: the model before the
 upscaler on the native backend, the network on every frame while the camera is still and on every
-second frame in motion with the edit cache carrying it between (docs/ARCHITECTURE.md 4.10;
+second frame in motion with the edit cache carrying it between (docs/ARCHITECTURE.md, "DLSS input and output on NVIDIA's driver";
 `NEURAL_FORGE_EDIT_CACHE=off` runs it every frame), model_resolution=1. Since 3.0 the network runs in
 the layer (`crates/native`, `crates/layer/src/preupscale/native.rs`; docs/NATIVE_BACKEND.md); the
 2.x Windows helper and everything around it (runners, Wine prefix, DMA-BUF, NGX) are removed and
@@ -321,9 +376,9 @@ works on: do not bring back rules that infer DLSS's images, jitter, units, reset
 kernels.
 
 Do not reapply the reverted capture/composition fence changes. Validate actual GPU
-operations and measure before and after every performance change. The matched comparator
-is the released 2.0.10 against the native backend (docs/NATIVE_BACKEND.md, Phase 3), taken with
-`cargo xtask gta-bench` and mods off. Keep the Rust implementation independent;
+operations and measure before and after every performance change. The historical matched comparison
+used release 2.0.10 against the former native backend (docs/history/native-backend-cpp.md, Phase 3), taken with
+`cargo xtask gta-bench` and mods off. Current results are in docs/MEASURED_RESULTS.md. Keep the Rust implementation independent;
 review licenses before source reuse.
 
 Current target-machine evidence and unresolved Vulkan errors are in
@@ -331,7 +386,7 @@ Current target-machine evidence and unresolved Vulkan errors are in
 
 ## Pre-upscaler path
 
-Since 2.0 the model runs **before** DLSS Super Resolution by default (`crates/layer/src/preupscale.rs`,
+On NVIDIA's driver the model runs **before** DLSS Super Resolution by default (`crates/layer/src/preupscale.rs`,
 docs/PRE_UPSCALER_DESIGN.md): on a device with `VK_NVX_image_view_handle`, the layer holds the game's DLSS submit,
 runs the network on the render-resolution frame (every frame while the camera is still, every second frame in motion
 with the edit cache carrying it between; with DLSS's motion vectors and the jitter for the history) and writes the
@@ -368,8 +423,7 @@ is [docs/history/handoff-2026-09-12-fps-freeze-regression.md](docs/history/hando
 
 ## Composition invariants (checklist for every change to the pass)
 
-Adopted from upstream DLSS5VKLayer's `DEVELOPMENT.md`; check each before committing shader or
-composition changes.
+Check each before committing shader or composition changes.
 
 - **Default-identical toggles.** A new control's default must leave the shipped picture bit
   for bit as it was (or the change says in its commit why the picture moves). Transfer modes

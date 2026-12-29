@@ -636,9 +636,12 @@ impl Offload {
             flow: None,
             shared: None,
             bda_ext: false,
+            amd: false,
         };
         let name = described[k].line();
-        crate::log!("[offload] a device made on GPU {k} ({name}) for the model: used by the placement that runs it (the finished frame, or the holds before and after DLSS), also after Placement changes while the game runs");
+        crate::log!(
+            "[offload] a device made on GPU {k} ({name}) for the model: used by the placement that runs it (the finished frame, or the holds before and after DLSS), also after Placement changes while the game runs"
+        );
         crate::logging::flush();
         let plan = format!(
             "the network runs on GPU {k}: {name}{}; the game's GPU: {}; queue family {family}; the frame crosses system memory: {} on the other GPU, host copies on the game's",
@@ -1178,7 +1181,7 @@ impl Standin {
         }
         let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.cmd));
         // SAFETY: the fence is idle; the queue is this thread's alone.
-        let submitted = unsafe { device.reset_fences(&[self.fence]).and_then(|()| device.queue_submit(queue, &[submit], self.fence)) };
+        let submitted = unsafe { device.reset_fences(&[self.fence]).and_then(|()| crate::shared_queue::submit(device, queue, &[submit], self.fence)) };
         if crate::note_vk(device.handle(), submitted).is_err() {
             return None;
         }

@@ -17,6 +17,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 neural-forge-protocol = { path = "../protocol" }
+# Reuse the application's model/kernel preparation on the loader worker.
+neural-forge-supervisor = { path = "../supervisor" }
 # The layer framework (third_party/vk-layer-for-rust/UPSTREAM.md), and ash pinned to
 # the exact version vulkan-layer depends on (0.38.0): vulkan-layer's public API is
 # expressed in terms of `ash::vk` types, and Cargo treats different 0.x versions of the
@@ -30,9 +32,10 @@ libc = "0.2"
 # out as a file a human can actually look at", not something worth hand-rolling.
 png = "0.18"
 
-# The native backend (vendored OpenDLSS-NR, C++ and embedded kernels) is x86_64-only.
+# The native network owners and embedded kernels are x86_64-only.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 neural-forge-native = { path = "../native" }
+neural-forge-amd-network = { path = "../amd-network" }
 
 # The edit cache's reference (crates/cache-replay): the shader tests compare with its carry and
 # cadence, and the dump writer's test loads its dump with it.

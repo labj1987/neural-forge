@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Neural Forge
-Comment=DLSS 5 Neural Rendering in Linux and Proton games
+Comment=DLSS 5 Neural Rendering in Linux and Proton games, on NVIDIA and AMD
 Exec=neural-forge
 Icon=neural-forge
 Categories=Utility;

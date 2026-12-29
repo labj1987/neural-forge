@@ -4,6 +4,32 @@ The [README](../README.md) covers installing and using Neural Forge. This guide 
 newest release: how the model runs, every setting, the games it was tested in, the environment
 variables, the CLI and the files it writes. Measurements are in [MEASURED_RESULTS.md](MEASURED_RESULTS.md).
 
+## Cards, drivers and Setup
+
+| Card | Driver | Route |
+|---|---|---|
+| NVIDIA RTX 40 or RTX 50 | NVIDIA's own driver; tested on RTX 5070 with 620.85.02 | Before the upscaler, after DLSS, or finished frame |
+| NVIDIA RTX 50 (Blackwell) | NVK with the required binary-import support; tested only with PengVIn's patched Mesa 26.3.1 | Finished frame |
+| Radeon RX 9000 and other AMD RDNA 4 | Mesa RADV; tested on Radeon AI PRO R9700 with Mesa 26.2.4 | Finished frame, no history |
+
+Older NVIDIA and AMD cards and Intel cards cannot run this network. A distribution's stock NVK has not
+been tested; [NVK_DRIVER.md](NVK_DRIVER.md) lists the missing features and experimental driver opt-in.
+Run **Diagnose** to check what your driver offers. The device selects the route; there is no backend setting.
+The system, Steam and Proton requirements are in the [README](../README.md#requirements).
+
+In Setup, **Extract from DLL** reads your own `nvngx_dlssnr.dll`. It extracts every supported NVIDIA
+network in that file and prepares the AMD model packs from the same DLL. AMD pack preparation has its
+own supported weight format; its failure is reported separately from successful NVIDIA extraction.
+On a local RDNA 4/RADV card it also builds the disk pipeline cache. On a compatible NVK device it prepares
+the source-keyed kernels, downloading the pinned NVIDIA kernel compiler if needed. It requires `curl`,
+`tar` and an internet connection for that download. The compiler and its licence stay in Neural Forge's
+data folder. No system CUDA installation is needed. Keep the DLL if preparation needs to be repeated.
+The CLI's `extract-model FILE [--network full|small]` uses the same preparation operation.
+
+Run a new AppImage to update: it installs its files automatically at startup. Settings and extracted
+models stay. It refreshes the NGX wrapper in its own Proton copies and adopts unowned copies for a normal
+install; copies owned by another data folder stay untouched. This refresh does not update Proton itself.
+
 ## How it works
 
 The network runs inside the game's process, in the Vulkan layer, on the game's GPU. NVIDIA's DLL is
@@ -17,24 +43,29 @@ tab's **Network** row chooses which one runs:
   takes about half the GPU time of the full one and changes the picture less. It is what NVIDIA's own
   runtime runs from build 310.9.16 at its default preset.
 
-A game that is running switches to the chosen network at once: its next frames go to DLSS untouched
+A game that is running switches to the chosen network at once: its next frames are presented untouched
 while the network loads, and the network's history starts afresh. When the chosen network is not
 extracted (a DLL without the small one), the other one runs.
 
 When the game and other programs leave too little video memory for the network, the driver would move
 part of it to system memory, where it runs many times slower. Instead the network pauses and frames go
-to DLSS untouched. The small network is no way out: it needs only about 45 MiB less video memory than the
+untouched. On NVIDIA, the small network needs only about 45 MiB less video memory than the
 full one. The guard needs only a couple of slow network frames, so it also steps in when a game slows to a few
 frames a second (a pause decided while the game is too slow for the model to run is applied after 6 s). The
 network comes back once the memory has had room for it for 10 s (and no sooner than 30 s
-after the pause, longer when pauses repeat). While paused, Neural Forge holds no video memory. The Status
+after the pause, longer when pauses repeat). While paused, the network releases its weights and working
+storage; the layer still needs its capture and composition resources. The Status
 tab's Model placement line says when the network is paused.
 
-Each network's answer for an input frame is bit-exact with NGX's own
-([NATIVE_BACKEND.md](NATIVE_BACKEND.md), 0.6 and "The small network").
+The NVIDIA implementation's answer for the fixed comparison inputs matches NGX's own. The Rust port
+also matches the frozen original implementation for both networks at nine sizes; this is a network
+comparison, not a claim that all three drivers produce identical final game frames. See
+[NATIVE_BACKEND.md](NATIVE_BACKEND.md#migration-evidence).
 
 The model runs in one of three places. With the Model tab's **Placement** at **Auto** (the default) the
-layer picks the place for each game by itself:
+layer picks the place for each game by itself. The first two routes require NVIDIA's own driver and
+the NGX records from a Neural Forge Proton copy. AMD and the tested NVK route use the finished frame,
+even in games that use DLSS:
 
 - **Before the upscaler**, when the game uses DLSS Super Resolution (at Quality, Balanced,
   Performance or DLAA). The layer recognises the frame the game hands to
@@ -53,7 +84,8 @@ layer picks the place for each game by itself:
 - **On the finished frame**, for everything else: native resolution, games without DLSS, and
   devices without NVIDIA's `VK_NVX_image_view_handle`. The finished
   frame is captured at present, answered by the network and composited back onto the same frame
-  before it is shown. It has no history by default (no motion vectors there). The frame has the
+  before it is shown. NVIDIA uses zero-motion history by default, rejecting changed pixels; AMD resets
+  every frame, with no motion or depth. The frame has the
   game's HUD in it: the layer finds the HUD and keeps the model's change off it (see
   [HUD on the finished frame](#settings)). An HDR10 frame (10-bit, PQ) is shown to the network as an
   SDR picture, its brightness divided by a reference white of 203 nits, and the network's change is put
@@ -66,7 +98,7 @@ layer picks the place for each game by itself:
   resolution; pixels the network did not change keep their exact values. A float16 (scRGB) swapchain is
   presented untouched, and captures of a 10-bit frame are refused.
 
-In a pause menu, a map or a loading screen many games stop calling DLSS (Cyberpunk 2077's Esc menu shows the
+On NVIDIA's driver, in a pause menu, a map or a loading screen many games stop calling DLSS (Cyberpunk 2077's Esc menu shows the
 last frame, which already has the model's edit, under the menu). The model then stays where it is, with its
 network loaded, and runs again on the game's first frame after the menu; the Model placement line says "paused
 with the game's DLSS". It moves to the finished frame when the game goes on calling DLSS for 30 s with no frame
@@ -87,6 +119,32 @@ frames are presented as it made them, the rollback when something looks wrong.
 How it works, step by step: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Settings
+
+### Which settings apply
+
+The controls remain visible on every card. These rules apply to all of the settings described below;
+per-game and per-pass overrides follow the same rules.
+
+| Settings | NVIDIA's driver | NVK | AMD RADV |
+|---|---|---|---|
+| Neural rendering, F11, network, style, strength presets, intensity, local tone/structure, skin structure, auto mask, passes and feedback | All routes | Finished frame | Finished frame |
+| Placement and per-pass placement; model resolution before/after DLSS; model brightness and scale | DLSS routes | No effect | No effect |
+| Keep the game's sky; dark-area and fast-motion masks; edit cache and scene-cut controls before DLSS | Before the upscaler | No effect | No effect |
+| Model resolution at the finished frame | Finished frame | Applies | Applies; full and reduced sizes stay on the GPU |
+| Passes and image settings in After DLSS / finished frame | After DLSS and finished frame | Applies | Applies |
+| Model resolution after DLSS in that group | After DLSS only | No effect | No effect |
+| Colour of the edit, protections and LUT | All routes | Applies | Applies |
+| Find the HUD and HUD regions | Finished frame | Applies | Applies |
+| CAS and Clarity; compare/debug views | Finished-frame processing; DLSS-specific debug views need DLSS holds | Applies except DLSS-specific views | Applies except DLSS-specific views |
+| Composition blending, colour trust, ratio smoothing, ghost guard, apply model edit, reversible proxy and white point | Finished frame | Applies | Applies |
+| Model every Nth frame, frame hold and explicit pipelined mode | Finished frame | Need a spare queue for hold/pipelined mode | Need a spare queue for hold/pipelined mode; slower host transport |
+| History environment variables | NVIDIA network only | Zero-motion history; optical flow needs its extension | Ignored: every frame starts afresh |
+| Second GPU/offload | NVIDIA implementation; see its requirements below | Not hardware-tested | Unsupported |
+
+HDR input and Colour mode in Composition are reserved controls and have no effect on any route.
+HDR10 and 10-bit SDR finished frames require 100% model resolution; scRGB passes through untouched.
+On a shared presenting queue the game never waits for a network answer on the CPU. If no frame slot is
+free, that frame goes out unchanged. Status counts only actual evaluations as `server_frames`.
 
 ### The app's tabs
 
@@ -192,7 +250,7 @@ so the frame keeps its own detail; the model costs less GPU time and memory but 
 Before the upscaler the frame is already small (2228x1253 in GTA V at 4K with DLSS Balanced, 1486x836 at
 1440p) and the smaller sizes keep little of the model's detail; after DLSS, on the full output (with Ray
 Reconstruction), Performance keeps most of it for about a fifth more frames (Crimson Desert at 4K: 84 against
-70 fps shown; see [MEASURED_RESULTS.md](MEASURED_RESULTS.md)). A smaller size does not give a softer copy of the
+70 fps shown in the [dated measurements](history/measured-results-2026-11.md)). A smaller size does not give a softer copy of the
 full-size change but a different one: on area-reduced GTA V Enhanced frames at 2560x1440, the small network's
 change enlarged bilinearly at 75% and 50% correlates 0.94 and 0.90 with its full-size change, with 43% and 47%
 different, mostly in fine detail. Separate game runs with the default full network on the finished frame took
@@ -337,7 +395,9 @@ Settings are live: the GUI and the running layer share them through shared memor
 Capture button (and `shmctl capture`) saves the next presented frame before and after Neural
 Forge's composition and says what happened: where the files are and whether the effect changed the
 frame, or why nothing was written; clicking again while it waits cancels it, and a request no game
-takes is withdrawn after 5 seconds.
+takes is withdrawn after 5 seconds. On a shared presenting queue, captures read back after the GPU
+finishes on a worker; a series captures the next available frames, skipping presents while its
+previous pair is still being read or written. The game keeps presenting.
 
 ![Debug tab: compare mode, split, zoom and swap, the debug view, the edit cache and scene cuts, and Captures with the Capture button and the captures folder](../screenshots/debug.png)
 
@@ -347,7 +407,8 @@ To run the model before or after DLSS the layer needs what the game gave DLSS: i
 jitter, how the motion vectors are measured, a reset, the exposure. Games run with a **Neural Forge copy of Proton**
 hand the layer exactly that, by name (docs/PROTON_NGX.md). A DLSS game without one keeps the model off (the status
 and `doctor` say so), unless you choose the finished frame as the placement; games without DLSS run on the finished
-frame as before.
+frame as before. This placement and wrapper requirement applies to NVIDIA's own driver. AMD and the tested
+NVK route use the finished frame without NGX records.
 
 **Switching a game on sets its Proton.** With Steam closed, switching a game on in the Setup tab (or `neural-forge-cli
 enable GAME`) also sets the game's Steam compatibility tool to a Neural Forge copy of the Proton it runs with (of
@@ -384,10 +445,14 @@ runs), or puts the new wrapper in place. With Steam running it makes the new cop
 once Steam is closed. Switching on a game that is set to such a copy does the same. While a copy waits for **Make
 again**, its Proton has no **Make copy** button. A copy whose original was deleted (ProtonUp replaced it with a newer
 version) keeps working as it is; if its name lacks "Proton", **Make again** renames it in place (it holds its own
-files) and moves its games with it. Updating Neural Forge puts its wrapper into every copy by itself. A copy a
+files) and moves its games with it. Updating Neural Forge refreshes the wrapper in copies owned by that install. A copy a
 running game uses is never replaced or removed. `PROTON_NO_NEURAL_FORGE_NGX=1 %command%` in a game's launch options turns the wrapper off for
 that game while it keeps the copy. Online games with anti-cheat may refuse a changed module: use the copy for
 single-player games. From the CLI: `neural-forge-cli proton-tool list|create SOURCE|update|remove NAME`.
+
+A normal install adopts Proton copies made without an ownership record and updates
+their wrapper. An install into another data folder leaves those unowned copies alone.
+Both leave copies owned by another data folder untouched and report the skip.
 
 ### Settings for one game
 
@@ -414,7 +479,22 @@ settings win over built-in ones, and an update never changes your files.
 
 ## Tested games
 
-Each game was run on the test machine (RTX 5070, 2560x1440 or 3840x2160, Proton) with its own settings as found:
+Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
+2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;
+RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
+RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
+stock NVK is untested and lacks the support listed in
+[the NVK capability inventory](NVK_DRIVER.md).
+
+Shadow Warrior 3: Definitive Edition is tested under Proton on RTX 5070 with
+NVIDIA 620.85.02: 88 fps in the first level at 2560×1440, before the upscaler
+at 1488×836 inside DLSS (29 December 2026). F11 also toggles
+the game's own window mode.
+
+
+The other DLSS entries retain their last verified records in `data/games.toml`; they are not new
+AMD or NVK tests. They were run on the test machine (RTX 5070, 2560x1440 or 3840x2160, NVIDIA's driver,
+Proton) with its own settings as found:
 DLSS on, the game's frame generation on wherever it has it, no frame-rate cap. In each one the model
 ran with no missed frames and no GPU fault. GTA V Enhanced (`FrameLimit` 120), Cyberpunk 2077, Red Dead
 Redemption 2 and Crimson Desert were run again at 3840x2160, the last three with the game's HDR (HDR10) on
@@ -430,18 +510,19 @@ Great Circle and Clair Obscur: Expedition 33 (#51); the list carries them too.
 
 | Game | Engine, API | DLSS used | Where the model runs |
 |---|---|---|---|
+| Serious Sam Fusion 2017 | Serious Engine, native Vulkan | None | Finished frame; full network, NVIDIA / tested patched NVK / RDNA 4 RADV (no history on AMD) |
 | GTA V Enhanced | RAGE, DX12 | Super Resolution, Frame Generation 4x | Before the upscaler |
 | Crimson Desert | BlackSpace, DX12 | Ray Reconstruction, dynamic Frame Generation | After DLSS with Ray Reconstruction on; before the upscaler, inside DLSS's buffer, with it off |
 | GTA San Andreas - The Definitive Edition | Unreal Engine 4, DX11 | Super Resolution | Before the upscaler, inside DLSS's buffer |
 | Metro Last Light Redux | 4A Engine, DX12 | Super Resolution (the game's own DLSS 5 NR off) | Before the upscaler, inside DLSS's buffer |
 | God of War (2018) | Santa Monica Studio, DX11 | Super Resolution | Before the upscaler, inside DLSS's buffer |
 | Marvel's Spider-Man Remastered | Insomniac, DX12 | Super Resolution, Frame Generation | Before the upscaler |
-| Shadow Warrior 3: Definitive Edition | Unreal Engine 4, DX12 | Super Resolution | Before the upscaler |
+| Shadow Warrior 3: Definitive Edition | Unreal Engine 4, DX12 (Proton) | Super Resolution | Before the upscaler, 1488×836 inside DLSS; RTX 5070 / NVIDIA 620.85.02, 88 fps at 2560×1440; F11 also toggles window mode |
 | Lords of the Fallen (2023) | Unreal Engine 5, DX12 | Super Resolution, Frame Generation (launch option `-DLSSFG`) | Before the upscaler, inside DLSS's buffer |
 | Remnant II | Unreal Engine 5, DX12 | Super Resolution, Frame Generation | Before the upscaler, inside DLSS's buffer |
 | Hogwarts Legacy | Unreal Engine 4, DX12 | Super Resolution, Ray Reconstruction, Frame Generation | After DLSS with Ray Reconstruction on; before the upscaler, inside DLSS's buffer, with it off |
 | Cyberpunk 2077 | REDengine 4, DX12 | Super Resolution, Ray Reconstruction, path tracing, Frame Generation 3x (its built-in benchmark) | After DLSS with Ray Reconstruction on; before the upscaler, inside DLSS's buffer, with it off; After DLSS on request either way |
-| Red Dead Redemption 2 | RAGE, Vulkan | Super Resolution (Quality) | Before the upscaler, inside DLSS's buffer, on a compute queue shared with the game; not on the finished frame |
+| Red Dead Redemption 2 | RAGE, Vulkan | Super Resolution (Quality) | Before the upscaler, inside DLSS's buffer, on a compute queue shared with the game |
 
 Setup notes for these games:
 
@@ -469,7 +550,10 @@ Setup notes for these games:
 ## Environment variables
 
 Set in a game's launch options unless the table says otherwise. Every variable was checked against
-the code (`crates/`, `scripts/`).
+the code (`crates/`). Variables about DLSS input, holds, motion, depth, exposure and the edit cache apply
+to NVIDIA's own driver only. AMD ignores the history variables and always resets each frame. NVK uses
+the NVIDIA finished-frame implementation; it cannot use the DLSS hold diagnostics. General settings,
+HDR, captures, logging and hotkeys apply to all three routes.
 
 | Variable | Read by | Effect |
 |---|---|---|
@@ -520,15 +604,17 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_OFFLOAD_STANDIN=1` | layer | Tests only, with `NEURAL_FORGE_OFFLOAD_GPU`: a copy in and back out of the other GPU runs in place of the network (for a GPU that cannot run it), so every frame comes back unchanged. |
 | `NEURAL_FORGE_POST_MOTION=zero\|flow\|none`, `NEURAL_FORGE_POST_HISTORY_REJECT=0.12` | layer | After the upscaler (the finished frame), the model's history: its previous output at the same pixel (`zero`, the default), where the GPU's optical flow says the pixel was (`flow`, on GPUs with `VK_NV_optical_flow`; it adds that extension and one optical-flow queue to the game's devices, which hung GTA V Enhanced), or none (`none`: every frame on its own, which flickers in large soft patches on grainy or noisy frames). The history is not used where a pixel changed by more than the threshold (0 to 1, default 0.12) since the previous frame, and is dropped on a scene cut. |
 | `NEURAL_FORGE_RAISE_VULKAN=off` | layer | A game whose Vulkan instance asks for a version below 1.3 (Red Dead Redemption 2 asks for 1.1) gets one created for 1.3, which the model needs; `off` creates it as the game asks (the model then cannot run in that game). |
-| `NEURAL_FORGE_SHARE_QUEUE=off` | layer | A game that takes every compute queue of the GPU (Red Dead Redemption 2) gets one of them shared with the model, every use of it synchronized; the model then runs before the upscaler only. `off`: no model on such a game. |
+| `NEURAL_FORGE_SHARE_QUEUE=off` | layer | The model prefers an unused compute queue; if none is free, it shares one with the game, every use synchronized. NVK and AMD can also share the presenting queue. Finished frames stay on the GPU; a busy network slot presents that frame untouched. Frame hold, explicit pipelined mode and a second GPU require a spare queue, with the reason shown in Status. `off`: the model needs spare queues. |
 | `NEURAL_FORGE_PROBE_VRAM=1` | layer | Diagnostics: the video memory guard logs what it sees once a second (the device's memory use and budget, the network's recent times and its best). |
 | `NEURAL_FORGE_FAIL_CREATE=N[@K]`, `NEURAL_FORGE_NATIVE_FAIL=chain`, `NEURAL_FORGE_NATIVE_FAIL=vram` | layer | Testing aids: let K network builds through, then fail the next N; report one counter-chain timeout; or have the video memory guard pause the network at its 600th and 900th frame, as if it did not fit. |
 | `NEURAL_FORGE_GUI_OPEN=<tab>`, `NEURAL_FORGE_GUI_SCROLL=<pixels>`, `NEURAL_FORGE_GUI_THEME=dark\|light` | GUI | Testing aids, for screenshots: open a tab (`model`, `composition`, `debug`, `status`, `setup`) or a dialog (`passes` for the per-pass dialog, `after` for the After DLSS image settings, `uninstall` for the Uninstall confirmation, `about`) at start; start the tab scrolled down that far; use the dark or light colours whatever the desktop prefers. |
 | `NEURAL_FORGE_GUI_LOG=info\|debug` | GUI | What the window's toolkit logs to stderr (default: warnings and errors). `info` shows which renderer draws the window (Vulkan or OpenGL ES, and the device). |
 | `NEURAL_FORGE_BENCH=1`, `NEURAL_FORGE_REQUIRE_VULKAN=1`, `NEURAL_FORGE_TEST_DISPLAY=:N` | layer tests | Testing aids: run the hot-path GPU benchmark; fail instead of skipping when no Vulkan device exists; run the present-fence test on a real swapchain in an X server (an Xvfb's display). |
-| `NEURAL_FORGE_NATIVE_TOOLS=<dir>` | build | The native build tools' folder (default `tools/native`). |
-| `NEURAL_FORGE_NATIVE_RIG`, `NEURAL_FORGE_NATIVE_MODEL`, `NEURAL_FORGE_NATIVE_HEADS`, `NEURAL_FORGE_NATIVE_PROFILE=1` | native tests | Testing aids: run the network tests on a dumped frame, with a model folder, saving or comparing output heads, and timing each kernel. |
-| `NEURAL_FORGE_NR_NO_FUSE_PRE=1`, `_NO_FUSE_POOL=1`, `_NO_FUSE_UPRES=1`, `_NO_FUSE_POST=1`, `_NO_PTX_MLP=1`, `NEURAL_FORGE_NR_CHAIN=0`, `_VIT_CHAIN=0`, `_CHAIN_MASK=N`, `_DEFER_MAX=N`, `_PTX_GEMM=0`, `_PTX_GEMMT=0`, `_PTX_GEMMV=0`, `_PTX_QKV=0`, `_PTX_FFN=0`, `_PTX_ATTN=0`, `_PTX_BLOCK32=0`, `_SPLITK=N`, `_ATTN_STREAM=N` | network | Testing aids: turn off one of the network's fused kernels or PTX kernel families, or change how its launches are chained and split (`third_party/opendlss-nr/src/nr_graph.cpp`, `kernels.cpp`). A switch takes `1` or `0` and a number a whole number; anything else is reported once on the game's standard error and ignored. `NEURAL_FORGE_NR_VALIDATION=1` and `NEURAL_FORGE_NR_DEBUG=1` apply only to the network's own standalone Vulkan context (its tools), not inside a game. |
+| `NEURAL_FORGE_NATIVE_TOOLS=<dir>` | development | The pinned shader-development and migration-check tools' folder (default `tools/native`). Normal Rust builds embed committed shaders. |
+| `NEURAL_FORGE_NATIVE_RIG`, `NEURAL_FORGE_NATIVE_MODEL`, `NEURAL_FORGE_NATIVE_HEADS`, `NEURAL_FORGE_NATIVE_PROFILE=1`, `NEURAL_FORGE_NATIVE_TRACE` | native tests | Testing aids: run the network tests on a dumped frame, with a model folder, saving or comparing output heads, timing each kernel, or writing the Rust migration's launch/readback trace to a scratch directory. |
+| `NEURAL_FORGE_TEST_AMD_SOURCE` | ignored AMD comparison tests | Read-only checkout of the pinned original DLSSNR-AMD source for independent CPU comparisons. Never needed by the application. |
+| `NEURAL_FORGE_TEST_AMD_ORACLES` | ignored AMD comparison tests | Explicit read-only directory holding the original C++ oracle scaffolds; kept outside the application tree. |
+| `NEURAL_FORGE_NATIVE_CPP_GOLDEN` | native tests | Absolute path to the frozen external C++ oracle library for the ignored Rust migration comparison. |
 | `NEURAL_FORGE_SMOKE_SO=/path` | `cargo xtask smoke-test` | Test this layer library instead of building the debug one. |
 | `PROTON_NO_NEURAL_FORGE_NGX=1` | a Proton copy's `proton` script | The game runs without the NGX wrapper (NVIDIA's core directly), as with the original Proton. |
 | `NEURAL_FORGE_NGX_RING=off\|/path` | layer | `off`: the layer reads no NGX records, so nothing is held before or after DLSS (as without the wrapper). A path: read that ring file (left in place) instead of this process's. |
@@ -556,7 +642,8 @@ Placement can be changed while the game runs: the second GPU follows it. Its dev
 time (the finished frame, or the holds before and after DLSS), so on a change the one that had it ends first; a
 few frames go out without the model meanwhile, and the network is loaded again at the new size.
 
-The second GPU needs everything the network needs (an NVIDIA RTX 40 series or newer), and so does the game's GPU: the
+This is the NVIDIA implementation's offload route, tested on NVIDIA's driver; it is not an AMD feature.
+The second GPU needs everything the network needs (a supported NVIDIA RTX 40 or RTX 50), and so does the game's GPU: the
 model goes back to it when the second GPU is given up (the log says so at start where the game's GPU cannot run the
 network).
 
@@ -710,11 +797,23 @@ The CLI is installed as `~/.local/share/neural-forge/bin/neural-forge-cli`; add 
 
 `neural-forge-cli <command>`: `init`, `status`, `doctor`, `report [--appid ID] [--trace FILE]`, `games [--tested [GAME]]`,
 `enable GAME [--target-exe EXE[,EXE...]|auto] [--anti-cheat-ok]`, `disable GAME`, `config`, `import-binaries DIR`,
-`extract-model DIR [--network full|small]`, `install --appdir DIR`, `uninstall [--purge]`, `profile list|save|load|delete NAME`,
+`extract-model FILE [--network full|small]`, `install --appdir DIR`, `uninstall [--purge]`, `profile list|save|load|delete NAME`,
 `proton-tool [list|create SOURCE|update|remove NAME]` for the Proton copies (above),
 `game-settings list|show GAME|set GAME NAME VALUE|clear GAME [NAME]` for a game's own settings, and
 `shmctl status|set NAME VALUE|toggle NAME|capture [--frames N] [--view V]|capture --cancel|dump-cache [--holds K]|reset|lut FILE|none`
-for the live settings. `doctor`, `report` and `shmctl status` only look: they create and change nothing.
+for the live settings. `doctor` and `shmctl status` inspect the current state; `report` writes a diagnostic zip.
+
+Finished-frame timing in `shmctl status` separates `server_gpu_ms` (GPU timestamps),
+`server_cpu_ms` (the worker thread's CPU time), and `server_eval_ms` (wall time,
+including queueing and waits). The three values measure different costs.
+The Status tab shows the same network state and reason. While a new driver needs kernels, it says
+"Preparing the network for this driver"; AMD pipeline building shows "Preparing AMD shaders: N of M".
+Frames pass through unchanged until preparation finishes. A failed download or build shows its reason
+and asks you to check the connection and use **Extract from DLL** in Setup. A missing model also needs Setup.
+Diagnose names the missing device extension or feature. For AMD it says "AMD: finished frame only.
+Inside the upscaler: NVIDIA only"; after a frame runs, Status adds the actual network, such as "running full".
+For NVK, Diagnose reports "NVX kernels prepared" or "preparing the network for this driver on first start
+(kernels missing or stale)". Driver support alone does not mean a game has evaluated a frame.
 `doctor` (and the `summary.txt` of **Save report**) lists the **NGX versions**: the file version of NVIDIA's NGX core
 from the driver, of every NGX file a game loaded in its last run with the folder it was loaded from (the game's own,
 the NGX models folder an over-the-air update fills, the driver's), and of the NGX files present in each switched-on
@@ -739,6 +838,8 @@ Valve's VAC) cannot be seen.
 | `~/.config/neural-forge/profiles.ini` | Named profiles. |
 | `~/.config/neural-forge/games.ini` | Each game's own settings: a `[<app id>]` or `[exe:<file.exe>]` section with only the `set_<name>=` lines that differ from `config.ini`'s. The layer applies the game's when it starts. |
 | `~/.local/share/neural-forge/` | The installed layer and GUI, the extracted model (`model/`), an imported DLL (`binaries/`), captures (`captures/`). |
+| `~/.local/share/neural-forge/model/amd/`, `model/kernels/` | Prepared AMD packs and source-keyed NVX kernels. Re-extraction reports any preparation failures. |
+| `~/.local/share/neural-forge/cache/amd/`, `tools/` | Driver/device-keyed AMD pipeline caches and the pinned NVX compiler with its licence. These can be rebuilt. |
 | `~/.local/state/neural-forge/layer.log` | The layer's session log: state changes and errors only, never per frame (kept to 256 KiB, the previous one as `layer.log.1`). Diagnose and the report read it. |
 | `/tmp/neural-forge-$UID/shm.bin` | The shared memory the layer and the GUI talk through. |
 | `~/.local/share/neural-forge/lib/neural-forge/proton/_nvngx.dll` | The NGX wrapper the Proton copies get. |
@@ -768,11 +869,17 @@ that: while it runs, or while a game's options cannot be changed safely, the pur
 names each game with the launch options to set by hand instead. Then it removes Neural Forge's Proton builds
 (`compatibilitytools.d/*-NeuralForge`), the config,
 everything under `~/.local/share/neural-forge` (the model, an imported DLL, captures),
-`~/.local/state/neural-forge`, `/tmp/neural-forge-$UID` and the Proton copies it made (choose another Proton for
-the games that used one).
+`~/.local/state/neural-forge` and `/tmp/neural-forge-$UID`. Games return to their recorded earlier Proton;
+a copy chosen by hand, or whose record is missing, goes back to Steam's default.
 
 ## More known issues
 
+- **AMD and NVK placement:** DLSS-specific controls cannot move these routes inside the upscaler.
+  AMD also ignores motion/history controls. Frame hold and pipelined mode need a spare queue and
+  use slower host transport on AMD. Use the normal resident route for the measured performance.
+- **First-start preparation:** NVK kernels take about ten seconds with a cached compiler. AMD pipeline
+  building can take about a minute if Setup has not warmed that card/driver's cache. The game keeps
+  presenting unchanged frames; Status shows preparation or its failure reason. Setup can prepare again.
 - **A DLSS game that is not in [Tested games](#tested-games)** usually works, because Neural Forge reads what the
   game hands DLSS. If the Status tab's Model placement line says DLSS's input was found but not held, the model runs
   on the finished frame instead; attach **Save report** to an issue so the game can be added.
@@ -823,3 +930,20 @@ the games that used one).
   (`~/.local/share/neural-forge/installation.json`) is missing, run
   `~/.local/share/neural-forge/bin/neural-forge-cli uninstall` first.
 - **32-bit games** are not supported (see [Requirements](../README.md#requirements)).
+
+### Kernel interfaces in the Rust backend
+
+The device's offered features choose the kernel interface. NVIDIA's CUDA kernel
+launch extension takes priority. A Blackwell device offering binary import
+instead uses cubins prepared in Setup or automatically on first start in the background with the pinned compiler.
+Setup stores the compiler, its licence and the source-keyed kernels below Neural
+Forge's data directory. The first start shows “Preparing the network for this driver” and
+presents frames untouched until preparation finishes (about ten seconds when the compiler is cached).
+A compiler download needs an internet connection; refusal, offline access or another failure is shown
+in Status with the instruction to check the connection and prepare the model in Setup. A normal build
+needs no compiler download. Doctor and the window
+show the exact unsupported extension/feature rather than selecting another math
+implementation. Stock NVK does not normally advertise its experimental binary
+import extension and cannot use the proprietary driver's Float8 shader route.
+The stock/patched-driver inventory and frozen-head hardware comparisons are recorded
+in [NVK_DRIVER.md](NVK_DRIVER.md) and [the validation results](MEASURED_RESULTS.md).

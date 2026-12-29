@@ -1826,7 +1826,7 @@ impl MainView {
 
     // ── Setup ────────────────────────────────────────────────────────────────
 
-    /// The native backend's one setup step: point at NVIDIA's DLL once and extract the model from it; and which of
+    /// Shared network setup: extract the user's DLL and prepare model packs, kernels and local AMD pipelines; which of
     /// its networks runs (the Network setting, live).
     fn setup_model_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let present = self.pages.model_present;
@@ -1841,9 +1841,15 @@ impl MainView {
             // Which network runs: a persisted setting, so a running game switches over at its next frame.
             self.combo_row("network", "Network", subtitle, &NETWORK_CHOICES, |h| &h.network, true, cx),
             row("extract", "Extract from DLL", "Choose nvngx_dlssnr.dll; every network it has is written to Neural Forge's data folder", cx)
-                .child(Button::new("extract").small().label("Extract…").disabled(self.pages.extracting).on_click(
-                    cx.listener(|this, _, window, cx| this.pick_file("Select nvngx_dlssnr.dll", EXTRACT_WITHOUT_DIALOG, window, cx, Self::extract_model)),
-                ))
+                .child(
+                    Button::new("extract")
+                        .small()
+                        .label(if self.pages.extracting { "Preparing NVIDIA and AMD models…" } else { "Extract…" })
+                        .disabled(self.pages.extracting)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_file("Select nvngx_dlssnr.dll", EXTRACT_WITHOUT_DIALOG, window, cx, Self::extract_model)
+                        })),
+                )
                 .into_any_element(),
         ];
         group(
@@ -1865,10 +1871,23 @@ impl MainView {
         self.run(
             window,
             cx,
-            move || neural_forge_supervisor::model::extract_all(&path, &root),
+            move || neural_forge_supervisor::model::extract_and_prepare(&path, &root, None),
             |this, result, window, cx| {
                 match result {
-                    Ok(all) => {
+                    Ok(setup) => {
+                        let nvk = match setup.nvk {
+                            Ok(Some(_)) => "; NVX kernels prepared".to_string(),
+                            Ok(None) => String::new(),
+                            Err(why) => format!("; NVX kernels not prepared: {why}"),
+                        };
+                        let amd = match setup.amd {
+                            Ok(prepared) => format!("; prepared {} AMD model packs", prepared.len()),
+                            Err(why) => {
+                                eprintln!("neural-forge: AMD models not prepared: {why}");
+                                format!("; AMD models not prepared: {why}")
+                            }
+                        };
+                        let all = setup.extracted;
                         let networks: Vec<String> = all
                             .networks
                             .iter()
@@ -1885,7 +1904,7 @@ impl MainView {
                             eprintln!("neural-forge: the DLL's {network} was not extracted: {why}");
                         }
                         let refused = if all.refused.is_empty() { "" } else { " -- a network of the DLL was refused, see the log" };
-                        toast(window, cx, &format!("Extracted {}{refused} -- restart the game to use it", networks.join(" and ")));
+                        toast(window, cx, &format!("Extracted {}{amd}{nvk}{refused} -- restart the game to use it", networks.join(" and ")));
                     }
                     // The report is too long for a message: its summary line there, all of it in the log.
                     Err(neural_forge_supervisor::model::ModelError::Shape(report)) => {
@@ -2984,7 +3003,7 @@ pub(crate) fn show_about_dialog(window: &mut Window, cx: &mut App) {
                         .child(div().text_color(muted).child(label("version", env!("CARGO_PKG_VERSION"))))
                         .child(div().text_center().child(label(
                             "summary",
-                            "Vulkan layer and settings GUI for running NVIDIA DLSS 5 Neural Rendering natively in Linux/Proton games.",
+                            "Vulkan layer and settings GUI for DLSS 5 Neural Rendering in Linux and Proton games, on NVIDIA and AMD RDNA 4 cards.",
                         )))
                         .child(
                             h_flex()

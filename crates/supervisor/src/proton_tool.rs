@@ -594,10 +594,11 @@ pub fn create_in(root: &Path, source: &Source, wrapper: &Path, proc_root: &Path)
     let copied = link_tree(&source.dir, &tmp).map_err(fail)?;
     let digest = crate::install::digest(&dll);
     let marker = format!(
-        "# Made by Neural Forge (neural-forge-cli proton-tool): {} with Neural Forge's NGX wrapper.\nsource={}\nsource_version={}\nwrapper_sha256={digest}\nwine={wine}\n",
+        "# Made by Neural Forge (neural-forge-cli proton-tool): {} with Neural Forge's NGX wrapper.\nsource={}\nsource_version={}\nwrapper_sha256={digest}\nwrapper_path={}\nwine={wine}\n",
         source.display,
         source.dir.display(),
-        source.version
+        source.version,
+        wrapper.display()
     );
     let write = || -> std::io::Result<()> {
         write_new(&tmp.join("proton"), patched.as_bytes(), 0o755)?;
@@ -650,7 +651,34 @@ pub fn refresh_wrapper(tool: &Tool, dll: &[u8]) -> Result<bool, String> {
 /// updated): each copy's name and what happened. Nothing when the wrapper cannot be read.
 pub fn refresh_wrappers(root: &Path, wrapper: &Path) -> Vec<(String, Result<bool, String>)> {
     let Ok(dll) = std::fs::read(wrapper) else { return Vec::new() };
-    tools(root).into_iter().map(|t| (t.name.clone(), refresh_wrapper(&t, &dll))).collect()
+    // Before ownership was recorded, copies belonged to the normal per-user install.
+    // A private data home may update only copies that explicitly name its wrapper.
+    let normal_wrapper = Path::new(&crate::paths::home()).join(".local/share/neural-forge").join(WRAPPER);
+    let _held = lock_tools(&tools_dir(root));
+    tools(root)
+        .into_iter()
+        .map(|t| {
+            let result = std::fs::read_to_string(t.dir.join(MARKER)).map_err(|e| e.to_string()).and_then(|text| {
+                match text.lines().find_map(|line| line.strip_prefix("wrapper_path=")) {
+                    Some(owner) if Path::new(owner) == wrapper => refresh_wrapper(&t, &dll),
+                    Some(_) => Err("skipped: belongs to another install".into()),
+                    None if wrapper == normal_wrapper => {
+                        refresh_wrapper(&t, &dll)?;
+                        let marker_path = t.dir.join(MARKER);
+                        let mut marker = std::fs::read_to_string(&marker_path).map_err(|e| e.to_string())?;
+                        if !marker.ends_with('\n') {
+                            marker.push('\n');
+                        }
+                        marker.push_str(&format!("wrapper_path={}\n", wrapper.display()));
+                        write_new(&marker_path, marker.as_bytes(), 0o644).map_err(|e| format!("{}: {e}", marker_path.display()))?;
+                        Ok(true)
+                    }
+                    None => Err("skipped: no recorded owner; recreate this Proton copy from this install to adopt it".into()),
+                }
+            });
+            (t.name.clone(), result)
+        })
+        .collect()
 }
 
 /// Removes the copy named `name` (only one of Neural Forge's, and not while a game runs with it). Games set to it

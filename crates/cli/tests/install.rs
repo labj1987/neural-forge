@@ -49,6 +49,124 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+#[test]
+fn a_private_install_leaves_other_installs_proton_copies_alone() {
+    let dir = scratch("proton-owner");
+    let root = &dir.0;
+    let app = root.join("AppDir");
+    write_appdir(&app);
+    let wrapper = "lib/neural-forge/proton/_nvngx.dll";
+    let app_wrapper = app.join("usr").join(wrapper);
+    std::fs::create_dir_all(app_wrapper.parent().unwrap()).unwrap();
+    std::fs::write(&app_wrapper, "new wrapper").unwrap();
+    // HOME still finds Steam, while XDG_DATA_HOME names a different install.
+    // Both are private fixtures, including the stand-in for the normal data home.
+    let steam = root.join("home/.local/share/Steam");
+    std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+    std::fs::write(steam.join("steam.sh"), "").unwrap();
+    let current = root.join("data/neural-forge").join(wrapper);
+    let foreign = root.join("home/.local/share/neural-forge").join(wrapper);
+    let mut kept = Vec::new();
+    for (name, owner) in [("Proton-owned", Some(&current)), ("Proton-foreign", Some(&foreign)), ("Proton-unowned", None)] {
+        let tool = steam.join("compatibilitytools.d").join(name);
+        let dll = tool.join("files/lib/wine/x86_64-windows/_nvngx.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, "old wrapper").unwrap();
+        let marker = format!(
+            "source=/not-used\nsource_version=11\nwrapper_sha256=old\n{}",
+            owner.map(|p| format!("wrapper_path={}\n", p.display())).unwrap_or_default()
+        );
+        let marker_path = tool.join("neural-forge-proton.txt");
+        std::fs::write(&marker_path, &marker).unwrap();
+        if owner != Some(&current) {
+            kept.push((dll, marker_path, marker));
+        }
+    }
+    for _ in 0..2 {
+        let out = cli(root, "proton-owner", &["install", "--appdir", app.to_str().unwrap()]);
+        assert!(ok(&out), "{}", stderr(&out));
+        for (dll, marker, original) in &kept {
+            assert_eq!(read(dll), "old wrapper", "{}", dll.display());
+            assert_eq!(read(marker), *original, "{}", marker.display());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Proton-foreign: skipped") && stdout.contains("another install"), "{stdout}");
+        assert!(stdout.contains("Proton-unowned: skipped") && stdout.contains("no recorded owner"), "{stdout}");
+    }
+    assert_eq!(read(&steam.join("compatibilitytools.d/Proton-owned/files/lib/wine/x86_64-windows/_nvngx.dll")), "new wrapper");
+}
+
+#[test]
+fn the_normal_install_adopts_471_proton_copies_and_preserves_foreign_owners() {
+    // 4.7.1 markers have the source and digest but no wrapper_path ownership record.
+    for explicit_data_home in [false, true] {
+        let dir = scratch(if explicit_data_home { "upgrade-explicit" } else { "upgrade-default" });
+        let root = &dir.0;
+        let home = root.join("home");
+        let data = home.join(".local/share");
+        let app = root.join("AppDir");
+        write_appdir(&app);
+        let wrapper = "lib/neural-forge/proton/_nvngx.dll";
+        let app_wrapper = app.join("usr").join(wrapper);
+        std::fs::create_dir_all(app_wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&app_wrapper, "new wrapper").unwrap();
+        let steam = data.join("Steam");
+        std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+        std::fs::write(steam.join("steam.sh"), "").unwrap();
+        let owner = data.join("neural-forge").join(wrapper);
+        let foreign_owner = root.join("other/neural-forge").join(wrapper);
+        let mut copies = Vec::new();
+        for name in ["Proton-legacy", "Proton-already-current", "Proton-foreign"] {
+            let tool = steam.join("compatibilitytools.d").join(name);
+            let dll = tool.join("files/lib/wine/x86_64-windows/_nvngx.dll");
+            std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+            let bytes = if name == "Proton-already-current" { "new wrapper" } else { "old wrapper" };
+            std::fs::write(&dll, bytes).unwrap();
+            let digest = if bytes == "new wrapper" {
+                "959b06ecf899214a905f849305349ff9dc149f208bf1d4c795af93265830f8fa"
+            } else {
+                "92f5d47a38c6232e0aba4dcb5f6c268ff421d360a3be9ba7c371d8bc8776fc6f"
+            };
+            let mut marker = format!("source=/not-used\nsource_version=11\nwrapper_sha256={digest}\n");
+            if name == "Proton-foreign" {
+                marker.push_str(&format!("wrapper_path={}\n", foreign_owner.display()));
+            }
+            let marker_path = tool.join("neural-forge-proton.txt");
+            std::fs::write(&marker_path, &marker).unwrap();
+            copies.push((name, dll, marker_path, marker));
+        }
+        for _ in 0..2 {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_neural-forge-cli"));
+            command
+                .args(["install", "--appdir", app.to_str().unwrap()])
+                .env("HOME", &home)
+                .env_remove("XDG_DATA_HOME")
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("NEURAL_FORGE_UID", uid("upgrade"));
+            if explicit_data_home {
+                command.env("XDG_DATA_HOME", &data);
+            }
+            let out = command.output().unwrap();
+            assert!(ok(&out), "{}", stderr(&out));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Proton-foreign: skipped") && stdout.contains("another install"), "{stdout}");
+            for (name, dll, marker_path, original_marker) in &copies {
+                if *name == "Proton-foreign" {
+                    assert_eq!(read(dll), "old wrapper");
+                    assert_eq!(read(marker_path), *original_marker);
+                } else {
+                    assert_eq!(read(dll), "new wrapper");
+                    let marker = read(marker_path);
+                    assert!(marker.contains(&format!("wrapper_path={}\n", owner.display())), "{marker}");
+                    assert!(marker.contains("source_version=11\n"));
+                    assert_eq!(marker.matches("wrapper_path=").count(), 1);
+                }
+            }
+        }
+    }
+}
+
 /// The AppDir every test installs: what build-appimage.sh puts in it, in miniature.
 fn write_appdir(app: &Path) {
     let manifest = r#"{"layer": {"name": "VK_LAYER_neuralforge_neural"}}"#;

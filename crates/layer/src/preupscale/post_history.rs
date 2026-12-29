@@ -192,6 +192,13 @@ pub(crate) struct SlotHistory {
 }
 
 impl SlotHistory {
+    /// The resident frame's detector applied this cut in the preprocess shader.
+    /// Completion is handled by the worker before another request uses these seeds.
+    pub(crate) fn cut_on_gpu(&mut self) {
+        for pass in &mut self.passes {
+            pass.seed = 0;
+        }
+    }
     /// Every request with valid dimensions: its size and format (a change resets the next frame).
     pub(crate) fn note_request(&mut self, width: u32, height: u32, format: u32) {
         self.gap.note_format((width, height, format));

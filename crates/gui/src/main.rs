@@ -117,6 +117,7 @@ fn auto_install() -> Option<String> {
                     match done {
                         Ok(true) => eprintln!("neural-forge: {name} has the new NGX wrapper"),
                         Ok(false) => {}
+                        Err(e) if e.starts_with("skipped:") => eprintln!("neural-forge: {name}: {e}"),
                         Err(e) => eprintln!("neural-forge: {name}: the new NGX wrapper could not be put in: {e}"),
                     }
                 }

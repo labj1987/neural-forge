@@ -451,6 +451,20 @@ mod vk_utils;
 
 use bindings::vk_layer::{VkLayerDeviceCreateInfo, VkLayerFunction, VkLayerInstanceCreateInfo};
 pub use bindings::vk_layer::{VkLayerDeviceLink, VkLayerInstanceLink};
+
+/// Size of the loader's private create-info chain nodes, absent from vk.xml.
+/// Callers copying a device chain must retain these nodes and their payloads.
+pub fn loader_create_info_size(kind: vk::StructureType) -> Option<usize> {
+    match kind {
+        vk::StructureType::LOADER_INSTANCE_CREATE_INFO => {
+            Some(std::mem::size_of::<VkLayerInstanceCreateInfo>())
+        }
+        vk::StructureType::LOADER_DEVICE_CREATE_INFO => {
+            Some(std::mem::size_of::<VkLayerDeviceCreateInfo>())
+        }
+        _ => None,
+    }
+}
 pub use global_simple_intercept::Extension;
 use global_simple_intercept::{DeviceDispatchTable, Feature, InstanceDispatchTable, VulkanCommand};
 pub use layer_trait::{

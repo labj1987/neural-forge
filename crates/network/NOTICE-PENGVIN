@@ -1,0 +1,14 @@
+PengVIn kernel-import and setup code
+
+The NVX module/function ownership and setup-only kernel compiler integration
+are adapted from PengVIn commit 33463871a163d6d53eb818ddc096ff6c3dc62b2e:
+the Vulkan CUDA module owner and setup kernel compiler.
+PengVIn and its contributors retain their GPL-3.0-or-later licence; its complete
+licence text is retained in LICENSE-GPL. The numerical native graph, execution
+records and native/kernels.rs retain the separate OpenDLSS-NR MIT notice.
+
+Changed for Neural Forge: capability-selected NV/NVX ownership on borrowed
+layer devices, Neural Forge-owned cache paths, shared GUI/CLI setup and precise
+missing-feature diagnostics. No PengVIn installation or NVIDIA files are copied
+into the application tree. GPLv3 section 13 permits combination with the
+AGPLv3-covered application; the covered parts keep their original terms.

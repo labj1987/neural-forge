@@ -1115,7 +1115,8 @@ summary: 118.0 average, 106.7 minimum), post-upscaler compose off (0.8/s), no fe
 
 Steam launch, `NEURAL_FORGE_ENABLE=1 %command%`, Proton-GE Latest, the tool's own settings (DLSS,
 super resolution 60, full ray tracing Medium, Very High), driven by a virtual Xbox controller
-(`~/nf-spike/pad/nf-pad.py` on the test machine: the tool ignores a synthetic mouse).
+(the historical Python helper on the test machine; the current Rust replacement is
+`cargo xtask pad serve`: the tool ignores a synthetic mouse).
 
 - Why nothing was held before: DLSS's input kernel (`cuda_engine_input_kernel_rel_hdr_mvdiff_mvhi`)
   packs two 32-bit view handles per 8-byte parameter word (`0x3201c2301401c00`), so the layer

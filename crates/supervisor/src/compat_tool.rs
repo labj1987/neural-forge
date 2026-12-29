@@ -263,7 +263,7 @@ pub fn switch_on(root: &Path, libraries: &[PathBuf], appid: &str, wrapper: &Path
             _ => {
                 return Err("Neural Forge could not tell whether the game's installed build is for Windows: choose a Proton for it in Steam \
                             (Properties > Compatibility), then switch it on again"
-                    .into())
+                    .into());
             }
         }
     }

@@ -23,32 +23,32 @@ use std::mem::MaybeUninit;
 
 use ash::vk;
 
-mod generated;
+mod loader_abi;
 
 /// Bindings for the C `PFN_vkLayerCreateDevice` type defined in the `vk_layer.h` file.
-pub use generated::PFN_vkLayerCreateDevice;
+pub use loader_abi::PFN_vkLayerCreateDevice;
 /// Bindings for the C `PFN_vkLayerDestroyDevice` type defined in the `vk_layer.h` file.
-pub use generated::PFN_vkLayerDestroyDevice;
+pub use loader_abi::PFN_vkLayerDestroyDevice;
 /// Bindings for the C `PFN_vkSetInstanceLoaderData` type defined in the `vk_layer.h` file.
-pub use generated::PFN_vkSetInstanceLoaderData;
+pub use loader_abi::PFN_vkSetInstanceLoaderData;
 /// Sub type of structure for instance and device loader ext of CreateInfo. Bindings for the C
 /// `VkLayerDeviceCreateInfo` type defined in the `vk_layer.h` file.
 ///
 /// When `sType` is
 /// [`VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO`](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkStructureType.html)
 /// then [`VkLayerFunction`] indicates struct type pointed to by pNext.
-pub use generated::VkLayerDeviceCreateInfo;
+pub use loader_abi::VkLayerDeviceCreateInfo;
 /// A list node that contains the next entity's `vkGetInstanceProcAddr` and
 /// `vkGetDeviceProcAddr` used by a layer. One possible payload of [`VkLayerDeviceCreateInfo`]
-pub use generated::VkLayerDeviceLink;
+pub use loader_abi::VkLayerDeviceLink;
 /// Bindings for the C `VkLayerFunction` type defined in the `vk_layer.h` file.
 ///
 /// Used to distinguish the payload of the loader extension of CreateInfo:
 /// [`VkLayerDeviceCreateInfo`], [`VkLayerInstanceCreateInfo`].
-pub use generated::VkLayerFunction;
+pub use loader_abi::VkLayerFunction;
 /// A list node that contains the next entity's vkGetInstanceProcAddr used by a layer. One
 /// possible payload of [`VkLayerInstanceCreateInfo`].
-pub use generated::VkLayerInstanceLink;
+pub use loader_abi::VkLayerInstanceLink;
 
 type VkInstance = vk::Instance;
 type VkPhysicalDevice = vk::PhysicalDevice;

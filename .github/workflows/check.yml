@@ -88,16 +88,16 @@ jobs:
       # fontconfig, which one of its crates probes at build time; a software Vulkan ICD (lavapipe) so the
       # layer's real-device tests run (NEURAL_FORGE_REQUIRE_VULKAN makes that an assertion) and the GUI's
       # smoke test draws its window; vulkan-validationlayers (Ubuntu's Khronos validation layer) to run them
-      # under it; spirv-tools for `cargo xtask check-shaders`'s validation; zsync and desktop-file-utils for the
+      # under it; CMake, Ninja and Python for the pinned development validator; zsync and desktop-file-utils for the
       # AppImage; xvfb, xdotool and dbus-daemon for the GUI's smoke test.
       - name: Install build dependencies
         run: |
           # Nothing here comes from Microsoft's repository, and its outages fail the update (403, 4.7.1's first build).
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
-            libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers spirv-tools \
-            zsync desktop-file-utils patch libclang-dev gcc-mingw-w64-x86-64 \
+          sudo apt-get install -y pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libglib2.0-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers cmake ninja-build python3 g++ \
+            zsync desktop-file-utils gcc-mingw-w64-x86-64 \
             xvfb xdotool dbus-daemon
 
       # Only lavapipe, never whatever other ICD the runner image happens to carry.
@@ -111,20 +111,20 @@ jobs:
       # Cargo's downloads and the third-party crates' build output, so a run does not download and
       # compile the whole dependency graph again. Only what cannot go stale is kept. The key is the
       # exact lockfiles, manifests (profiles, features; the workspace's and the layer framework's),
-      # toolchain, runner image and the system packages the -sys crates' build scripts and the C/C++
-      # builds read, with no fallback to an older key: any change is a cold build, never a partial
+      # toolchain, runner image and the system packages used by native dependencies and the linker,
+      # with no fallback to an older key: any change is a cold build, never a partial
       # restore. And the checkout's own crates (the workspace's and the layer framework's) are
       # removed before the cache is saved (the last steps), so every run compiles and tests this
-      # checkout's code from scratch, its build scripts included (crates/native's reads tools/native).
+      # checkout's code from scratch, its Rust kernel generators and embedded shaders included.
       # A release builds everything from nothing and leaves the cache alone.
       - name: Cargo cache key
         if: ${{ !inputs.release }}
         id: cargo-key
         run: |
           sys="$( { echo "${ImageOS:-} ${ImageVersion:-}"; rustc -vV
-                    dpkg-query -W -f '${Package}=${Version}\n' gcc g++ binutils libc6-dev pkg-config \
-                      libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan1; } | sha256sum | cut -c1-16)"
-          echo "key=cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', 'third_party/vk-layer-for-rust/Cargo.lock', 'third_party/vk-layer-for-rust/Cargo.toml', 'third_party/vk-layer-for-rust/*/Cargo.toml', 'third_party/opendlss-nr/ptx/Cargo.toml') }}-$sys" >> "$GITHUB_OUTPUT"
+                    dpkg-query -W -f '${Package}=${Version}\n' gcc binutils libc6-dev pkg-config \
+                      libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libglib2.0-dev libvulkan1; } | sha256sum | cut -c1-16)"
+          echo "key=cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', 'third_party/vk-layer-for-rust/Cargo.lock', 'third_party/vk-layer-for-rust/Cargo.toml', 'third_party/vk-layer-for-rust/*/Cargo.toml') }}-$sys" >> "$GITHUB_OUTPUT"
 
       - name: Restore the Cargo cache
         if: ${{ !inputs.release }}
@@ -145,21 +145,36 @@ jobs:
           cargo xtask release-notes "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" > release-notes.md
           cat release-notes.md
 
-      # The pinned tools in tools/native, cached by their pins: glslang, Vulkan-Headers and volk that
-      # crates/native builds with (cargo xtask fetch-native-tools), cargo-deny (cargo xtask cargo-deny) and
-      # the layer framework's generator headers (cargo xtask vk-layer-codegen). The key covers the source of
-      # every task that fetches into the tree (the pins are in them), and each re-checks its tools' stamps (the archives'
-      # SHA-256) and fetches again on a mismatch. A release fetches everything fresh, as it builds
-      # everything from nothing.
+      # Pinned shader compiler and cargo-deny for development checks.
+      # Ordinary builds embed committed shaders and require no C++ toolchain.
       - name: Cache the pinned tools
         if: ${{ !inputs.release }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: tools/native
-          key: native-tools-${{ hashFiles('crates/xtask/src/fetch.rs', 'crates/xtask/src/fetch_native_tools.rs', 'crates/xtask/src/cargo_deny.rs', 'crates/xtask/src/vk_layer_codegen.rs') }}
+          path: |
+            tools/native/glslang
+            tools/native/cargo-deny
+          key: native-tools-${{ hashFiles('crates/xtask/src/fetch.rs', 'crates/xtask/src/fetch_shader_tools.rs', 'crates/xtask/src/spirv_tools.rs', 'crates/xtask/src/cargo_deny.rs', 'crates/xtask/src/vk_layer_codegen.rs') }}
 
-      - name: Fetch the native backend's tools
-        run: cargo xtask fetch-native-tools
+      # Ubuntu 24.04's packaged validator predates Float8EXT. Cache only the built validator,
+      # keyed on its tag and complete build recipe (including the matching header hash).
+      - name: SPIRV-Tools source tag
+        id: spirv-tools
+        run: |
+          tag="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";$/\1/p' crates/xtask/src/spirv_tools.rs)"
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the pinned SPIR-V validator
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tools/native/spirv-tools
+          key: spirv-val-ubuntu-24.04-${{ steps.spirv-tools.outputs.tag }}-${{ hashFiles('crates/xtask/src/spirv_tools.rs') }}
+
+      - name: Fetch the shader development tools
+        run: |
+          cargo xtask fetch-shader-tools
+          cargo xtask fetch-spirv-tools
 
       - name: cargo test
         run: |
@@ -238,13 +253,15 @@ jobs:
             && cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings)
           cargo xtask build-ngx-wrapper
 
-      # The framework's generated sources are what its generator gives from the pinned headers.
+      # The framework's generated sources match its generator over the committed Vulkan XML registry.
       - name: Layer framework's generated code matches its generator
         run: cargo xtask vk-layer-codegen --check
 
       - name: Task self-tests
         run: |
+          cargo xtask pad --self-test
           cargo xtask release-notes --self-test
+          cargo xtask gen-device-chain --self-test
           cargo xtask bench-iq --self-test
           cargo xtask bench-report --self-test
           cargo xtask agreement --self-test
@@ -261,7 +278,10 @@ jobs:
           cargo xtask smoke-gui --self-test
 
       - name: Shader sources match committed SPIR-V
-        run: cargo xtask check-shaders
+        run: |
+          cargo xtask check-shaders
+          cargo xtask check-amd-shaders
+          cargo xtask check-amd-shaders --self-test
 
       - name: AppStream releases match the changelog
         run: cargo xtask sync-appdata-releases --check

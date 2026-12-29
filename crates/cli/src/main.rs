@@ -277,6 +277,7 @@ fn cmd_install(appdir: &str) -> ExitCode {
                     match done {
                         Ok(true) => println!("{name}: has the new NGX wrapper"),
                         Ok(false) => {}
+                        Err(e) if e.starts_with("skipped:") => println!("{name}: {e}"),
                         Err(e) => {
                             failed = true;
                             eprintln!("{name}: the new NGX wrapper could not be put in: {e}");
@@ -362,12 +363,19 @@ fn cmd_extract_model(source: &str, network: Option<Network>) -> ExitCode {
     use neural_forge_supervisor::model;
     let root = model::model_dir();
     let (source, root) = (std::path::Path::new(source), std::path::Path::new(&root));
-    let result = match network {
-        Some(network) => model::extract(source, root, network).map(|done| model::ExtractedAll { networks: vec![done], refused: Vec::new() }),
-        None => model::extract_all(source, root),
-    };
+    let result = model::extract_and_prepare(source, root, network);
     match result {
-        Ok(all) => {
+        Ok(setup) => {
+            match setup.nvk {
+                Ok(Some(path)) => println!("Prepared NVX kernels at {}", path.display()),
+                Ok(None) => {}
+                Err(why) => eprintln!("NVX kernels not prepared: {why}"),
+            }
+            match setup.amd {
+                Ok(prepared) => println!("Prepared {} AMD model packs from the same DLL.", prepared.len()),
+                Err(why) => eprintln!("AMD models not prepared: {why}"),
+            }
+            let all = setup.extracted;
             for done in &all.networks {
                 println!("extracted the {} of build {} ({} tensors, {} bytes) to {}", done.network, done.build, done.tensors, done.bytes, done.dir.display());
                 if !done.verified {

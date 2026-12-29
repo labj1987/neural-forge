@@ -326,7 +326,9 @@ impl Shared {
         if !self.lost.swap(true, Ordering::AcqRel) {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
-                crate::log!("[offload] the presents take their waits back ({why}): the frame waiting goes out as it is, and the relay has the frames again once the answers come every frame");
+                crate::log!(
+                    "[offload] the presents take their waits back ({why}): the frame waiting goes out as it is, and the relay has the frames again once the answers come every frame"
+                );
                 crate::logging::flush();
             }
         }

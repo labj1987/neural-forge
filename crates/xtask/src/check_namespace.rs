@@ -23,21 +23,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `glob('*.[ch]*')`: a name with a dot followed by c or h (a dotfile counts).
-fn c_sources(dir: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|e| e.flatten().map(|e| e.path()).collect::<Vec<PathBuf>>())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p: &PathBuf| {
-            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            n.as_bytes().windows(2).any(|w| w[0] == b'.' && (w[1] == b'c' || w[1] == b'h'))
-        })
-        .collect();
-    found.sort();
-    found
-}
-
 pub fn failures(root: &Path) -> Vec<String> {
     let mut failures = Vec::new();
     let mut check = |ok: bool, message: String| {
@@ -116,17 +101,6 @@ pub fn failures(root: &Path) -> Vec<String> {
             let env = old_env.find(&code).map(|m| m.as_str().to_string());
             check(env.is_none(), format!("{rel}: reads an old or upstream environment variable ({})", env.unwrap_or_default()));
             check(!code.contains(concat!("NEURAL", "FORGE.Color")), format!("{rel}: the old {}.Color name", concat!("NEURAL", "FORGE")));
-        }
-    }
-    // The network's C++ runs inside the layer: it reads NEURAL_FORGE_ variables only, never upstream's DLSS5VK_ ones
-    // (set for DLSS5VKLayer, they would change this layer's network).
-    let getenv = Regex::new(r#"getenv\(\s*"(\w+)"|envFlag\(\s*"(\w+)""#).unwrap();
-    for path in c_sources(&root.join("third_party/opendlss-nr/src")).into_iter().chain(c_sources(&root.join("crates/native/cpp"))) {
-        let code = crate::py::universal_newlines(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
-        for c in getenv.captures_iter(&code) {
-            let name = format!("{}{}", c.get(1).map_or("", |m| m.as_str()), c.get(2).map_or("", |m| m.as_str()));
-            let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-            check(name.starts_with("NEURAL_FORGE_"), format!("{rel}: reads {name} (only NEURAL_FORGE_ variables)"));
         }
     }
     check(text("README.md").starts_with("# Neural Forge\n"), "README.md does not start with the '# Neural Forge' heading".into());

@@ -39,6 +39,7 @@ mod preupscale;
 mod probe_ngx;
 mod probe_seq;
 mod proton_notice;
+mod resident_frame;
 mod series;
 mod shared_queue;
 mod sharpen;
@@ -317,10 +318,10 @@ pub(crate) fn note_fence_wait(device: vk::Device, result: ash::prelude::VkResult
     note_vk(device, result)
 }
 
-/// Why this process's device cannot run the network (`neural_forge_native::device_extend`'s refusal),
-/// once one was refused: the Status tab's line (`layer_reason`, published when the channel opens,
-/// `shm::ShmClient::open`) and the state log's. Set at device creation, never per frame.
-static NATIVE_UNAVAILABLE: Mutex<Option<String>> = Mutex::new(None);
+/// Admission refusals by physical device. Each logical device snapshots its own
+/// result into its SHM client; probing another card cannot change its status.
+static NATIVE_UNAVAILABLE: std::sync::LazyLock<Mutex<std::collections::HashMap<vk::PhysicalDevice, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Default::default()));
 
 /// `device cannot run the network: <first missing>` from `device_extend`'s message ("the device lacks
 /// X", or an exception's text).
@@ -329,19 +330,19 @@ fn cannot_run_line(why: &str) -> String {
     format!("{}{first}", neural_forge_protocol::state_log::CANNOT_RUN_PREFIX)
 }
 
-fn note_native_unavailable(why: &str) {
+fn note_native_unavailable(physical: vk::PhysicalDevice, why: &str) {
     let line = cannot_run_line(why);
     let mut said = NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // A launcher can create several devices on the same GPU: one line per different reason.
-    if said.as_deref() != Some(line.as_str()) {
+    if said.get(&physical).map(String::as_str) != Some(line.as_str()) {
         crate::event!(neural_forge_protocol::state_log::NATIVE_UNAVAILABLE, "{line}");
-        *said = Some(line);
+        said.insert(physical, line);
     }
 }
 
-/// The status line for a device that cannot run the network, if this process created one.
-pub(crate) fn native_unavailable() -> Option<String> {
-    NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+/// The refusal for this physical device only; successful logical admission overrides it.
+pub(crate) fn native_unavailable(physical: vk::PhysicalDevice) -> Option<String> {
+    NATIVE_UNAVAILABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&physical).cloned()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -635,13 +636,18 @@ struct ExtraQueues<'a> {
     _priorities: Vec<f32>,
 }
 
+#[cfg(test)]
 fn extra_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], n: u32) -> Option<ExtraQueues<'a>> {
+    extra_queues_in(families, infos, n, false)
+}
+
+fn extra_queues_in<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], n: u32, graphics: bool) -> Option<ExtraQueues<'a>> {
     let app_family = infos
         .iter()
         .find(|q| families.get(q.queue_family_index as usize).is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)))?
         .queue_family_index;
     for (family, props) in families.iter().enumerate() {
-        if !props.queue_flags.contains(vk::QueueFlags::COMPUTE) || props.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+        if !props.queue_flags.contains(vk::QueueFlags::COMPUTE) || (!graphics && props.queue_flags.contains(vk::QueueFlags::GRAPHICS)) {
             continue;
         }
         let family = family as u32;
@@ -700,6 +706,50 @@ fn shared_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Device
         shared: Some(shared_queue::SharedQueue::new(family, index)),
         infos: infos.to_vec(),
         _priorities: Vec::new(),
+    })
+}
+
+/// NVX and AMD may expose only a combined family. CUDA retains its dedicated-family
+/// policy; these backends can use spare combined queues, or the existing
+/// externally synchronized shared queue when the application requested them all.
+fn network_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>], allow_combined: bool) -> Option<ExtraQueues<'a>> {
+    let spare = |graphics| {
+        extra_queues_in(families, infos, 2, graphics).or_else(|| {
+            let mut queues = extra_queues_in(families, infos, 1, graphics)?;
+            queues.post_index = queues.index;
+            Some(queues)
+        })
+    };
+    spare(false).or_else(|| allow_combined.then(|| spare(true)).flatten()).or_else(|| shared_queues(families, infos)).or_else(|| {
+        if !allow_combined {
+            return None;
+        }
+        {
+            if !shared_queue::allowed() {
+                return None;
+            }
+            let app_family = infos
+                .iter()
+                .find(|q| {
+                    q.flags.is_empty()
+                        && q.queue_count > 0
+                        && families
+                            .get(q.queue_family_index as usize)
+                            .is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                })?
+                .queue_family_index;
+            let q = infos.iter().find(|q| q.queue_family_index == app_family)?;
+            let index = q.queue_count - 1;
+            Some(ExtraQueues {
+                app_family,
+                family: app_family,
+                index,
+                post_index: index,
+                shared: Some(shared_queue::SharedQueue::new(app_family, index)),
+                infos: infos.to_vec(),
+                _priorities: Vec::new(),
+            })
+        }
     })
 }
 
@@ -885,17 +935,18 @@ impl InstanceHooks for NeuralForgeInstanceHooks {
             return LayerResult::Unhandled;
         };
         // `swapchainMaintenance1`, for the layer's present fences (`swapchain_maintenance`): on an NVIDIA
-        // device (the only one the layer presents through) that offers it, added when the application
+        // or RDNA 4 device that offers it, added when the application
         // did not enable it, under everything else the hook adds; a request refused with it is made
         // again without.
         let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
         // SAFETY: `physical_device` belongs to this instance; the request is the framework's, valid
         // for this call.
         let plan = unsafe {
-            let nvidia = instance.instance.get_physical_device_properties(physical_device).vendor_id == 0x10DE;
+            let properties = instance.instance.get_physical_device_properties(physical_device);
+            let presents = properties.vendor_id == 0x10de || (properties.vendor_id == 0x1002 && (0x7550..=0x75ff).contains(&properties.device_id));
             let requested = swapchain_maintenance::extension_names(create_info.pp_enabled_extension_names, create_info.enabled_extension_count);
             let app_feature = swapchain_maintenance::app_feature(create_info);
-            if !nvidia {
+            if !presents {
                 None
             } else {
                 let list = instance.instance.enumerate_device_extension_properties(physical_device).unwrap_or_default();
@@ -945,13 +996,17 @@ impl InstanceHooks for NeuralForgeInstanceHooks {
                 if created(&result) {
                     // SAFETY: written by the successful call.
                     swapchain_maintenance::note_enabled(unsafe { p_device.assume_init() });
-                    log!("[present] the application enables swapchainMaintenance1: present semaphores of destroyed swapchains are freed once their present's fence signals");
+                    log!(
+                        "[present] the application enables swapchainMaintenance1: present semaphores of destroyed swapchains are freed once their present's fence signals"
+                    );
                 }
                 result
             }
             plan => {
                 if let Some(swapchain_maintenance::Plan::AsIs(Err(why))) = plan {
-                    log!("[present] no swapchainMaintenance1 on the device ({why}): present semaphores of destroyed swapchains are kept until the device is destroyed");
+                    log!(
+                        "[present] no swapchainMaintenance1 on the device ({why}): present semaphores of destroyed swapchains are kept until the device is destroyed"
+                    );
                 }
                 Self::create_device_with(&instance, physical_device, create_info, layer_device_link, link, allocator, p_device, false)
             }
@@ -1025,6 +1080,8 @@ impl NeuralForgeInstanceHooks {
         // untouched in native mode, and the log says why).
         #[cfg(target_arch = "x86_64")]
         let native = nvidia && preupscale::active();
+        #[cfg(target_arch = "x86_64")]
+        let amd = !nvidia && preupscale::active() && unsafe { instance.instance.get_physical_device_properties(physical_device) }.vendor_id == 0x1002;
         // With `NEURAL_FORGE_PREUPSCALE=off` the network is never loaded (no model server either), so
         // every frame goes out as the game made it. Said once, under `[native]`: the off mode logs no
         // `[preupscale]` line (smoke test).
@@ -1045,10 +1102,63 @@ impl NeuralForgeInstanceHooks {
         let no_offload: std::cell::RefCell<String> = std::cell::RefCell::new("the game's GPU is not NVIDIA, or the network is off".into());
         let create = |info: &vk::DeviceCreateInfo, p_device: &mut std::mem::MaybeUninit<vk::Device>| -> vk::Result {
             #[cfg(target_arch = "x86_64")]
+            if amd {
+                let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
+                let entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
+                if let Some(ExtraQueues { app_family: frame_family, family, index, post_index, shared, infos: queues, .. }) =
+                    network_queues(&families, app_queues, true)
+                {
+                    let mut with = *info;
+                    with.queue_create_info_count = queues.len() as u32;
+                    with.p_queue_create_infos = queues.as_ptr();
+                    match unsafe { neural_forge_amd_network::device_contract::extend(&entry, &instance.instance, physical_device, &with) } {
+                        Ok(request) => {
+                            let result = next_create_device(&request.extension.info, p_device);
+                            if result == vk::Result::SUCCESS {
+                                let device = unsafe { p_device.assume_init() };
+                                let setup = preupscale::native::Setup {
+                                    gipa,
+                                    instance: instance.instance.handle(),
+                                    physical: physical_device,
+                                    frame_family,
+                                    family,
+                                    index,
+                                    post_index,
+                                    properties2: instance.properties2,
+                                    flow: None,
+                                    shared,
+                                    bda_ext: false,
+                                    amd: true,
+                                };
+                                NATIVE_DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().insert(device, setup);
+                                log!("[native] AMD: finished frame only. Inside the upscaler: NVIDIA only; RADV device admitted");
+                                return result;
+                            }
+                            log!("[native] AMD device additions refused: {result:?}; network unavailable");
+                        }
+                        Err(why) => {
+                            log!("[native] AMD device cannot run the network: {why}");
+                            note_native_unavailable(physical_device, &why);
+                        }
+                    }
+                } else {
+                    note_native_unavailable(physical_device, "AMD finished frames require a compute queue to reserve or share (queue sharing may be disabled)");
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
             if native {
                 let gipa = layer_device_link.pfnNextGetInstanceProcAddr;
                 // Two more: the network's loading, and the after-the-upscaler path's frames.
-                match extra_queues(&families, app_queues, 2).or_else(|| shared_queues(&families, app_queues)) {
+                // SAFETY: the next loader and physical device belong to this live instance.
+                let launch = unsafe { neural_forge_native::device_launch(gipa, instance.instance.handle(), instance.api_version, physical_device) };
+                let queues = launch.as_ref().ok().and_then(|kind| network_queues(&families, app_queues, *kind == neural_forge_native::LaunchKind::Binary));
+                match queues {
+                    None if launch.is_err() => {
+                        let why = launch.unwrap_err();
+                        *no_offload.borrow_mut() = why.clone();
+                        note_native_unavailable(physical_device, &why);
+                        log!("[native] the device cannot run the network: {why}; native backend off on this device");
+                    }
                     None => {
                         *no_offload.borrow_mut() = "the game's device has no compute queue to spare for the network".into();
                         log!(
@@ -1058,7 +1168,9 @@ impl NeuralForgeInstanceHooks {
                     }
                     Some(ExtraQueues { app_family: frame_family, family, index, post_index, shared, infos: queues, .. }) => {
                         if shared.is_some() {
-                            log!("[native] no compute queue to spare: the network shares the application's queue {index} of family {family}, every submit to it locked (NEURAL_FORGE_SHARE_QUEUE=off turns it off)");
+                            log!(
+                                "[native] no compute queue to spare: the network shares the application's queue {index} of family {family}, every submit to it locked (NEURAL_FORGE_SHARE_QUEUE=off turns it off)"
+                            );
                         }
                         let mut with = *info;
                         with.queue_create_info_count = queues.len() as u32;
@@ -1094,7 +1206,7 @@ impl NeuralForgeInstanceHooks {
                             Err(why) => {
                                 *no_offload.borrow_mut() = format!("the game's device cannot run the network ({why})");
                                 log!("[native] the device cannot run the network: {why}; native backend off on this device");
-                                note_native_unavailable(&why);
+                                note_native_unavailable(physical_device, &why);
                             }
                             Ok(extension) => {
                                 // NEURAL_FORGE_POST_MOTION=flow: the optical flow's extension, feature and queue on
@@ -1142,6 +1254,7 @@ impl NeuralForgeInstanceHooks {
                                         flow,
                                         shared,
                                         bda_ext: requests_extension(info, c"VK_EXT_buffer_device_address"),
+                                        amd: false,
                                     };
                                     NATIVE_DEVICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().insert(device, setup);
                                     composition::pace::note_semaphore_fd(device, gpu_wait);
@@ -1646,9 +1759,13 @@ mod device_lost_tests {
     fn the_cannot_run_line_names_the_first_missing_requirement() {
         assert_eq!(cannot_run_line("the device lacks VK_EXT_shader_float8"), "device cannot run the network: VK_EXT_shader_float8");
         assert_eq!(cannot_run_line("Vulkan 1.3 (the device reports 1.2)"), "device cannot run the network: Vulkan 1.3 (the device reports 1.2)");
-        note_native_unavailable("the device lacks shaderInt64");
-        assert_eq!(native_unavailable().as_deref(), Some("device cannot run the network: shaderInt64"));
-        *NATIVE_UNAVAILABLE.lock().unwrap() = None;
+        use ash::vk::Handle;
+        let unsupported = vk::PhysicalDevice::from_raw(0x1002);
+        let supported = vk::PhysicalDevice::from_raw(0x10de);
+        note_native_unavailable(unsupported, "the device lacks shaderInt64");
+        assert_eq!(native_unavailable(unsupported).as_deref(), Some("device cannot run the network: shaderInt64"));
+        assert!(native_unavailable(supported).is_none());
+        NATIVE_UNAVAILABLE.lock().unwrap().remove(&unsupported);
     }
 }
 
@@ -1902,8 +2019,32 @@ mod extra_queue_tests {
         vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
     const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
 
-    /// The first compute-only family is full (the application asks for all its queues): the next one with room
-    /// is taken, not none.
+    /// Binary import and AMD can reserve or share combined queues, including a single
+    /// presenting queue. The CUDA backend keeps its dedicated-compute policy.
+    #[test]
+    fn compute_backends_can_use_a_combined_family_without_changing_cuda_policy() {
+        let priorities = [1.0];
+        let app = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&priorities)];
+        let families = [family(GRAPHICS, 3)];
+        assert!(network_queues(&families, &app, false).is_none());
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (0, 1, 2));
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 2), family(COMPUTE, 1)];
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (1, 0, 0), "an unrequested single compute queue beats sharing");
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 2)];
+        let own = network_queues(&families, &app, true).unwrap();
+        assert_eq!((own.family, own.index, own.post_index), (0, 1, 1), "one spare combined queue also beats sharing");
+        assert!(own.shared.is_none());
+        let families = [family(GRAPHICS, 1)];
+        let shared = network_queues(&families, &app, true).unwrap();
+        assert_eq!((shared.family, shared.index, shared.post_index), (0, 0, 0));
+        assert!(shared.shared.is_some());
+        assert_eq!(shared.infos[0].queue_count, 1);
+    }
+
     #[test]
     fn a_full_compute_family_is_passed_over_for_one_with_room() {
         let families = [family(GRAPHICS, 16), family(COMPUTE, 2), family(vk::QueueFlags::TRANSFER, 2), family(COMPUTE, 8)];
