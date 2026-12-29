@@ -11,6 +11,16 @@ launch records and frame arithmetic are reused. The Vulkan ownership border is
 adapted for the game's borrowed device, next-loader function tables, loader
 callbacks, shared queues and bounded waits. NVIDIA's driver imports PTX through
 `VK_NV_cuda_kernel_launch`; the reference uses setup-compiled NVX modules on NVK.
+`device_contract.rs` transfers Neural Forge's C++ device negotiation, including
+read-only input chains, promoted features and EXT buffer device addresses. The
+chain-size table uses ash 0.38.0's registered types, with opaque copy sizes from
+the pinned Khronos headers for newer nodes, preserving the C++ coverage without
+a second binding. Truly unknown nodes retain the read-only-tail rule. The two required feature structures absent
+from ash are defined in `features.rs` from the pinned Khronos headers and have a
+one-time header ABI test. Loader-private node sizes come from the existing layer
+framework. `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs`
+regenerates the committed size table. This migration task also probes the pinned
+headers with the system C compiler; normal builds need neither compiler nor headers.
 The frame shaders are preserved as source and committed SPIR-V, checked by
 `cargo xtask check-shaders`. Normal crate builds generate PTX in Rust and need no
 C++ or GLSL compiler.

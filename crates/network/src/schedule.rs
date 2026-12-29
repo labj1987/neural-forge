@@ -46,6 +46,7 @@ impl Schedule {
         );
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)] // Preserve the accepted block variants and their explicit geometry.
     fn block32(
         &mut self,
         size: [u32; 2],

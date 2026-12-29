@@ -3852,6 +3852,7 @@ version = "4.7.1"
 dependencies = [
  "ash",
  "cc",
+ "neural-forge-network",
  "neural-forge-protocol",
  "neural-forge-ptx",
  "serde_json",
@@ -3871,6 +3872,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tracing",
+ "vulkan-layer",
 ]
 
 [[package]]

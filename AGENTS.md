@@ -48,6 +48,14 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `neural-forge-ptx` crate in `crates/ptx`, a build-dependency of `crates/native`; `kernels()` lists
   every kernel the backend embeds): after a kernel change, diff the generated PTX against the previous code's
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
+- The Rust device negotiation is in `crates/network/src/device_contract.rs`.
+  Keep ash as the single Vulkan binding. `features.rs` defines the two required
+  newer feature structures from the pinned Khronos headers; its ignored
+  `layout_matches_khronos_headers` test is the one-time migration ABI check.
+  `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs` regenerates
+  the committed size table, with a one-time C layout probe against the pinned
+  headers for nodes newer than ash. Normal Rust builds use the committed table
+  without those tools. Reuse the layer framework's loader node layouts.
 - The layer framework (`vulkan-layer`, Google's vk-layer-for-rust, Apache-2.0) is this project's own too, in
   `third_party/vk-layer-for-rust`: its own workspace, excluded from the root one. Edit it there directly and
   mark each file changed for the first time with a "Modified for Neural Forge" note (Apache-2.0 asks for one);

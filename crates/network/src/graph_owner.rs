@@ -154,11 +154,20 @@ impl Graph {
     /// As new; weights belong to ctx's exact logical device and must not be in
     /// use while the new graphs warm up. All sizes execute one after another.
     pub unsafe fn new_sizes(ctx: &Arc<Context>, weights: Arc<Weights>, extents: &[[u32; 2]]) -> Result<Self, String> {
+        unsafe { Self::new_sizes_with_shared_activations(ctx, weights, extents, true) }
+    }
+
+    /// The original backend's shared/individual activation allocation modes.
+    ///
+    /// # Safety
+    /// As new_sizes. Individual allocations do not permit overlapping runs:
+    /// the split-K scratch and counters are still shared.
+    pub unsafe fn new_sizes_with_shared_activations(ctx: &Arc<Context>, weights: Arc<Weights>, extents: &[[u32; 2]], shared: bool) -> Result<Self, String> {
         if !Arc::ptr_eq(ctx, &weights.ctx) {
             return Err("weights belong to another network device".into());
         }
         let build = super::build_plan::Plan::new(extents, weights.blocks, ctx.sm_count, |bytes| ctx.requirements(bytes, USAGE))?;
-        let arena = ctx.arena(build.arena.bytes, build.arena.memory_types, USAGE, &build.placements()?)?;
+        let arena = if shared { ctx.arena(build.arena.bytes, build.arena.memory_types, USAGE, &build.placements()?)? } else { ctx.arena(0, 0, USAGE, &[])? };
         let model_addresses = weights.model.iter().map(|(key, buffer)| (key.clone(), buffer.address)).collect();
         let dummy = local(ctx, 256)?;
         let counters = local(ctx, 96 * 6144)?;
@@ -172,7 +181,7 @@ impl Graph {
             let mut owned = HashMap::new();
             let mut addresses = HashMap::new();
             for (id, tensor) in slot.activations.tensors.iter().enumerate() {
-                if id == slot.activations.input.0 || id == slot.activations.head.0 || tensor.lifetime.is_none() {
+                if !shared || id == slot.activations.input.0 || id == slot.activations.head.0 || tensor.lifetime.is_none() {
                     let bytes = if tensor.lifetime.is_none() { 16 } else { tensor.bytes() };
                     let buffer = local(ctx, bytes)?;
                     addresses.insert(id, buffer.address);
@@ -219,6 +228,18 @@ impl Graph {
         }
         let frame = slots[0].frame;
         let mut graph = Self { slots, ctx: ctx.clone(), weights, arena, scratch, counters, error, dummy, arena_plan: build.arena, frame };
+        if !shared {
+            // SAFETY: these fresh individual allocations are not published.
+            // Initialize padding exactly as the shared arena's clear does.
+            unsafe {
+                ctx.submit(|cmd| {
+                    for buffer in graph.slots.iter().flat_map(|slot| slot.owned.values()) {
+                        ctx.device.cmd_fill_buffer(cmd, buffer.raw, 0, vk::WHOLE_SIZE, 0);
+                    }
+                    Ok(())
+                })
+            }?;
+        }
         // Warm-ups finish before recordings become visible. Every size starts
         // from zero features, and every recording resets its shared counters.
         for slot in 0..graph.slots.len() {

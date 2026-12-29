@@ -11,4 +11,9 @@ Its original NOTICE is retained beside each. Its authors retain their credit
 and rights. Neural Forge's model preparation and frame adaptation remain AGPL.
 See ATTRIBUTION.md for the other incorporated works and their licence notices.
 
+The Rust network's two newer Vulkan feature structures follow Khronos
+Vulkan-Headers vulkan-sdk-1.4.370.0 under its MIT option (Copyright 2015-2026
+The Khronos Group Inc.). Their notice is in crates/network/NOTICE; the MIT
+permission and warranty terms are in crates/network/LICENSE-MIT.
+
 No NVIDIA software or model weights are included.

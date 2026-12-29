@@ -262,7 +262,7 @@ mod tests {
         let source: Vec<_> = (0..512).flat_map(|i| (i as u16 ^ 0x7c00).to_le_bytes()).collect();
         let output = transform(&source, &["f16", "0", "32x4"]).unwrap();
         assert_eq!(output.len(), 32 * 16 * 2);
-        for row in output.chunks_exact(32) {
+        for row in output.as_chunks::<32>().0 {
             assert_eq!(&row[8..], &[0; 24]);
         }
         assert_eq!(&output[..2], &source[..2]);

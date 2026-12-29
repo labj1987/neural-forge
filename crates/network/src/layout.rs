@@ -154,6 +154,7 @@ impl Weights {
     fn tensor(block: u32, layer: u32) -> String {
         format!("block{block}.layer{layer}.layer")
     }
+    #[allow(clippy::too_many_arguments)] // Keep the accepted weight-layout ABI's explicit operands.
     fn fp8(&mut self, block: u32, layer: u32, offset: u32, k: u32, n: u32, batch: u32, tile: bool, permute: bool) {
         let key = fp8_key(block, layer, offset, k, n, batch, tile, permute);
         self.0.insert(key, (k * n) as usize);

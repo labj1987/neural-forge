@@ -593,15 +593,15 @@ impl GemmCall {
     pub fn launches(&self, sm_count: u32) -> Result<Vec<Launch>, String> {
         let a = self;
         if a.k == 0
-            || a.k % 32 != 0
+            || !a.k.is_multiple_of(32)
             || a.n == 0
             || a.rows == 0
-            || a.input_stride % 16 != 0
-            || a.input_column_base % 16 != 0
+            || !a.input_stride.is_multiple_of(16)
+            || !a.input_column_base.is_multiple_of(16)
             || a.input_column_base + a.k > a.input_stride
             || a.output_column_offset + a.n > a.output_stride
             || a.weight_column_offset + a.n > a.weight_columns
-            || (a.partition != 0 && (a.partition % 32 != 0 || a.k % a.partition != 0))
+            || (a.partition != 0 && (!a.partition.is_multiple_of(32) || !a.k.is_multiple_of(a.partition)))
         {
             return Err("invalid shipped GEMM shape".into());
         }
@@ -613,7 +613,7 @@ impl GemmCall {
         let out = if a.quantize { a.output } else { a.dual_output.unwrap_or(a.input) };
         let out16 = if a.quantize { a.input } else { a.output };
         let splits = if a.partition != 0 && a.k > a.partition { a.k / a.partition } else { 1 };
-        if a.n % 128 == 0 && a.k / 32 >= 3 {
+        if a.n.is_multiple_of(128) && a.k / 32 >= 3 {
             let bm = if a.rows <= 192 { 192 } else { 96 };
             let entry = format!("gemmv_e4m3_K{}_f{flags}_s{splits}{}", a.k, if bm == 192 { "" } else { "_m96" });
             if available(&entry) && a.rows.div_ceil(bm) <= 65535 {
@@ -642,7 +642,7 @@ impl GemmCall {
                 return Ok(vec![Launch::new(&entry, arguments, sm_count)?]);
             }
         }
-        if a.partition != 0 && a.n % 64 == 0 && a.rows.div_ceil(192) <= 65535 {
+        if a.partition != 0 && a.n.is_multiple_of(64) && a.rows.div_ceil(192) <= 65535 {
             let split_stride = a.rows.next_multiple_of(64) * a.n;
             let splits = if u64::from(splits) * u64::from(split_stride) * 2 <= 16 << 20 { splits } else { 1 };
             let tall_flags = u32::from(a.residual.is_some()) | if splits == 1 { out_flags } else { 0 };
@@ -684,7 +684,7 @@ impl GemmCall {
             }
         }
         let narrow = a.n == 32 && a.k == 64 && !a.quantize && a.dual_output.is_none() && a.residual.is_none() && !a.silu;
-        if a.partition == 0 && (a.n % 64 == 0 || narrow) && a.rows.div_ceil(64) <= 65535 {
+        if a.partition == 0 && (a.n.is_multiple_of(64) || narrow) && a.rows.div_ceil(64) <= 65535 {
             let entry = format!("gemm2_e4m3_K{}_f{flags}{}", a.k, if narrow { "_n32" } else { "" });
             let arguments = Arguments::Gemm(Gemm {
                 p_a: a.input,

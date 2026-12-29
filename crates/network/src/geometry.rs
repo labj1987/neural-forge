@@ -10,7 +10,7 @@ fn field_alignment(mut size: u32) -> u32 {
     for level in 0..6 {
         let half = size.div_ceil(2).next_multiple_of(4);
         reductions += u32::from(half < size);
-        reductions += u32::from(level == 0 && half % 8 != 0);
+        reductions += u32::from(level == 0 && !half.is_multiple_of(8));
         size = half;
     }
     1 << reductions
@@ -23,7 +23,7 @@ impl Geometry {
         let aw = field_alignment(width);
         let ah = field_alignment(height);
         let mut full = [width.next_multiple_of(aw).max(320), height.next_multiple_of(ah).max(320)];
-        if full[0] % (4 * aw) == 0 && full[1] % (4 * ah) == 0 {
+        if full[0].is_multiple_of(4 * aw) && full[1].is_multiple_of(4 * ah) {
             full[0] += aw;
         }
         let mut size = full;

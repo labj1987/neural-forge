@@ -119,9 +119,9 @@ impl Passes {
             let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(owner.pool).set_layouts(&layouts)) }
                 .map_err(|e| e.to_string())?;
             pass.sets = sets.try_into().map_err(|_| "frame descriptor count")?;
-            for parity in 0..2 {
+            for (parity, &set) in pass.sets.iter().enumerate() {
                 for (binding, descriptor) in id.bindings(parity != 0).into_iter().enumerate() {
-                    let mut write = vk::WriteDescriptorSet::default().dst_set(pass.sets[parity]).dst_binding(binding as u32).descriptor_type(descriptor.kind());
+                    let mut write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding as u32).descriptor_type(descriptor.kind());
                     let mut image = [vk::DescriptorImageInfo::default()];
                     let mut buffer = [vk::DescriptorBufferInfo::default()];
                     match descriptor {

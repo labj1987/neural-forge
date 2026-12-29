@@ -134,3 +134,8 @@ this project's own code: upstream is no longer tracked.
    Regenerating needs no Python.
    The registry logic follows Khronos `reg.py` 1.3.281 and was checked identical up to vk.xml 1.4.321; a header bump past
    that may need `registry.rs` updated (1.4.335 and 1.4.368 already stop with errors).
+9. **Loader create-info sizes for the Rust network** (2026-12-28). The public
+   `loader_create_info_size` returns the sizes of this framework's existing
+   loader-private instance/device chain nodes. The network uses them when
+   shallow-copying an application's device-create chain, without duplicating
+   the loader's layouts or relying on vendor C headers at build time.

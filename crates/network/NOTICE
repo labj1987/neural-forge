@@ -1,9 +1,17 @@
-PengVIn import note: the original OpenDLSS-NR notice follows. Its MIT statement
+Neural Forge import note: the original OpenDLSS-NR notice follows. Its MIT statement
 covers the OpenDLSS-NR graph and numerical generators, not this entire source tree.
 The Neural Forge model preparation, native adapter and post shaders also include
-AGPL-3.0-or-later source; see NEURAL-FORGE-LICENSE, PORT.md and THIRD-PARTY.md.
+AGPL-3.0-or-later source; see LICENSE, LICENSE-MIT, UPSTREAM.md and the
+repository's ATTRIBUTION.md.
 The demo-only components listed below are upstream history and are not dependencies
 of this trimmed backend. No NVIDIA model, compiler or DLL is redistributed here.
+
+The two Vulkan feature structures in src/features.rs are transcribed from
+Khronos Vulkan-Headers vulkan-sdk-1.4.370.0, under its MIT option:
+Copyright 2015-2026 The Khronos Group Inc.
+The MIT permission and warranty terms are retained in LICENSE-MIT.
+src/device_chain_sizes.rs records ash 0.38.0's type names as Rust size queries;
+ash is MIT OR Apache-2.0 and its licence texts ship with the other Rust crates.
 
 Original notice:
 

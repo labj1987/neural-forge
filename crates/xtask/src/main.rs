@@ -20,6 +20,7 @@ mod fetch;
 mod fetch_native_tools;
 mod game_reg;
 mod game_sweep;
+mod gen_device_chain;
 mod gen_model_shape;
 mod gen_third_party_crates;
 mod gta_bench;
@@ -59,6 +60,7 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("game-reg", game_reg::main, "one run of a Steam game with the layer: launch, controller steps, measure, quit"),
     ("game-sweep", game_sweep::main, "the pre-release game sweep (--help)"),
     ("gen-model-shape", gen_model_shape::main, "crates/model/src/model_shape.rs from a weights listing"),
+    ("gen-device-chain", gen_device_chain::main, "the network's device-chain size table from ash's definitions"),
     ("gen-third-party-crates", gen_third_party_crates::main, "THIRD_PARTY_CRATES.md and the licence texts"),
     ("gta-bench", gta_bench::main, "the unattended GTA V Enhanced benchmark (on this machine, or --host)"),
     ("hdr-encode", hdr_encode::main, "the HDR encode's reference"),

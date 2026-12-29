@@ -245,6 +245,7 @@ jobs:
       - name: Task self-tests
         run: |
           cargo xtask release-notes --self-test
+          cargo xtask gen-device-chain --self-test
           cargo xtask bench-iq --self-test
           cargo xtask bench-report --self-test
           cargo xtask agreement --self-test

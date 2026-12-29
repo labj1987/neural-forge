@@ -159,7 +159,7 @@ impl QkvCall {
         let a = self;
         let windows_x = (a.width + a.shift[0]).div_ceil(8);
         let window_count = windows_x * (a.height + a.shift[1]).div_ceil(8);
-        if !a.heads.is_power_of_two() || window_count * a.heads >= 1 << 24 || a.scale_bytes % 4 != 0 {
+        if !a.heads.is_power_of_two() || window_count * a.heads >= 1 << 24 || !a.scale_bytes.is_multiple_of(4) {
             return Err("invalid QKV indexing or scale offset".into());
         }
         Launch::new(
@@ -208,9 +208,9 @@ pub struct MlpCall {
 impl MlpCall {
     pub fn launches(&self, sm_count: u32) -> Result<Vec<Launch>, String> {
         let a = self;
-        if a.input_stride % 16 != 0
-            || a.input_column_base % 16 != 0
-            || a.output_column_offset % 16 != 0
+        if !a.input_stride.is_multiple_of(16)
+            || !a.input_column_base.is_multiple_of(16)
+            || !a.output_column_offset.is_multiple_of(16)
             || a.batches == 0
             || a.input_column_base + if a.broadcast { a.k } else { a.batches * a.k } > a.input_stride
             || a.output_column_offset + a.batches * a.n > a.output_stride
@@ -308,7 +308,7 @@ impl OpsCall {
         a.ih = input[1];
         a.ow = output[0];
         a.oh = output[1];
-        if a.count % 8 != 0 {
+        if !a.count.is_multiple_of(8) {
             return Err("ops element count is not a multiple of 8".into());
         }
         Launch::new(&format!("ops_e4m3_m{mode}"), Arguments::Ops(a), sm_count)
@@ -330,7 +330,7 @@ pub struct GlobalAttentionCall {
 impl GlobalAttentionCall {
     pub fn launches(&self, sm_count: u32) -> Result<Vec<Launch>, String> {
         let a = self;
-        if a.padded % 64 != 0 || a.padded < a.tokens || a.scale_bytes % 4 != 0 {
+        if !a.padded.is_multiple_of(64) || a.padded < a.tokens || !a.scale_bytes.is_multiple_of(4) {
             return Err("invalid global attention tokens or scale offset".into());
         }
         if a.padded <= 256 {

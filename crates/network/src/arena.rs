@@ -68,7 +68,7 @@ impl Arena {
                 }
                 mine.push(Placement { id: a.id, offset: 0, bytes: a.required_bytes, lifetime });
             }
-            mine.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            mine.sort_by_key(|a| std::cmp::Reverse(a.bytes));
             let mut placed: Vec<Placement> = Vec::new();
             for mut p in mine {
                 let mut taken: Vec<_> = placed.iter().filter(|q| p.lifetime.overlaps(q.lifetime)).map(|q| (q.offset, q.offset + q.bytes)).collect();
