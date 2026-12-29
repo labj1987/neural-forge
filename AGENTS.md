@@ -110,15 +110,21 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 - Dependencies: `cargo xtask cargo-deny` (deny.toml) checks RustSec advisories, licences and sources. A
   new advisory fails CI: update the crate, or add an `ignore` entry in deny.toml with the reason it does not
   apply. A new licence must be added to the allow-list on purpose, after checking it is AGPL-compatible. The weekly pin check
-  (`cargo xtask check-pins`, pin-check.yml) bumps every pin Dependabot cannot see that is behind upstream
-  (`cargo xtask check-pins --bump`, which rewrites every place the pin is named: add a new place to its rewrite rules
-  and self-test), runs check.yml on the bump and fast-forwards main to it only if that passes (pins only:
-  no version bump, no release). main is branch-protected and requires the status "check / build" on the
-  commit: a workflow's own check runs are filed under the commit it started from, so the land job records
-  the passed check.yml result on the bump commit (Checks API, linked to the run) before it pushes, and retries a
-  refused push with growing waits (protection can lag the recorded check by a few seconds). It keeps
-  one issue about pins behind upstream, left open only when a bump failed; it must never comment or open
-  more than that one (each notification is an email).
+  (`cargo xtask check-pins`, pin-check.yml and pin-bump.yml) tests each pin independently with
+  `cargo xtask check-pins --bump --only NAME` (plain `--bump` still updates all pins locally).
+  Each attempt starts from the latest branch head and runs the full check.yml; every passing bump
+  fast-forwards that branch, so a failed pin never blocks the others (pins only: no version bump, no release).
+  A Rust toolchain bump stopped only by Clippy first tries `cargo clippy --fix` and
+  `cargo fmt`, then repeats the full check. Unfixed failures are a warning in the run summary, never a failed run
+  (that sends a mail); next week's run retries them. The job never reads, opens, reopens, comments on or edits an issue.
+  Always delete the temporary `pin-bump` branch, on success or failure. Add every new pin to the
+  sequential workflow calls, rewrite rules and self-test. main requires "check / build" on the
+  candidate commit: record the passed check.yml result there (Checks API, linked to the run),
+  then retry a refused fast-forward with growing waits for branch protection to catch up.
+  The pin report marks ptxas 12.9.86 and AMD glslang 16.5.0 as `held: needs card proof`.
+  They are reported without querying upstream, are never bumped, and do not fail the job.
+  Their numerical programs require renewed card proof before these holds can be removed.
+
 - `cargo test` and `cargo build --release` build every crate (x86_64 Linux only; there is no
   Windows helper and no 32-bit layer since 3.0).
 - `bash build-appimage.sh` packages Neural Forge. The AppImage bundles no libraries: the GUI ships once,

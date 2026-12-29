@@ -182,8 +182,9 @@ void resolve() {
       used = clamp(used, MIN_LOG2_E, MAX_LOG2_E);
     }
     // The high half carries the game's own value; a game exposure of 0 goes in as -0 (0x8000), since 0x0000 there
-    // means "no game value" (hdr::exposure_word) and would read as a healthy exposure.
-    u_exposure.bits = packHalf2x16(vec2(exp2(used), game == 0.0 ? uintBitsToFloat(0x80000000u) : game));
+    // means "no game value" (hdr::exposure_word) and would read as a healthy exposure. The sign is set in the packed word:
+    // a driver may drop the sign of a float zero (Mesa 26.3 does).
+    u_exposure.bits = packHalf2x16(vec2(exp2(used), game)) | (game == 0.0 ? 0x80000000u : 0u);
   } else {
     u_exposure.bits = packHalf2x16(vec2(exp2(log2_e), 0.0));
   }

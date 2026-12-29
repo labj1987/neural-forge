@@ -1,0 +1,215 @@
+name: Check and land one pin
+
+on:
+  workflow_call:
+    inputs:
+      pin:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # A pin that cannot be bumped yet is a warning on the run, not a failed run: a failed scheduled run sends a mail.
+  # needs.*.result is "success" for a job with continue-on-error, so each job reports through an output instead.
+  bump:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.bump.outputs.sha }}
+      summary: ${{ steps.bump.outputs.summary }}
+      done: ${{ steps.bump.outputs.done }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A previous pin may have landed since this workflow started.
+          ref: ${{ github.ref_name }}
+      - name: Set up the pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: Build the pin check
+        run: cargo build --locked --quiet --package xtask
+      - name: Bump only this pin
+        id: bump
+        env:
+          PIN: ${{ inputs.pin }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          cargo xtask check-pins --bump --only "$PIN" > bump.txt 2> bump.err
+          status=$?
+          set -e
+          cat bump.txt bump.err
+          if [ "$status" = 3 ]; then
+            cat bump.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "done=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" != 0 ]; then
+            { echo "### $PIN: could not bump"; cat bump.txt bump.err; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          summary="$(cat bump.txt)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -a -m "Pins: $summary"
+          git push --force origin HEAD:refs/heads/pin-bump
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "summary=$summary"
+            echo "done=true"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: bump
+    if: needs.bump.outputs.sha != ''
+    uses: ./.github/workflows/check.yml
+    with:
+      ref: ${{ needs.bump.outputs.sha }}
+      pin_trial: true
+
+  # check.yml stops at the first failed step. This output is true only when all
+  # preceding checks passed and a Clippy step was the failure.
+  repair:
+    needs: [bump, check]
+    if: >-
+      always() && !cancelled() && inputs.pin == 'Rust toolchain' &&
+      needs.check.outputs.clippy_failure == 'true'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.fix.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.bump.outputs.sha }}
+      - name: Set up the bumped Rust toolchain
+        run: rustup show active-toolchain
+      - name: Install Clippy build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libglib2.0-dev gcc-mingw-w64-x86-64
+      - name: Apply Clippy suggestions and format
+        id: fix
+        run: |
+          cargo clippy --fix --allow-dirty --locked --workspace --all-targets -- -D warnings
+          (cd third_party/vk-layer-for-rust &&
+            cargo clippy --fix --allow-dirty --locked --workspace --all-targets -- -D warnings &&
+            cargo clippy --fix --allow-dirty --locked --workspace --all-targets --all-features -- -D warnings)
+          (cd crates/ngx-wrapper && cargo clippy --fix --allow-dirty --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings)
+          cargo fmt --all
+          (cd third_party/vk-layer-for-rust && cargo fmt --all)
+          (cd crates/ngx-wrapper && cargo fmt --all)
+          # No patch means there is nothing new to test.
+          git diff --quiet && exit 1
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -a -m "Rust toolchain: apply new Clippy suggestions"
+          git push --force origin HEAD:refs/heads/pin-bump
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  recheck:
+    needs: repair
+    if: needs.repair.outputs.sha != ''
+    uses: ./.github/workflows/check.yml
+    with:
+      ref: ${{ needs.repair.outputs.sha }}
+      pin_trial: true
+
+  land:
+    needs: [bump, check, repair, recheck]
+    continue-on-error: true
+    outputs:
+      landed: ${{ steps.land.outputs.landed }}
+    if: >-
+      always() && !cancelled() &&
+      (needs.check.outputs.passed == 'true' || needs.recheck.outputs.passed == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.repair.outputs.sha || needs.bump.outputs.sha }}
+      # Reusable checks are attached to the calling run's commit. Record their
+      # actual passing result on this candidate for main's required check.
+      - name: Record the check and fast-forward
+        id: land
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.repair.outputs.sha || needs.bump.outputs.sha }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/check-runs" \
+            -f name='check / build' -f head_sha="$SHA" -f status=completed -f conclusion=success \
+            -f details_url="$RUN_URL" \
+            -f 'output[title]=check.yml passed on this commit' \
+            -f "output[summary]=Full check passed before landing this pin: $RUN_URL" >/dev/null
+          for wait in 5 10 20 40 0; do
+            if git push origin "$SHA:refs/heads/$TARGET_BRANCH"; then
+              echo "landed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [ "$wait" -gt 0 ] || exit 1
+            sleep "$wait"
+          done
+
+  finish:
+    needs: [bump, check, repair, recheck, land]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Remove the temporary branch
+        id: cleanup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 404 is the expected result when no bump branch was created.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/pin-bump" > /dev/null 2> lookup.err; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/pin-bump"
+          elif ! grep -q 'HTTP 404' lookup.err; then
+            cat lookup.err >&2
+            exit 1
+          fi
+      - name: Report this pin's result
+        if: always()
+        env:
+          PIN: ${{ inputs.pin }}
+          BUMP: ${{ needs.bump.outputs.done || 'failed' }}
+          SHA: ${{ needs.bump.outputs.sha }}
+          SUMMARY: ${{ needs.bump.outputs.summary }}
+          CHECK: ${{ needs.check.outputs.passed || needs.check.result }}
+          REPAIR: ${{ needs.repair.outputs.sha || 'none' }}
+          RECHECK: ${{ needs.recheck.outputs.passed || needs.recheck.result }}
+          LAND: ${{ needs.land.outputs.landed || 'no' }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          if [ "$CLEANUP" != success ]; then
+            echo "$PIN: temporary branch cleanup failed; see the cleanup step." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$LAND" = true ]; then
+            echo "$SUMMARY: checked and landed (Clippy repair: $REPAIR)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$BUMP" = true ] && [ -z "$SHA" ]; then
+            echo "$PIN: current or held (see bump summary)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$PIN failed: bump=$BUMP, check=$CHECK, repair=$REPAIR, recheck=$RECHECK, land=$LAND. Retried next week." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=$PIN not updated::bump=$BUMP, check=$CHECK, repair=$REPAIR, recheck=$RECHECK, land=$LAND"
+          fi
+          test "$CLEANUP" = success

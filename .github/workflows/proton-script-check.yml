@@ -6,7 +6,7 @@ name: Proton script check
 # registry key, and when it lands no copy can be made from that Proton until the anchor moves
 # (`cargo xtask check-proton-scripts`, docs/PROTON_NGX.md).
 #
-# The answer lives in one standing issue (label proton-script-check), as in pin-check.yml, so this sends as few
+# The answer lives in one standing issue (label proton-script-check), so this sends as few
 # notifications as possible: it is opened the first time the patch stops applying and reopened (never a second
 # issue) when it breaks again, its body is edited in place (an edit notifies nobody) only when the report changed,
 # and it is closed once the patch applies again. An issue closed by hand is not reopened while the report is the one

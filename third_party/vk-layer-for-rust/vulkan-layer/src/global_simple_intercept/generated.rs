@@ -416,8 +416,14 @@ pub enum Extension {
 
 impl TryFrom<&str> for Extension {
     type Error = TryFromExtensionError;
-
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl core::str::FromStr for Extension {
+    type Err = TryFromExtensionError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "VK_KHR_surface" => Ok(Extension::KHRSurface),
             "VK_KHR_swapchain" => Ok(Extension::KHRSwapchain),

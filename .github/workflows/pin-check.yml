@@ -1,23 +1,8 @@
 name: Pin check
 
-# Weekly: are the pins Dependabot cannot see (the native toolchain, cargo-deny, appimagetool, the
-# AppImage runtime, the Rust toolchain) behind upstream? Every pin that is behind is bumped by
-# `cargo xtask check-pins --bump` on the branch pin-bump, the full build and check (check.yml, what every
-# change and release gets) runs on that commit, and only when it passes is the branch the run started
-# from (main, for the schedule) fast-forwarded to it. A bump commit is pins only: no version, no release;
-# the next release carries it.
-#
-# The answer lives in one standing issue (label pin-check), so this sends as few notifications as
-# possible: it is opened the first time a pin falls behind and reopened (never a second issue) when one
-# falls behind again, its body is edited in place (an edit notifies nobody) only when the report changed,
-# and it is closed once everything is current. Never a comment. So a bump that lands closes the issue,
-# and one that fails the check leaves it open with the report and a line naming the failed job: that is
-# the only time it needs a person. A run that cannot reach upstream does not fail.
-#
-# A run on any other branch than the default one (workflow_dispatch, to test this workflow) bumps and
-# lands on that branch and only prints what it would do to the issue. The schedule always runs on the
-# default branch; its event carries no repository object, so github.event.repository.default_branch is
-# empty there and cannot be the test on its own (ON_DEFAULT_BRANCH below).
+# Each pin starts from the latest branch head and gets the full check independently.
+# A pin that could not be updated is a warning in the run summary and is retried next week; the run does not fail.
+# No issue is read or changed. Every attempt removes pin-bump, including a failed check.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -26,322 +11,79 @@ on:
 permissions:
   contents: read
 
+# All dispatch branches share the temporary pin-bump branch.
 concurrency:
-  group: pin-check-${{ github.ref_name }}
+  group: pin-check
   cancel-in-progress: false
 
-env:
-  # Whether this run is on the default branch: the schedule always is (GitHub runs it there); a dispatch is
-  # when its branch is the one the dispatch event's repository names as the default.
-  ON_DEFAULT_BRANCH: ${{ github.event_name == 'schedule' || (github.event.repository.default_branch != '' && github.ref_name == github.event.repository.default_branch) }}
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  pins:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      state: ${{ steps.check.outputs.state }}
-      report: ${{ steps.check.outputs.report }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The check is `cargo xtask check-pins` (crates/xtask), built with the toolchain rust-toolchain.toml names,
-      # in a step of its own so a build failure fails the run instead of reading as an unreachable upstream.
-      - name: Rust toolchain from rust-toolchain.toml
-        id: toolchain
-        run: |
-          channel="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust Toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Build the pin check
-        run: cargo build --locked --quiet --package xtask
-
-      # A network or API failure, or an upstream that names no version to compare with, is retried,
-      # then reported in the run's summary and ends the run without failing it (a failed scheduled
-      # run emails) and without touching the issue: a pin that could not be checked is not current.
-      - name: Compare the pins with upstream
-        id: check
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          state=unknown
-          for attempt in 1 2 3; do
-            set +e
-            cargo xtask check-pins > report.md
-            status=$?
-            set -e
-            case $status in
-              0) state=current; break ;;
-              10) state=behind; break ;;
-              4) echo "the pin check itself failed (not the network)" >&2; exit 1 ;;
-              *) echo "attempt $attempt: upstream could not be checked" >&2; sleep 60 ;;
-            esac
-          done
-          cat report.md
-          if [ "$state" = unknown ]; then
-            { echo "Upstream could not be checked three times; nothing was changed this week."; echo; cat report.md; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo "state=$state" >> "$GITHUB_OUTPUT"
-          { echo "report<<REPORT_END"; cat report.md; echo "REPORT_END"; } >> "$GITHUB_OUTPUT"
-
-  # The only jobs that push (contents: write): this one the bump branch, land the checked bump.
-  bump:
-    needs: pins
-    if: needs.pins.outputs.state == 'behind'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    outputs:
-      sha: ${{ steps.bump.outputs.sha }}
-      branch: ${{ steps.bump.outputs.branch }}
-      summary: ${{ steps.bump.outputs.summary }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # The check is `cargo xtask check-pins` (crates/xtask), built with the toolchain rust-toolchain.toml names,
-      # in a step of its own so a build failure fails the run instead of reading as an unreachable upstream.
-      - name: Rust toolchain from rust-toolchain.toml
-        id: toolchain
-        run: |
-          channel="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust Toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Build the pin check
-        run: cargo build --locked --quiet --package xtask
-
-      - name: Bump the pins that are behind
-        id: bump
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          cargo xtask check-pins --bump > bump.txt
-          status=$?
-          set -e
-          cat bump.txt
-          if [ "$status" = 3 ]; then
-            echo "nothing behind any more; nothing to bump"
-            exit 0
-          fi
-          test "$status" = 0
-          git diff --stat
-          branch="pin-bump"
-          [ "$ON_DEFAULT_BRANCH" = true ] || branch="pin-bump-$GITHUB_REF_NAME"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -a -q -F - <<EOF
-          Pins: $(paste -sd';' bump.txt | sed 's/;/; /g')
-
-          Bumped by the weekly pin check (cargo xtask check-pins --bump); landed only after the full build
-          and check passed on this commit.
-          EOF
-          git push --force origin "HEAD:refs/heads/$branch"
-          {
-            echo "sha=$(git rev-parse HEAD)"
-            echo "branch=$branch"
-            echo "summary=$(paste -sd';' bump.txt | sed 's/;/; /g')"
-          } >> "$GITHUB_OUTPUT"
-
-  # check.yml run on the bump. Its own check run is attached to the commit this workflow started from,
-  # not to the bump, so the land job records the result on the bump itself (see there).
-  check:
-    needs: bump
-    if: needs.bump.outputs.sha != ''
-    uses: ./.github/workflows/check.yml
-    with:
-      ref: ${{ needs.bump.outputs.sha }}
-
-  # A plain push, never forced: if the branch moved on while the check ran, the push is refused and the
-  # bump waits for next week's run, which starts from the new head.
-  land:
-    needs: [bump, check]
-    if: needs.check.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+  glslang:
+    uses: ./.github/workflows/pin-bump.yml
     permissions:
       contents: write
       checks: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.bump.outputs.sha }}
-          fetch-depth: 2
-
-      # main is branch-protected and requires a passing "check / build" on the commit it moves to. The
-      # check job above ran check.yml on exactly this commit and passed (this job needs it), but GitHub files
-      # that run under the commit the workflow started from; record the result on the bump commit, linked
-      # to this run, so the push below is accepted.
-      - name: Record the passed check on the bump commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.bump.outputs.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/check-runs" \
-            -f name='check / build' -f head_sha="$SHA" -f status=completed -f conclusion=success \
-            -f details_url="$RUN_URL" \
-            -f 'output[title]=check.yml passed on this commit' \
-            -f "output[summary]=Run by the weekly pin check before landing the bump: $RUN_URL" >/dev/null
-
-      - name: Fast-forward the branch to the checked bump
-        env:
-          SHA: ${{ needs.bump.outputs.sha }}
-          BRANCH: ${{ needs.bump.outputs.branch }}
-        # Branch protection can lag a few seconds behind the check run recorded above (2026-11-23: refused as
-        # "expected" 2 s after it was recorded), so a refused push is retried with growing waits.
-        run: |
-          for wait in 5 10 20 40 0; do
-            git push origin "$SHA:refs/heads/$GITHUB_REF_NAME" && break
-            [ "$wait" -gt 0 ] || exit 1
-            echo "push refused; retrying in ${wait}s"
-            sleep "$wait"
-          done
-          git push origin --delete "$BRANCH"
-
-  # One issue, labelled pin-check, for good: reopened when a pin falls behind again rather than a new one
-  # opened, its body edited only when the report changed, closed when all are current.
-  issue:
-    needs: [pins, bump, check, land]
-    if: always() && needs.pins.result == 'success' && needs.pins.outputs.state != 'unknown'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    with:
+      pin: glslang
+  spirv:
+    needs: glslang
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
     permissions:
-      contents: read
-      issues: write
-      actions: read
-    steps:
-      # The branch as it is now: after a landed bump, the check runs again on it.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.ref_name }}
-          persist-credentials: false
-
-      # The check is `cargo xtask check-pins` (crates/xtask), built with the toolchain rust-toolchain.toml names,
-      # in a step of its own so a build failure fails the run instead of reading as an unreachable upstream.
-      - name: Rust toolchain from rust-toolchain.toml
-        id: toolchain
-        run: |
-          channel="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)"
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust Toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Build the pin check
-        run: cargo build --locked --quiet --package xtask
-
-      - name: The report after the bump
-        id: report
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ github.token }}
-          STATE: ${{ needs.pins.outputs.state }}
-          REPORT: ${{ needs.pins.outputs.report }}
-          BUMP: ${{ needs.bump.result }}
-          BUMP_SHA: ${{ needs.bump.outputs.sha }}
-          SUMMARY: ${{ needs.bump.outputs.summary }}
-          CI: ${{ needs.check.result }}
-          LAND: ${{ needs.land.result }}
-        run: |
-          printf '%s\n' "$REPORT" > report.md
-          state="$STATE"
-          if [ "$LAND" = success ]; then
-            state=unknown
-            for attempt in 1 2 3; do
-              set +e
-              cargo xtask check-pins > report.md
-              status=$?
-              set -e
-              case $status in
-                0) state=current; break ;;
-                10) state=behind; break ;;
-                4) echo "the pin check itself failed (not the network)" >&2; exit 1 ;;
-                *) echo "attempt $attempt: upstream could not be checked" >&2; sleep 60 ;;
-              esac
-            done
-            if [ "$state" = unknown ]; then
-              echo "Bumped and landed ${BUMP_SHA:0:7} ($SUMMARY); the check after it could not reach upstream." >> "$GITHUB_STEP_SUMMARY"
-            else
-              printf '\nLast automatic bump: %s (%s).\n' "$SUMMARY" "${BUMP_SHA:0:7}" >> report.md
-            fi
-          elif [ "$STATE" = behind ]; then
-            # The bump did not land: name what failed, with its run, so the issue says what to look at.
-            failed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.conclusion == "failure") | "`\(.name)`" + ([.steps[] | select(.conclusion == "failure") | " at step `\(.name)`"] | first // "") + " (\(.html_url))"] | join("; ")')"
-            if [ "$BUMP" = success ] && [ -z "$BUMP_SHA" ]; then
-              : # nothing was behind by the time the bump ran
-            elif [ -n "$failed" ]; then
-              printf '\nThe automatic bump (%s) did not land, %s is unchanged. Failed: %s.\n' "${SUMMARY:-not made}" "$GITHUB_REF_NAME" "$failed" >> report.md
-            else
-              printf '\nThe automatic bump (%s) did not land, %s is unchanged: bump %s, check %s, land %s (%s).\n' \
-                "${SUMMARY:-not made}" "$GITHUB_REF_NAME" "$BUMP" "$CI" "$LAND" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> report.md
-            fi
-          fi
-          cat report.md
-          echo "state=$state" >> "$GITHUB_OUTPUT"
-
-      - name: Keep the standing issue up to date
-        if: steps.report.outputs.state != 'unknown'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STATE: ${{ steps.report.outputs.state }}
-          TITLE: "Pinned versions behind upstream"
-        run: |
-          DRY_RUN=true
-          [ "$ON_DEFAULT_BRANCH" != true ] || DRY_RUN=false
-          repo="$GITHUB_REPOSITORY"
-          act() {
-            if [ "$DRY_RUN" = true ]; then
-              echo "would run: gh $*" | tee -a "$GITHUB_STEP_SUMMARY"
-            else
-              gh "$@"
-            fi
-          }
-          if [ "$DRY_RUN" = true ]; then
-            { echo "Test run on $GITHUB_REF_NAME: the issue is left alone. Its body would be:"; echo; cat report.md; echo; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          act label create pin-check --repo "$repo" --color c5def5 --description "The weekly pin check's standing issue" 2>/dev/null || true
-          # Its own assignment, so a failed lookup fails the step (inside the here-string its status is
-          # lost, and an empty answer would open a second issue).
-          found="$(gh issue list --repo "$repo" --state all --label pin-check --limit 1 \
-            --json number,state --jq '.[0] | "\(.number // "") \(.state // "")"')"
-          read -r number state <<<"$found"
-          if [ "$STATE" = behind ]; then
-            if [ -z "$number" ]; then
-              act issue create --repo "$repo" --title "$TITLE" --label pin-check --body-file report.md
-              exit 0
-            fi
-            if [ "$(gh issue view "$number" --repo "$repo" --json body --jq .body)" != "$(cat report.md)" ]; then
-              act issue edit "$number" --repo "$repo" --body-file report.md
-            fi
-            if [ "$state" = CLOSED ]; then
-              act issue reopen "$number" --repo "$repo"
-            fi
-          elif [ -n "$number" ] && [ "$state" = OPEN ]; then
-            act issue edit "$number" --repo "$repo" --body-file report.md
-            act issue close "$number" --repo "$repo"
-          else
-            echo "every pin is current"
-          fi
+      contents: write
+      checks: write
+    with:
+      pin: SPIRV-Tools
+  deny:
+    needs: spirv
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: cargo-deny
+  appimagetool:
+    needs: deny
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: appimagetool
+  runtime:
+    needs: appimagetool
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: AppImage type2-runtime
+  rust:
+    needs: runtime
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: Rust toolchain
+  ptxas:
+    needs: rust
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: ptxas
+  amd-glslang:
+    needs: ptxas
+    if: always() && !cancelled()
+    uses: ./.github/workflows/pin-bump.yml
+    permissions:
+      contents: write
+      checks: write
+    with:
+      pin: AMD glslang

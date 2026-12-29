@@ -534,33 +534,6 @@ pub fn ptx_signature(source: &str) -> Result<Vec<(&str, ScalarType)>, String> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn typed_parameter_records_match_every_shipped_generator_signature() {
-        for (entry, source) in super::super::kernels::SOURCES {
-            let signature = ptx_signature(source).unwrap();
-            let values: Vec<_> = signature
-                .iter()
-                .enumerate()
-                .map(|(i, (_, kind))| match kind {
-                    ScalarType::U32 => Scalar::U32(0xf000_0000 | i as u32),
-                    ScalarType::U64 => Scalar::U64(0x8877_6655_0000_0000 | i as u64),
-                })
-                .collect();
-            let args = Arguments::for_entry(entry, &values).unwrap();
-            assert_eq!(args.signature(), signature, "{entry}");
-            assert_eq!(args.values(), values, "{entry}");
-            assert!(!args.packed().is_empty());
-            assert!(Arguments::for_entry(entry, &values[..values.len() - 1]).is_err());
-            let mut wrong = values.clone();
-            wrong[0] = Scalar::U32(3);
-            assert!(Arguments::for_entry(entry, &wrong).is_err());
-        }
-    }
-}
-
 /// The shipped, single-batch E4 GEMM call (GemmFp8Args without dormant chaining
 /// and broadcast routes). Aux offsets are bytes in the compacted raw tensor.
 #[derive(Clone, Debug)]
@@ -727,5 +700,32 @@ impl GemmCall {
             return Ok(vec![Launch::new(&entry, arguments, sm_count)?]);
         }
         Err(format!("no shipped GEMM route {}x{} -> {}", a.rows, a.k, a.n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_parameter_records_match_every_shipped_generator_signature() {
+        for (entry, source) in super::super::kernels::SOURCES {
+            let signature = ptx_signature(source).unwrap();
+            let values: Vec<_> = signature
+                .iter()
+                .enumerate()
+                .map(|(i, (_, kind))| match kind {
+                    ScalarType::U32 => Scalar::U32(0xf000_0000 | i as u32),
+                    ScalarType::U64 => Scalar::U64(0x8877_6655_0000_0000 | i as u64),
+                })
+                .collect();
+            let args = Arguments::for_entry(entry, &values).unwrap();
+            assert_eq!(args.signature(), signature, "{entry}");
+            assert_eq!(args.values(), values, "{entry}");
+            assert!(!args.packed().is_empty());
+            assert!(Arguments::for_entry(entry, &values[..values.len() - 1]).is_err());
+            let mut wrong = values.clone();
+            wrong[0] = Scalar::U32(3);
+            assert!(Arguments::for_entry(entry, &wrong).is_err());
+        }
     }
 }

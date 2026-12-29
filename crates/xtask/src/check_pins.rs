@@ -16,11 +16,12 @@
 //!                                      upstream's published .sha256 where there is one), and every place the pin
 //!                                      is named is rewritten. One line per bump on stdout. Exit 0 when something
 //!                                      was bumped, 3 when nothing was behind, 1 on any failure (nothing written)
+//! cargo xtask check-pins --bump --only NAME  check and bump only this pin (the weekly job isolates each bump)
 //! cargo xtask check-pins --self-test   check the parsing, comparison and rewriting offline
 //! ```
 //!
 //! .github/workflows/pin-check.yml runs it weekly: it bumps what is behind, runs the full build and check
-//! on the bump, and lands it on main when that passes; one issue carries the report.
+//! on each bump independently, and lands passing bumps without touching issues.
 
 pub(crate) mod http;
 
@@ -35,7 +36,8 @@ const NOTHING_TO_BUMP: u8 = 3;
 const BROKEN: u8 = 4;
 
 /// Every file a pin is named in, by the short name the rewrites use.
-const FILES: [(&str, &str); 8] = [
+const FILES: [(&str, &str); 9] = [
+    ("amd", "crates/xtask/src/check_amd_shaders.rs"),
     ("fetch", "crates/xtask/src/fetch_shader_tools.rs"),
     ("spirv", "crates/xtask/src/spirv_tools.rs"),
     ("build", "build-appimage.sh"),
@@ -93,6 +95,7 @@ enum State {
     Behind,
     Current,
     Unknown,
+    Held,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +154,10 @@ fn one(pattern: &str, text: &str, what: &str, multiline: bool) -> Res<String> {
     }
 }
 
+fn held(name: &str) -> bool {
+    matches!(name, "ptxas" | "AMD glslang")
+}
+
 fn pins(texts: &Texts) -> Res<Vec<Pin>> {
     let (fetch, build, toolchain, deny) = (&texts["fetch"], &texts["build"], &texts["toolchain"], &texts["deny"]);
     let mk = |name: &str, pinned: String, kind: Kind, repo: &str| Pin { name: name.into(), pinned, kind, repo: repo.into() };
@@ -161,6 +168,7 @@ fn pins(texts: &Texts) -> Res<Vec<Pin>> {
         mk("appimagetool", one(r#"^APPIMAGETOOL_VERSION="([^"]+)""#, build, "appimagetool", true)?, Kind::Release, "AppImage/appimagetool"),
         mk("AppImage type2-runtime", one(r#"^RUNTIME_VERSION="([^"]+)""#, build, "type2-runtime", true)?, Kind::Release, "AppImage/type2-runtime"),
         mk("Rust toolchain", one(r#"^channel = "([^"]+)""#, toolchain, "Rust toolchain", true)?, Kind::Release, "rust-lang/rust"),
+        mk("AMD glslang", one(r"11:(16\.[0-9]+\.[0-9]+)", &texts["amd"], "AMD glslang", false)?, Kind::Release, "KhronosGroup/glslang"),
         mk("ptxas", one(r#"^pub const PTXAS_VERSION: &str = "([^"]+)""#, &texts["kernels"], "ptxas", true)?, Kind::CudaCompiler, "NVIDIA/cuda_nvcc"),
     ])
 }
@@ -272,8 +280,8 @@ fn state(pinned: &str, upstream: Option<&str>) -> State {
 fn report(rows: &[Row]) -> String {
     let mut lines: Vec<String> = [
         "Pinned versions that Dependabot cannot see, compared with upstream by the weekly pin check",
-        "(`cargo xtask check-pins`), which also bumps the ones that are behind and lands the bump on main",
-        "once the full build and check passes on it.",
+        "(`cargo xtask check-pins`), which tests each bump independently and lands every passing bump.",
+        "Failures stay in the run summary and are retried next week, without touching issues.",
         "",
         "| Pin | Pinned | Upstream | |",
         "|---|---|---|---|",
@@ -283,6 +291,7 @@ fn report(rows: &[Row]) -> String {
     .collect();
     for r in rows {
         let shown = match r.state {
+            State::Held => "held: needs card proof",
             State::Behind => "**behind**",
             State::Current => "current",
             State::Unknown => "**unknown**",
@@ -298,7 +307,7 @@ fn exit_status(rows: &[Row], failed: &[String]) -> u8 {
     if !failed.is_empty() || rows.iter().any(|r| r.state == State::Unknown) {
         return 1;
     }
-    if rows.iter().any(|r| r.state == State::Behind) {
+    if rows.iter().any(|r| r.state == State::Behind && !held(&r.name)) {
         BEHIND
     } else {
         0
@@ -411,13 +420,13 @@ fn bump(texts: &mut Texts, name: &str, old: &str, new: &str, sha_of: Sha, sha_fi
 /// Bump every behind pin, then verify all rewritten versions.
 fn bump_all(texts: &mut Texts, rows: &[Row], sha_of: Sha, sha_file: Sha) -> Res<Vec<String>> {
     let mut lines = Vec::new();
-    for r in rows.iter().filter(|r| r.state == State::Behind) {
+    for r in rows.iter().filter(|r| r.state == State::Behind && !held(&r.name)) {
         let upstream = r.upstream.as_deref().ok_or("behind pin has no upstream version")?;
         bump(texts, &r.name, &r.pinned, upstream, sha_of, sha_file)?;
         lines.push(format!("{}: {} -> {}", r.name, r.pinned, upstream));
     }
     let after: BTreeMap<_, _> = pins(texts)?.into_iter().map(|p| (p.name, p.pinned)).collect();
-    for r in rows.iter().filter(|r| r.state == State::Behind) {
+    for r in rows.iter().filter(|r| r.state == State::Behind && !held(&r.name)) {
         if r.upstream.as_deref() != after.get(&r.name).map(String::as_str) {
             return Err(format!("{}: version still differs after bump", r.name));
         }
@@ -425,10 +434,23 @@ fn bump_all(texts: &mut Texts, rows: &[Row], sha_of: Sha, sha_file: Sha) -> Res<
     Ok(lines)
 }
 
+/// Select one pin before asking upstream: an unavailable unrelated upstream must not block it.
+fn select_pins(pins: Vec<Pin>, only: Option<&str>) -> Res<Vec<Pin>> {
+    match only {
+        None => Ok(pins),
+        Some(name) if pins.iter().any(|p| p.name == name) => Ok(pins.into_iter().filter(|p| p.name == name).collect()),
+        Some(name) => Err(format!("unknown pin: {name}")),
+    }
+}
+
 /// The rows and failures.
-fn check() -> Res<(Vec<Row>, Vec<String>)> {
+fn check(only: Option<&str>) -> Res<(Vec<Row>, Vec<String>)> {
     let (mut rows, mut failed, mut cache) = (Vec::new(), Vec::new(), None);
-    for p in pins(&read_all()?)? {
+    for p in select_pins(pins(&read_all()?)?, only)? {
+        if held(&p.name) {
+            rows.push(row(&p.name, &p.pinned, None, State::Held));
+            continue;
+        }
         // Network or rate limit trouble is reported, not guessed.
         let upstream = match latest(p.kind, &p.repo, &mut cache) {
             Ok(None) => {
@@ -462,12 +484,16 @@ pub fn main(args: &[String]) -> ExitCode {
             }
         };
     }
-    let bumping = args == ["--bump"];
-    if !args.is_empty() && !bumping {
-        eprintln!("usage: cargo xtask check-pins [--bump | --self-test]");
-        return ExitCode::from(BROKEN);
-    }
-    let (rows, failed) = match check() {
+    let (bumping, only) = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => (false, None),
+        ["--bump"] => (true, None),
+        ["--bump", "--only", name] => (true, Some(*name)),
+        _ => {
+            eprintln!("usage: cargo xtask check-pins [--bump [--only NAME] | --self-test]");
+            return ExitCode::from(BROKEN);
+        }
+    };
+    let (rows, failed) = match check(only) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -488,7 +514,8 @@ pub fn main(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if status == 0 {
-        println!("every pin is current; nothing to bump");
+        print!("{}", report(&rows));
+        println!("no eligible pin is behind; nothing to bump");
         return ExitCode::from(NOTHING_TO_BUMP);
     }
     match bump_and_write(&rows) {
@@ -535,6 +562,7 @@ fn fixture() -> Texts {
     );
     t.insert("toolchain", "[toolchain]\nchannel = \"1.98.0\"\n".to_string());
     t.insert("deny", format!("const CARGO_DENY_VERSION: &str = \"0.19.9\";\nconst SHA: &str = \"{}\";\n", hex("f")));
+    t.insert("amd", "11:16.5.0".into());
     t.insert("attribution", String::new());
     t.insert(
         "spirv",
@@ -562,7 +590,7 @@ fn self_test() -> Res<()> {
     let found = pins(&read_all()?)?;
     ensure!(
         found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
-            == ["glslang", "SPIRV-Tools", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain", "ptxas"]
+            == ["glslang", "SPIRV-Tools", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain", "AMD glslang", "ptxas"]
     );
     ensure!(found.iter().all(|p| !p.pinned.is_empty()));
     ensure!(cuda_compiler_version("cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz cuda_nvcc-linux-x86_64-12.10.1-archive.tar.xz").as_deref() == Some("12.10.1"));
@@ -575,6 +603,25 @@ fn self_test() -> Res<()> {
     ensure!(exit_status(&[row("x", "1", Some("2"), State::Behind)], &[]) == BEHIND);
     ensure!(exit_status(&[row("y", "1", Some("1"), State::Current)], &[]) == 0);
     ensure!(exit_status(&[row("z", "1", None, State::Unknown)], &[]) == 1);
+    // Keep the scheduled callers in step with the pin inventory, and guard the
+    // failure path that used to notify the maintainer repeatedly.
+    let workflow = read(".github/workflows/pin-check.yml")?;
+    let attempt = read(".github/workflows/pin-bump.yml")?;
+    let build = read(".github/workflows/check.yml")?;
+    for pin in &found {
+        ensure!(workflow.contains(&format!("      pin: {}\n", pin.name)));
+    }
+    ensure!(workflow.matches("uses: ./.github/workflows/pin-bump.yml").count() == found.len());
+    ensure!(workflow.matches("if: always() && !cancelled()").count() == found.len() - 1);
+    ensure!(!workflow.contains("issues:") && !attempt.contains("issues:") && !attempt.contains("gh issue"));
+    ensure!(attempt.contains("--bump --only \"$PIN\""));
+    ensure!(attempt.contains("if: always()\n    runs-on: ubuntu-24.04"));
+    ensure!(attempt.contains("--method DELETE \"repos/$GITHUB_REPOSITORY/git/refs/heads/pin-bump\""));
+    ensure!(attempt.contains("cargo clippy --fix") && attempt.contains("cargo fmt --all"));
+    ensure!(attempt.matches("uses: ./.github/workflows/check.yml").count() == 2);
+    ensure!(attempt.contains("needs.recheck.outputs.passed == 'true'"));
+    ensure!(attempt.contains("test \"$CLEANUP\" = success"));
+    ensure!(build.contains("continue-on-error: ${{ inputs.pin_trial }}"));
     let mut texts = fixture();
     let up = [
         ("glslang", "16.6.0"),
@@ -583,11 +630,14 @@ fn self_test() -> Res<()> {
         ("appimagetool", "1.9.1"),
         ("AppImage type2-runtime", "20251108"),
         ("Rust toolchain", "1.99.1"),
+        ("AMD glslang", "16.7.0"),
         ("ptxas", "13.0.1"),
     ];
     let upstream_of = |name: &str| up.iter().find(|(n, _)| *n == name).unwrap().1;
     let rows: Vec<Row> =
         pins(&texts)?.iter().map(|p| row(&p.name, &p.pinned, Some(upstream_of(&p.name)), state(&p.pinned, Some(upstream_of(&p.name))))).collect();
+    ensure!(select_pins(pins(&texts)?, Some("missing")).is_err());
+    ensure!(select_pins(pins(&texts)?, None)?.len() == 8);
     let sha_of = |url: &str| Ok(fake_sha(url));
     let sha_file = |url: &str| {
         if url.ends_with("/DEPS") {
@@ -596,6 +646,16 @@ fn self_test() -> Res<()> {
             Ok(format!("{}  file\n", fake_sha(url.strip_suffix(".sha256").unwrap_or(url))))
         }
     };
+    for pin in pins(&texts)? {
+        let selected = select_pins(pins(&texts)?, Some(&pin.name))?;
+        ensure!(selected.len() == 1 && selected[0].name == pin.name);
+        let mut isolated = fixture();
+        let one_row: Vec<_> = rows.iter().filter(|r| r.name == pin.name).cloned().collect();
+        bump_all(&mut isolated, &one_row, &sha_of, &sha_file)?;
+        for other in pins(&isolated)?.iter().filter(|p| p.name != pin.name) {
+            ensure!(pins(&texts)?.iter().any(|p| p.name == other.name && p.pinned == other.pinned));
+        }
+    }
     let lines = bump_all(&mut texts, &rows, &sha_of, &sha_file)?;
     ensure!(
         lines
@@ -604,11 +664,10 @@ fn self_test() -> Res<()> {
                 "SPIRV-Tools: v2026.4 -> v2026.5",
                 "cargo-deny: 0.19.9 -> 0.20.2",
                 "appimagetool: 1.9.0 -> 1.9.1",
-                "Rust toolchain: 1.98.0 -> 1.99.1",
-                "ptxas: 12.9.86 -> 13.0.1"
+                "Rust toolchain: 1.98.0 -> 1.99.1"
             ])
     );
-    ensure!(pins(&texts)?.iter().all(|p| p.pinned == upstream_of(&p.name)));
+    ensure!(pins(&texts)?.iter().all(|p| held(&p.name) || p.pinned == upstream_of(&p.name)));
     ensure!(texts["fetch"].contains(&fake_sha(&glslang_url("16.6.0"))));
     ensure!(texts["fetch"].contains("glslang 16.6.0 ("));
     ensure!(texts["spirv"].contains(&fake_sha("https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/refs/tags/v2026.5")));
@@ -616,8 +675,15 @@ fn self_test() -> Res<()> {
     ensure!(texts["spirv"].contains(&fake_sha(&format!("https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/{}", "d".repeat(40)))));
     let spirv_rows: Vec<Row> = rows.iter().filter(|r| r.name == "SPIRV-Tools").cloned().collect();
     ensure!(bump_all(&mut fixture(), &spirv_rows, &sha_of, &|_| Ok("missing header revision".into())).unwrap_err().contains("SPIRV-Headers DEPS"));
-    ensure!(texts["nvx"].contains(&ptxas_url("13.0.1")) && texts["nvx"].contains(&fake_sha(&ptxas_url("13.0.1"))));
-    ensure!(texts["kernels"].contains("13.0.1"));
+    ensure!(texts["nvx"] == fixture()["nvx"] && texts["kernels"] == fixture()["kernels"] && texts["amd"] == fixture()["amd"]);
+    let held_rows = [row("ptxas", "12.9.86", None, State::Held), row("AMD glslang", "16.5.0", None, State::Held)];
+    ensure!(exit_status(&held_rows, &[]) == 0);
+    ensure!(report(&held_rows).matches("held: needs card proof").count() == 2);
+    for name in ["ptxas", "AMD glslang"] {
+        let (checked, failures) = check(Some(name))?;
+        ensure!(failures.is_empty() && checked.len() == 1 && checked[0].state == State::Held);
+        ensure!(bump_all(&mut fixture(), &checked, &sha_of, &sha_file)?.is_empty());
+    }
     ensure!(texts["deny"].contains(&fake_sha(&deny_url("0.20.2"))));
     ensure!(texts["build"].contains(&fake_sha("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage")));
     ensure!(texts["build"].contains(&format!("RUNTIME_SHA256=\"{}", "e".repeat(64))));

@@ -1,5 +1,11 @@
 # Neural Forge changelog
 
+## Unreleased
+
+- Weekly pin maintenance tests and lands each dependency bump independently, retries new toolchain Clippy suggestions automatically, and reports failures in the run summary without changing issues.
+- Update the pinned Rust toolchain to 1.101.0. Hold ptxas and the AMD shader compiler until card proof is renewed.
+- The brightness lift recognises a game exposure of 0 on every driver. Mesa 26.3 dropped the sign that marked it, and the lifted value was taken for the game's own.
+
 ## 5.0.0 — 2026-12-29
 
 **Neural Forge now runs on AMD, and its network is written in Rust**
