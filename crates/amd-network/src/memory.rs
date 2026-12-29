@@ -89,12 +89,15 @@ fn memory_type(memory: &vk::PhysicalDeviceMemoryProperties, bits: u32, kind: Mem
         })
         .ok_or_else(|| format!("AMD network has no suitable {kind:?} memory type (device arenas must not be host-visible)"))
 }
-/// The colour kernel mirrors nearest samples; temporal history and motion use
-/// clamped linear samples (nr_runtime.cpp's linear_sampler).
+/// The colour kernel mirrors nearest samples; temporal history/default motion
+/// use clamped linear samples. NGX motion can select clamped nearest instead
+/// (nr_runtime.cpp's linear_sampler and RuntimeConfig::motion_point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampling {
     Colour,
     Temporal,
+    /// RuntimeConfig::motion_point: nearest, clamped, unlike mirrored colour.
+    Point,
 }
 
 impl Context {
@@ -238,6 +241,7 @@ impl Context {
             let (filter, address) = match sampling {
                 Sampling::Colour => (vk::Filter::NEAREST, vk::SamplerAddressMode::MIRRORED_REPEAT),
                 Sampling::Temporal => (vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                Sampling::Point => (vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE),
             };
             let si = vk::SamplerCreateInfo::default()
                 .mag_filter(filter)
@@ -466,6 +470,258 @@ mod lavapipe_tests {
             }));
         }
         owner
+    }
+    #[test]
+    #[ignore = "GPU resource test: explicit lavapipe ICD and validation, --test-threads=1"]
+    fn sampled_depth_crop_scale_repeat_and_source_preservation() {
+        use crate::{
+            frame_image::{self, Region},
+            sampled_image::DepthCopy,
+        };
+        let owner = fixture();
+        let ctx = owner.ctx.as_ref().unwrap();
+        let copier = DepthCopy::new(ctx).unwrap();
+        for format in [vk::Format::D32_SFLOAT, vk::Format::D24_UNORM_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT] {
+            let size = [23, 19];
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+            let mut source = Image {
+                ctx: ctx.clone(),
+                raw: vk::Image::null(),
+                view: vk::ImageView::null(),
+                sampler: vk::Sampler::null(),
+                extent: size,
+                format,
+                usage,
+                memory: None,
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(if format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                })
+                .level_count(1)
+                .layer_count(1);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage);
+            // SAFETY: private lavapipe-only fixture; all uses finish/reset via
+            // submit before locals drop. No product admission is weakened.
+            unsafe {
+                source.raw = ctx.device.create_image(&info, None).unwrap();
+                let req = ctx.device.get_image_memory_requirements(source.raw);
+                let ty = memory_type(&ctx.support.memory, req.memory_type_bits, MemoryKind::Staging).unwrap();
+                source.memory = Some(ctx.allocate(req, ty).unwrap());
+                ctx.device.bind_image_memory(source.raw, source.memory.as_ref().unwrap().raw, 0).unwrap();
+                let region = Region { origin: [3, 2], size: [17, 13], ..Region::whole(source.raw, format, size) };
+                let mut recording = copier.prepare(region, usage, [11, 7]).unwrap();
+                let mut stage = ctx.buffer(23 * 19 * 4, MemoryKind::Staging).unwrap();
+                let copy = |aspect, size: [u32; 2]| {
+                    vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                        .image_extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
+                };
+                for frame in 0..3 {
+                    // Exactly representable fractions for floats, full 24-bit
+                    // gradient for D24. Different contents prove serial reuse.
+                    let words: Vec<u32> = (0..23 * 19)
+                        .map(|i| {
+                            let n = (i * 7919 + frame * 104729) & 0xffffff;
+                            if format == vk::Format::D24_UNORM_S8_UINT {
+                                n
+                            } else {
+                                (n as f32 / 16777216.).to_bits()
+                            }
+                        })
+                        .collect();
+                    stage.mapped_mut().unwrap().copy_from_slice(bytemuck::cast_slice(&words));
+                    ctx.submit(|cmd| {
+                        let barrier = [vk::ImageMemoryBarrier2::default()
+                            .image(source.raw)
+                            .subresource_range(range)
+                            .old_layout(if frame == 0 { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::GENERAL })
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
+                        if frame == 0 && format != vk::Format::D32_SFLOAT {
+                            ctx.device.cmd_clear_depth_stencil_image(
+                                cmd,
+                                source.raw,
+                                vk::ImageLayout::GENERAL,
+                                &vk::ClearDepthStencilValue { depth: 0., stencil: 91 },
+                                &[range],
+                            );
+                            let b = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+                        }
+                        ctx.device.cmd_copy_buffer_to_image(cmd, stage.raw, source.raw, vk::ImageLayout::GENERAL, &[copy(vk::ImageAspectFlags::DEPTH, size)]);
+                        recording.record(cmd)?;
+                        let out = recording.region();
+                        frame_image::barrier(&ctx.device, cmd, out.image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        ctx.device.cmd_copy_image_to_buffer(
+                            cmd,
+                            out.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            stage.raw,
+                            &[copy(vk::ImageAspectFlags::COLOR, out.size)],
+                        );
+                        frame_image::barrier(&ctx.device, cmd, out.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                        let host = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&host));
+                        Ok(())
+                    })
+                    .unwrap();
+                    let output: &[f32] = bytemuck::cast_slice(stage.mapped_mut().unwrap());
+                    for y in 0..7 {
+                        for x in 0..11 {
+                            let sx = ((x as f32 + 0.5) * 17. / 11.).floor() as usize + 3;
+                            let sy = ((y as f32 + 0.5) * 13. / 7.).floor() as usize + 2;
+                            let word = words[sy * 23 + sx];
+                            let expected = if format == vk::Format::D24_UNORM_S8_UINT { word as f32 / 16777215. } else { f32::from_bits(word) };
+                            assert!((output[y * 11 + x] - expected).abs() <= 1e-7, "{format:?}, frame {frame}, pixel {x},{y}");
+                        }
+                    }
+                    ctx.submit(|cmd| {
+                        ctx.device.cmd_copy_image_to_buffer(cmd, source.raw, vk::ImageLayout::GENERAL, stage.raw, &[copy(vk::ImageAspectFlags::DEPTH, size)]);
+                        let b = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+                        Ok(())
+                    })
+                    .unwrap();
+                    let read: &[u32] = bytemuck::cast_slice(stage.mapped_mut().unwrap());
+                    for (actual, expected) in read.iter().zip(&words) {
+                        // X8 bits of a D24 plane are unspecified.
+                        let mask = if format == vk::Format::D24_UNORM_S8_UINT { 0xffffff } else { u32::MAX };
+                        assert_eq!(actual & mask, expected & mask, "source depth changed");
+                    }
+                    if format != vk::Format::D32_SFLOAT {
+                        ctx.submit(|cmd| {
+                            ctx.device.cmd_copy_image_to_buffer(
+                                cmd,
+                                source.raw,
+                                vk::ImageLayout::GENERAL,
+                                stage.raw,
+                                &[copy(vk::ImageAspectFlags::STENCIL, size)],
+                            );
+                            let b = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+                            Ok(())
+                        })
+                        .unwrap();
+                        assert!(stage.mapped_mut().unwrap()[..23 * 19].iter().all(|&v| v == 91), "source stencil changed");
+                    }
+                }
+                // Recreate a fresh view for the SAME handle and verify the old
+                // recording remains usable/owned; there is no handle-keyed cache.
+                let second = copier.prepare(region, usage, [11, 7]).unwrap();
+                assert_eq!(second.region().size, recording.region().size);
+                assert!(recording.record(vk::CommandBuffer::null()).is_err());
+            }
+        }
+        assert_eq!(ctx.allocation_stats().live_bytes, 0);
+    }
+    #[test]
+    #[ignore = "GPU resource test: explicit lavapipe ICD and validation, --test-threads=1"]
+    fn sampled_descriptor_rebinding_retains_new_view_and_keeps_old_set_immutable() {
+        use crate::{
+            frame_image,
+            kernel::{Binding, Kernel, Pipeline},
+            sampled_image::SampledView,
+        };
+        let owner = fixture();
+        let ctx = owner.ctx.as_ref().unwrap();
+        {
+            let a = Arc::new(ctx.image_with_sampling([23, 19], vk::Format::R32G32_SFLOAT, Some(Sampling::Temporal), false).unwrap());
+            let b = ctx.image([23, 19], vk::Format::R32G32_SFLOAT, true, false).unwrap();
+            let output = Arc::new(ctx.image([11, 7], vk::Format::R32_SFLOAT, false, true).unwrap());
+            let pipeline = Pipeline::depth_copy(ctx).unwrap();
+            let original = Kernel::new(
+                &pipeline,
+                vec![Binding::Image(a.clone(), vk::ImageLayout::GENERAL), Binding::StorageImage(output.clone(), vk::ImageLayout::GENERAL)],
+            )
+            .unwrap();
+            let region = crate::frame_image::Region { origin: [3, 2], size: [17, 13], ..crate::frame_image::Region::whole(b.raw, b.format, b.extent) };
+            // SAFETY: private images outlive both kernels; submit completes and
+            // frees every referencing command buffer before any owner drops.
+            unsafe {
+                let view = SampledView::new(ctx, region, b.usage, Sampling::Temporal).unwrap();
+                let weak = Arc::downgrade(&view);
+                let rebound = original.with_sampled_view(&a, &view).unwrap();
+                drop(view);
+                assert!(weak.upgrade().is_some(), "descriptor must retain its view/sampler");
+                let mut readback = ctx.buffer(11 * 7 * 4, MemoryKind::Staging).unwrap();
+                ctx.submit(|cmd| {
+                    for image in [a.as_ref(), &b, output.as_ref()] {
+                        frame_image::barrier(&ctx.device, cmd, image.raw, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+                    }
+                    for (image, value) in [(a.as_ref(), 2.), (&b, 4.)] {
+                        ctx.device.cmd_clear_color_image(
+                            cmd,
+                            image.raw,
+                            vk::ImageLayout::GENERAL,
+                            &vk::ClearColorValue { float32: [value; 4] },
+                            &[colour_range()],
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                // Execute the original AGAIN after the rebound set: no mutation
+                // of the descriptor or old bindings is allowed by the adapter.
+                for (kernel, expected) in [(&original, 2.), (&rebound, 4.), (&original, 2.)] {
+                    ctx.submit(|cmd| {
+                        crate::commands::transfer_to_consumers(&ctx.device, cmd);
+                        kernel.record(cmd, &[11, 7, 17, 13, 3, 2], [2, 1, 1])?;
+                        frame_image::barrier(&ctx.device, cmd, output.raw, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        let copy = vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                            .image_extent(vk::Extent3D { width: 11, height: 7, depth: 1 });
+                        ctx.device.cmd_copy_image_to_buffer(cmd, output.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback.raw, &[copy]);
+                        frame_image::barrier(&ctx.device, cmd, output.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                        let host = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&host));
+                        Ok(())
+                    })
+                    .unwrap();
+                    let pixels: &[f32] = bytemuck::cast_slice(readback.mapped_mut().unwrap());
+                    assert!(pixels.iter().all(|&pixel| pixel == expected));
+                }
+                drop(rebound);
+                assert!(weak.upgrade().is_none(), "retired set must release its private view/sampler");
+            }
+        }
+        assert_eq!(ctx.allocation_stats().live_bytes, 0);
     }
     #[test]
     #[ignore = "GPU resource test: explicit lavapipe ICD and validation, --test-threads=1"]

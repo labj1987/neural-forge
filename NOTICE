@@ -34,3 +34,5 @@ abefa733b86ade1a494f1a1d333a01c81adf4720, Copyright (c) 2026 mochizuki0323.
 Its original MIT licence is retained in crates/amd-network/LICENSE-MIT.
 The shaders and structural tables retain that notice; no base model weights or
 NVIDIA DLL are redistributed. This import alone does not enable AMD in the layer.
+The same reference's round-8 sampled game-image views, immutable motion
+descriptor bindings and depth/stencil extraction adapter are also retained.

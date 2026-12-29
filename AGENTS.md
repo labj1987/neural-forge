@@ -53,6 +53,10 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   operation prepares packs from the same explicit user DLL. It is not selected by the layer yet:
   `.tracker/NFRUST-REPORT.md` records the missing record-authorized evaluate boundary and frame connection.
   Its shader assets are checked by `cargo xtask check-amd-shaders` (and `--self-test`).
+  `sampled_image` prepares fresh views and depth/stencil extraction before frame
+  recording. Retain the source image, views, descriptors and extracted output
+  through GPU completion AND reset/free of every recording that names them.
+  Sampled-motion/depth scalar validation does not prove neural card parity.
 - The Rust graph's counter edges and activation lifetimes change together: launches between actual
   barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4
   conversion follows the native GLSL's non-saturating overflow; replacing it with a saturating conversion

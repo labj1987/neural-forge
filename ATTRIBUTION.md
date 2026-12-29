@@ -228,6 +228,8 @@ glslang (BSD-3-Clause and others) rebuilds committed shader assets during develo
 `crates/amd-network` imports the accepted Rust RDNA 4 host, shaders, structural
 tables and model preparation from the task's `peng-nfamd` worktree. The original
 MIT text stays in `LICENSE-MIT`; `UPSTREAM.md` identifies each transferred part.
+Its round-8 sampled-image, immutable motion-descriptor and depth/stencil
+extraction adapters are retained with the same notice and unchanged shaders.
 The shared Setup/CLI operation prepares its four packs from the user's own DLL
 below Neural Forge's model directory. Layer selection and frame ingress remain
 under integration; importing the crate does not establish game support.

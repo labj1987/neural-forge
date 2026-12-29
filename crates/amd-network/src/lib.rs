@@ -31,6 +31,7 @@ pub mod plan;
 pub mod preparation;
 pub mod push;
 pub mod runtime;
+pub mod sampled_image;
 pub mod weights;
 
 /// Both original networks and their RDNA 4 optimized forms.

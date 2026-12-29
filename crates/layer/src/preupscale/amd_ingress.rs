@@ -68,6 +68,24 @@ pub(crate) struct Resolved {
     pub paper_white_factor: f32,
 }
 
+impl Resolved {
+    /// Scale recorded backward motion to AMD's logical-frame UV displacement.
+    /// SR MV.Scale produces render pixels; after-upscaler reprojection first
+    /// scales those pixels by output/render, then divides by output. Both
+    /// placements therefore divide by the logical render size, never by the
+    /// motion allocation or its subrectangle. Preserve the producer's sign.
+    /// This prepares units only: jitter compensation and the colour proxy are
+    /// still the common frame boundary's responsibility. It authorizes no hold.
+    pub(crate) fn normalized_motion(&self) -> Result<Option<(Region, [f32; 2])>, String> {
+        let Some(source) = self.motion else { return Ok(None) };
+        let units = self.mv_units.ok_or("AMD recorded motion has no usable MV.Scale")?;
+        if self.render_size.contains(&0) {
+            return Err("AMD recorded motion has no logical render extent".into());
+        }
+        Ok(Some((source, [units[0] / self.render_size[0] as f32, units[1] / self.render_size[1] as f32])))
+    }
+}
+
 /// # Safety
 /// The caller has passed target filtering/ownership and proved this evaluate
 /// belongs to this device and injection boundary. Images are tracked metadata

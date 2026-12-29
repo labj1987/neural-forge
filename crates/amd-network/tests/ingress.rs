@@ -92,6 +92,36 @@ mod tests {
         assert_eq!(resolve(&Record { mv_scale: [0., 1.], ..record }, Placement::BeforeUpscaler, images).unwrap().mv_units, None);
     }
     #[test]
+    fn normalized_motion_uses_render_pixels_for_both_placements_and_motion_resolutions() {
+        let (record, images) = fixture();
+        // Motion is at output resolution in the first case and render
+        // resolution in the second. MV.Scale still means render pixels.
+        for flags in [0, ngx_ring::FLAG_MV_LOW_RES] {
+            let record = Record { create_flags: flags, mv_scale: [1280., -720.], ..record };
+            for placement in [Placement::BeforeUpscaler, Placement::AfterUpscaler] {
+                let got = resolve(&record, placement, images).unwrap();
+                let (source, scale) = got.normalized_motion().unwrap().unwrap();
+                assert_eq!(scale, [1., -1.]);
+                assert_eq!(source, got.motion.unwrap());
+                assert_eq!(source.size, if flags == 0 { [1920, 1080] } else { [1280, 720] });
+            }
+        }
+        let record = Record { create_flags: ngx_ring::FLAG_MV_LOW_RES, mvec_base: (11, 13), ..record };
+        let got = resolve(&record, Placement::AfterUpscaler, images).unwrap();
+        assert_eq!(got.normalized_motion().unwrap().unwrap().1, [1. / 1280., -1. / 720.]);
+        assert_eq!(got.motion.unwrap().origin, [11, 13]);
+    }
+    #[test]
+    fn normalized_motion_does_not_guess_missing_record_units_from_image_extents() {
+        let (record, images) = fixture();
+        for units in [[0., 1.], [f32::NAN, 1.], [1., f32::INFINITY]] {
+            let got = resolve(&Record { mv_scale: units, ..record }, Placement::BeforeUpscaler, images).unwrap();
+            assert!(got.normalized_motion().unwrap_err().contains("MV.Scale"));
+        }
+        let got = resolve(&record, Placement::BeforeUpscaler, Images { motion: None, ..images }).unwrap();
+        assert_eq!(got.normalized_motion().unwrap(), None);
+    }
+    #[test]
     fn no_creation_end_frame_generation_rr_input_or_unrelated_image_is_admitted() {
         let (record, images) = fixture();
         for bad in

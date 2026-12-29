@@ -6,8 +6,9 @@ use neural_forge_amd_network::{
     frame_image::Region,
     frame_owner::{Depth, Frame, History, Motion, Temporal},
     graph::Controls,
-    memory::{heap_budgets, HeapBudget, Image, MemoryKind},
+    memory::{heap_budgets, HeapBudget, Image, MemoryKind, Sampling},
     runtime::{Build, Runtime},
+    sampled_image::SampledView,
     Model,
 };
 use sha2::{Digest, Sha256};
@@ -135,6 +136,8 @@ struct CardConfig {
     height: u32,
     network: u32,
     colour_format: u32,
+    sampled_motion: u32,
+    motion_point: u32,
     memory_limit: u64,
     root: *const c_char,
 }
@@ -164,6 +167,16 @@ struct Original {
     stats: StatsFn,
     _root: tempfile::TempDir,
 }
+// Size alone cannot catch semantic additions that occupy former ABI padding.
+unsafe fn check_abi(library: &libloading::Library) -> Result<(), String> {
+    // SAFETY: caller loads the explicitly selected test adapter; retained here.
+    let version: libloading::Symbol<'_, unsafe extern "C" fn() -> u32> = unsafe { library.get(b"nfamd_abi_version\0") }.map_err(|e| e.to_string())?;
+    // SAFETY: the retained adapter exports the agreed zero-argument ABI query.
+    if unsafe { version() } != 8 {
+        return Err("original host ABI version mismatch; copy the entire round-8 bundle".into());
+    }
+    Ok(())
+}
 impl Original {
     fn new(device: &Device, ctx: &Arc<Context>, folder: &Path, model: Model, size: [u32; 2], limit: u64, options: CaseOptions) -> Result<Self, String> {
         // The original reads precision when constructing its images. Give each
@@ -175,6 +188,7 @@ impl Original {
         // ABI; it is retained until after close and all recorded work completes.
         unsafe {
             let library = libloading::Library::new(folder.join("original-host.so")).map_err(|e| e.to_string())?;
+            check_abi(&library)?;
             let abi_size: libloading::Symbol<'_, unsafe extern "C" fn() -> u32> = library.get(b"nfamd_config_size\0").map_err(|e| e.to_string())?;
             if abi_size() as usize != std::mem::size_of::<CardConfig>() {
                 return Err("original host ABI size mismatch".into());
@@ -197,6 +211,8 @@ impl Original {
                 width: size[0],
                 height: size[1],
                 colour_format: options.format.vk().as_raw() as u32,
+                sampled_motion: u32::from(options.sampled),
+                motion_point: u32::from(options.point),
                 memory_limit: limit,
                 root: root.as_ptr(),
                 network: match model {
@@ -377,6 +393,53 @@ struct CaseOptions {
     precision: History,
     format: FixtureFormat,
     engine: bool,
+    sampled: bool,
+    point: bool,
+    regions: bool,
+}
+struct CropFixtures {
+    input: Image,
+    output: Image,
+}
+fn fixture_region(image: &Image, size: [u32; 2], origin: [u32; 2]) -> Region {
+    Region { origin, size, ..Region::whole(image.raw(), image.format(), image.extent()) }
+}
+/// Test-only equivalent of giving ORIGINAL's whole-frame API a colour crop.
+/// It sees precisely the same pixels as Rust's native Region interface. These
+/// two staging images/copies are part of the reference harness, not ORIGINAL.
+unsafe fn copy_region(ctx: &Context, cmd: vk::CommandBuffer, source: Region, target: Region) {
+    // SAFETY: caller supplies prevalidated, retained equal-size/format fixture
+    // regions with transfer usage on this queue, both in GENERAL.
+    unsafe {
+        barrier(ctx.device(), cmd, source.image, false);
+        barrier(ctx.device(), cmd, target.image, false);
+        let offset = |p: [u32; 2]| vk::Offset3D { x: p[0] as i32, y: p[1] as i32, z: 0 };
+        let copy = vk::ImageCopy::default()
+            .src_subresource(layers())
+            .dst_subresource(layers())
+            .src_offset(offset(source.origin))
+            .dst_offset(offset(target.origin))
+            .extent(vk::Extent3D { width: source.size[0], height: source.size[1], depth: 1 });
+        ctx.device().cmd_copy_image(cmd, source.image, vk::ImageLayout::GENERAL, target.image, vk::ImageLayout::GENERAL, &[copy]);
+        barrier(ctx.device(), cmd, source.image, false);
+        barrier(ctx.device(), cmd, target.image, false);
+    }
+}
+fn check_zero_border(path: &Path, region: Region, stride: usize) -> Result<(), String> {
+    let mut input = std::io::BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut row = vec![0u8; region.extent[0] as usize * stride];
+    for y in 0..region.extent[1] {
+        input.read_exact(&mut row).map_err(|e| e.to_string())?;
+        for x in 0..region.extent[0] {
+            if (region.origin[0]..region.origin[0] + region.size[0]).contains(&x) && (region.origin[1]..region.origin[1] + region.size[1]).contains(&y) {
+                continue;
+            }
+            if row[x as usize * stride..(x as usize + 1) * stride].iter().any(|&byte| byte != 0) {
+                return Err(format!("neural target border changed at {x},{y}"));
+            }
+        }
+    }
+    Ok(())
 }
 struct EngineFixtures {
     target: Image,
@@ -384,10 +447,10 @@ struct EngineFixtures {
     depth: Image,
 }
 impl EngineFixtures {
-    fn new(ctx: &Arc<Context>, size: [u32; 2], format: vk::Format) -> Result<Self, String> {
+    fn new(ctx: &Arc<Context>, size: [u32; 2], format: vk::Format, regions: bool) -> Result<Self, String> {
         Ok(Self {
-            target: ctx.image(size, format, false, false)?,
-            motion: ctx.image([size[0] / 2 + 8, size[1] / 2 + 6], vk::Format::R32G32_SFLOAT, false, false)?,
+            target: ctx.image(if regions { [size[0] + 10, size[1] + 8] } else { size }, format, false, false)?,
+            motion: ctx.image([size[0] / 2 + 8, size[1] / 2 + 6], vk::Format::R32G32_SFLOAT, true, false)?,
             depth: ctx.image([size[0] + 8, size[1] + 6], vk::Format::R32_SFLOAT, false, false)?,
         })
     }
@@ -515,7 +578,10 @@ fn sampled_increase(baseline: &[HeapBudget], current: &[HeapBudget]) -> u64 {
     current.iter().zip(baseline).filter(|(b, _)| b.device_local).map(|(b, a)| b.usage.saturating_sub(a.usage)).sum()
 }
 fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, output: &Path, options: CaseOptions) -> Result<(), String> {
-    let CaseOptions { precision, format, engine: engine_mode } = options;
+    let CaseOptions { precision, format, engine: engine_mode, sampled, point, regions } = options;
+    if ((sampled || regions) && !engine_mode) || (point && !sampled) {
+        return Err("sampled/region fixtures require engine inputs; point requires sampled motion".into());
+    }
     if engine_mode && size.iter().any(|&v| v < 2) {
         return Err("engine fixtures require an extent of at least 2x2".into());
     }
@@ -525,8 +591,19 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
     let initial = ctx.heap_budgets();
     check_free(&initial, limit)?;
     let mut sampled_peak = sampled_increase(&dev.before_device, &initial);
-    let image = ctx.image(size, format.vk(), false, false)?;
-    let engine = if engine_mode { Some(EngineFixtures::new(&ctx, size, format.vk())?) } else { None };
+    let image = ctx.image(if regions { [size[0] + 8, size[1] + 6] } else { size }, format.vk(), false, false)?;
+    let engine = if engine_mode { Some(EngineFixtures::new(&ctx, size, format.vk(), regions)?) } else { None };
+    let colour_region = fixture_region(&image, size, if regions { [3, 2] } else { [0; 2] });
+    let target_region = engine.as_ref().map(|e| fixture_region(&e.target, size, if regions { [5, 4] } else { [0; 2] }));
+    colour_region.validate()?;
+    if let Some(target) = target_region {
+        target.validate()?;
+    }
+    let crop = if regions && host == "original" {
+        Some(CropFixtures { input: ctx.image(size, format.vk(), false, false)?, output: ctx.image(size, format.vk(), false, false)? })
+    } else {
+        None
+    };
     let mut stage = ctx.buffer(16 << 20, MemoryKind::Staging)?;
     let fixture_live = ctx.allocation_stats().live_bytes;
     sampled_peak = sampled_peak.max(sampled_increase(&dev.before_device, &ctx.heap_budgets()));
@@ -538,6 +615,11 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
                 for image in [&e.target, &e.motion, &e.depth] {
                     barrier(ctx.device(), cmd, image.raw(), true);
                 }
+                ctx.device().cmd_clear_color_image(cmd, e.target.raw(), vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range()]);
+            }
+            if let Some(c) = &crop {
+                barrier(ctx.device(), cmd, c.input.raw(), true);
+                barrier(ctx.device(), cmd, c.output.raw(), true);
             }
             Ok(())
         })
@@ -568,6 +650,16 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
                 },
             )
         }?;
+        if sampled {
+            let e = engine.as_ref().ok_or("sampled motion requires engine fixtures")?;
+            // SAFETY: immutable test image survives runtime and all completed,
+            // freed submit command pools; setup runs before frame recording.
+            unsafe {
+                let sampling = if point { Sampling::Point } else { Sampling::Temporal };
+                let view = SampledView::new(&ctx, e.motion_region(size), vk::ImageUsageFlags::SAMPLED, sampling)?;
+                runtime.owner_mut().ok_or("AMD runtime has no built frame")?.set_sampled_motion(Some(view))?;
+            }
+        }
         if let Some(notice) = runtime.cache_notice() {
             eprintln!("AMD shader cache: {notice}");
         }
@@ -584,7 +676,7 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
         )?);
     }
     println!(
-        "build host={host} model={} size={}x{} history={} format={} engine={engine_mode} wall_ms={:.3}",
+        "build host={host} model={} size={}x{} history={} format={} engine={engine_mode} sampled={sampled} point={point} regions={regions} wall_ms={:.3}",
         model.name(),
         size[0],
         size[1],
@@ -618,7 +710,6 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
                     let c = Controls { style: frame % 3, intensity: if frame == 4 { 1.3 } else { 1. }, ..Controls::default() };
                     // Domain changes close history/restart the seed without
                     // applying a colour transform inside either network host.
-                    let target = engine.as_ref().map(|e| Region::whole(e.target.raw(), format.vk(), size));
                     let motion = engine.as_ref().map_or(Motion::Estimate, |e| Motion::EngineRegion {
                         source: e.motion_region(size),
                         scale: [1. / size[0] as f32, 1. / size[1] as f32],
@@ -626,17 +717,20 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
                     let depth = engine.as_ref().filter(|_| have_depth).map(|e| Depth { source: e.depth_region(size), inverted: frame % 2 != 0 });
                     owner.begin_frame(
                         cmd,
-                        Frame { colour: Region::whole(image.raw(), format.vk(), size), target },
+                        Frame { colour: colour_region, target: target_region },
                         &c,
                         &Temporal { motion, depth, reset: frame == 0 || frame == 3, reversible: if frame < 4 { 0 } else { 2 }, ..Temporal::default() },
                     )?;
                     owner.record_graph(cmd)?;
                     owner.end(cmd)?;
                 } else if let Some(o) = &original {
+                    if let Some(c) = &crop {
+                        copy_region(&ctx, cmd, colour_region, Region::whole(c.input.raw(), format.vk(), size));
+                    }
                     let f = CardFrame {
                         command: cmd.as_raw(),
-                        colour: image.raw().as_raw(),
-                        target: engine.as_ref().map_or(0, |e| e.target.raw().as_raw()),
+                        colour: crop.as_ref().map_or(image.raw(), |c| c.input.raw()).as_raw(),
+                        target: crop.as_ref().map_or_else(|| engine.as_ref().map_or(0, |e| e.target.raw().as_raw()), |c| c.output.raw().as_raw()),
                         motion: engine.as_ref().map_or(0, |e| e.motion.raw().as_raw()),
                         depth: engine.as_ref().filter(|_| have_depth).map_or(0, |e| e.depth.raw().as_raw()),
                         width: size[0],
@@ -645,6 +739,9 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
                     };
                     if (o.record)(o.ptr, &f) != 0 {
                         return Err(CStr::from_ptr((o.error)()).to_string_lossy().into_owned());
+                    }
+                    if let Some(c) = &crop {
+                        copy_region(&ctx, cmd, Region::whole(c.output.raw(), format.vk(), size), target_region.ok_or("region fixtures need a target")?);
                     }
                 }
                 ctx.device().cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries.raw, 1);
@@ -660,6 +757,9 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
         let gpu = (stamps[1].wrapping_sub(stamps[0]) & mask) as f64 * f64::from(ctx.support.properties.limits.timestamp_period) / 1e6;
         let answer = engine.as_ref().map_or(&image, |e| &e.target);
         let sha = transfer(&ctx, answer, &mut stage, frame, Some(&output.join(format!("frame-{frame}.raw"))))?;
+        if regions {
+            check_zero_border(&output.join(format!("frame-{frame}.raw")), target_region.ok_or("region fixtures need a target")?, format.bytes())?;
+        }
         if engine_mode {
             let path = output.join("source-preservation.raw");
             let after = transfer(&ctx, &image, &mut stage, frame, Some(&path))?;
@@ -688,6 +788,7 @@ fn case(host: &str, folder: &Path, model: Model, size: [u32; 2], limit: u64, out
     drop(stage);
     drop(image);
     drop(engine);
+    drop(crop);
     drop(queries);
     let stats = ctx.allocation_stats();
     let peak = if host == "original" { fixture_live + cpp_peak } else { stats.peak_bytes };
@@ -761,6 +862,7 @@ fn main() -> Result<(), String> {
         // SAFETY: test-only library loading/ABI query creates no Vulkan object.
         unsafe {
             let library = libloading::Library::new(Path::new(&args[1]).join("original-host.so")).map_err(|e| e.to_string())?;
+            check_abi(&library)?;
             let size: libloading::Symbol<'_, unsafe extern "C" fn() -> u32> = library.get(b"nfamd_config_size\0").map_err(|e| e.to_string())?;
             if size() as usize != std::mem::size_of::<CardConfig>() {
                 return Err("original host ABI size mismatch".into());
@@ -776,11 +878,16 @@ fn main() -> Result<(), String> {
         println!("Original host library/ABI loaded; no Vulkan object or shader");
         return Ok(());
     }
-    if matches!(args.len(), 3 | 4) && matches!(args[0].as_str(), "compare" | "compare-formats" | "compare-engine") {
+    if matches!(args.len(), 3 | 4)
+        && matches!(args[0].as_str(), "compare" | "compare-formats" | "compare-engine" | "compare-sampled" | "compare-point" | "compare-regions")
+    {
         let folder = std::fs::canonicalize(&args[1]).map_err(|e| e.to_string())?;
         let report_path = folder.join(match args[0].as_str() {
             "compare-formats" => "comparison-formats.txt",
             "compare-engine" => "comparison-engine.txt",
+            "compare-sampled" => "comparison-sampled.txt",
+            "compare-point" => "comparison-point.txt",
+            "compare-regions" => "comparison-regions.txt",
             _ => "comparison.txt",
         });
         let mut report = File::create(&report_path).map_err(|e| e.to_string())?;
@@ -812,7 +919,13 @@ fn main() -> Result<(), String> {
                                 .arg(temp.path().join(host))
                                 .arg(precision_name(*precision))
                                 .arg(format.name())
-                                .arg(if args[0] == "compare-engine" { "engine" } else { "estimate" })
+                                .arg(match args[0].as_str() {
+                                    "compare-engine" => "engine",
+                                    "compare-sampled" => "sampled",
+                                    "compare-point" => "point",
+                                    "compare-regions" => "regions",
+                                    _ => "estimate",
+                                })
                                 .output()
                                 .map_err(|e| e.to_string())?;
                             report.write_all(&output.stdout).map_err(|e| e.to_string())?;
@@ -856,7 +969,7 @@ fn main() -> Result<(), String> {
     }
     if !matches!(args.len(), 7..=10) || !matches!(args[0].as_str(), "rust" | "original") {
         return Err(
-            "usage: card --probe | --check-bundle FOLDER | compare|compare-formats|compare-engine FOLDER LIMIT_MIB [16|32] | rust|original FOLDER CC_MODEL WIDTH HEIGHT LIMIT_MIB OUTPUT_DIR [16|32 [FORMAT [engine|estimate]]]".into()
+            "usage: card --probe | --check-bundle FOLDER | compare|compare-formats|compare-engine|compare-sampled|compare-point|compare-regions FOLDER LIMIT_MIB [16|32] | rust|original FOLDER CC_MODEL WIDTH HEIGHT LIMIT_MIB OUTPUT_DIR [16|32 [FORMAT [engine|sampled|point|regions|estimate]]]".into()
         );
     }
     let number = |i: usize| args[i].parse::<u32>().map_err(|e| e.to_string());
@@ -877,13 +990,16 @@ fn main() -> Result<(), String> {
             format: if args.len() >= 9 { FixtureFormat::parse(&args[8])? } else { FixtureFormat::Float32 },
             engine: if args.len() == 10 {
                 match args[9].as_str() {
-                    "engine" => true,
+                    "engine" | "sampled" | "point" | "regions" => true,
                     "estimate" => false,
-                    _ => return Err("motion fixture must be engine or estimate".into()),
+                    _ => return Err("motion fixture must be engine, sampled, point, regions or estimate".into()),
                 }
             } else {
                 false
             },
+            sampled: args.len() == 10 && matches!(args[9].as_str(), "sampled" | "point"),
+            point: args.len() == 10 && args[9] == "point",
+            regions: args.len() == 10 && args[9] == "regions",
         },
     )
 }
@@ -891,6 +1007,25 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn neural_region_border_check_detects_writes_outside_crop_and_truncated_output() {
+        let root = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tracker")).unwrap();
+        let path = root.path().join("pixels.raw");
+        let region = Region { origin: [1, 1], size: [2, 2], ..Region::whole(vk::Image::from_raw(1), vk::Format::R8G8B8A8_UNORM, [6, 5]) };
+        let mut bytes = vec![0u8; 6 * 5 * 4];
+        for y in 1..3 {
+            for x in 1..3 {
+                bytes[(y * 6 + x) * 4..(y * 6 + x + 1) * 4].fill(137);
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        check_zero_border(&path, region, 4).unwrap();
+        bytes[0] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(check_zero_border(&path, region, 4).unwrap_err().contains("0,0"));
+        std::fs::write(&path, &bytes[..3]).unwrap();
+        assert!(check_zero_border(&path, region, 4).is_err());
+    }
     #[test]
     fn fixture_formats_preserve_alpha_channel_order_and_raw_srgb_bytes() {
         let p = [0., 0.5, 1., 0.25];
@@ -986,7 +1121,7 @@ mod tests {
             assert_eq!(pixel(x, y, 3), pixel(x + 1, y, 0));
             assert_eq!(pixel(x, y, 5), pixel(x + 3, y, 0));
         }
-        assert_eq!(std::mem::size_of::<CardConfig>(), 72);
+        assert_eq!(std::mem::size_of::<CardConfig>(), 80);
         assert_eq!(std::mem::size_of::<CardFrame>(), 56);
     }
     #[test]
