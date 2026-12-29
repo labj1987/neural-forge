@@ -380,6 +380,7 @@ sources at build time: `usr/share/doc/neural-forge/THIRD_PARTY_LICENSES.txt`.
 | sysinfo | 0.31.4 | MIT | https://github.com/GuillaumeGomez/sysinfo |
 | taffy | 0.15.1 | MIT | https://github.com/DioxusLabs/taffy |
 | target-features | 0.1.6 | MIT OR Apache-2.0 | https://github.com/calebzulawski/target-features |
+| tempfile | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | tendril | 0.4.3 | MIT/Apache-2.0 | https://github.com/servo/tendril |
 | termcolor | 1.4.1 | Unlicense OR MIT | https://github.com/BurntSushi/termcolor |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |

@@ -6,7 +6,7 @@ The Rust network source is reused from peng-nrport commit
 9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1.
 
 OpenDLSS-NR's MIT copyright and permission notice remain in
-crates/network/LICENSE-MIT, crates/ptx/LICENSE and third_party/opendlss-nr/LICENSE.
+crates/network/LICENSE-MIT and crates/ptx/LICENSE.
 Its original NOTICE is retained beside each. Its authors retain their credit
 and rights. Neural Forge's model preparation and frame adaptation remain AGPL.
 See ATTRIBUTION.md for the other incorporated works and their licence notices.
@@ -23,7 +23,14 @@ the per-device runtime and profiling adapter remain AGPL-3.0-or-later.
 No NVIDIA software or model weights are included.
 
 The native application facade now uses the Rust network and per-device loader
-tables; the former C++ sources remain uncompiled pending final comparison.
+tables. The C++ source and native toolchain have been retired after comparison.
 Boundary-capture scheduling and deferred state publication are adapted from
 OpenDLSS-NR's MIT graph; the application's capture readback/ownership adapter
 remains AGPL-3.0-or-later.
+
+The RDNA 4 Rust network/model pack preparation in crates/amd-network is reused
+from peng-nfamd (amd-rdna4), derived from DLSSNR-AMD v0.1.2-alpha-hotfix
+abefa733b86ade1a494f1a1d333a01c81adf4720, Copyright (c) 2026 mochizuki0323.
+Its original MIT licence is retained in crates/amd-network/LICENSE-MIT.
+The shaders and structural tables retain that notice; no base model weights or
+NVIDIA DLL are redistributed. This import alone does not enable AMD in the layer.

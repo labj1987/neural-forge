@@ -31,7 +31,7 @@ flowchart LR
 | Part | Crate | What it does |
 |---|---|---|
 | Vulkan layer, inside the game | `crates/layer` | Hooks device creation, command recording, `vkQueueSubmit` and `vkQueuePresentKHR`. Holds DLSS's input and runs the network on it before the upscaler; after the upscaler, captures frames, answers them with the network on a thread of its own (`preupscale/native_post.rs`) and composites the answer back. x86_64 only. |
-| Network | `crates/native`, `crates/network` | Rust implementation of the OpenDLSS-NR graph and device owners, with GLSL and Rust-generated PTX kernels: loads the extracted weights, records the graph, runs it on the game's device. The final facade comparison and unfused diagnostics remain under development; see `.tracker/NFRUST-REPORT.md`. |
+| Network | `crates/native`, `crates/network` | Rust implementation of the OpenDLSS-NR graph and device owners, with GLSL and Rust-generated PTX kernels: loads the extracted weights, records the graph, runs it on the game's device. The native facade passed frozen-oracle comparison; see `.tracker/NFRUST-REPORT.md` for evidence and remaining driver work. |
 | GUI | `crates/gui` | Settings app (GPUI, through gpui-kit). Reads and writes live settings in shared memory, shows status, extracts the model. |
 | CLI | `crates/cli` | `neural-forge-cli`: install, model extraction, `doctor`, profiles, and `shmctl` for live settings. |
 | Supervisor | `crates/supervisor` | Library shared by GUI and CLI: paths, config, the channel's path, the model's extraction, installs the layer. |
@@ -851,8 +851,8 @@ Clarity r64 0.43 (LESSONS.md, "November 9: sharpening the finished frame").
 
 ## 6. The network
 
-`crates/native` (the network's C++ from OpenDLSS-NR, in `third_party/opendlss-nr`, `cpp/nf_native.cpp` glue, kernels built and embedded
-by `build.rs`; the model directory is read and checked in Rust, `src/model_file.rs`, and the C++ gets its tensor table),
+`crates/native` (the native API facade over `crates/network`'s Rust graph and device owners;
+committed SPIR-V and Rust-generated PTX, with model directories validated in Rust),
 `crates/layer/src/preupscale/native.rs` (the loader, the per-device state, the hold).
 
 - **Device setup** (`create_device`): on an NVIDIA device with the pre-upscaler path on, the layer

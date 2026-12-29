@@ -9,6 +9,7 @@ members = [
     "crates/native",
     "crates/model",
     "crates/network",
+    "crates/amd-network",
     "crates/cache-replay",
     "crates/ptx",
     "crates/xtask",

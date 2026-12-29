@@ -28,7 +28,6 @@ publish = false
 workspace = true
 
 [dependencies]
-bindgen = "0.73.2"
 clap = { version = "4.5.8", features = ["derive"] }
 env_logger = "0.11.3"
 imara-diff = "0.2.0"

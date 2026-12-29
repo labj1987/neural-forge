@@ -362,12 +362,14 @@ fn cmd_extract_model(source: &str, network: Option<Network>) -> ExitCode {
     use neural_forge_supervisor::model;
     let root = model::model_dir();
     let (source, root) = (std::path::Path::new(source), std::path::Path::new(&root));
-    let result = match network {
-        Some(network) => model::extract(source, root, network).map(|done| model::ExtractedAll { networks: vec![done], refused: Vec::new() }),
-        None => model::extract_all(source, root),
-    };
+    let result = model::extract_and_prepare(source, root, network);
     match result {
-        Ok(all) => {
+        Ok(setup) => {
+            match setup.amd {
+                Ok(prepared) => println!("Prepared {} AMD model packs from the same DLL.", prepared.len()),
+                Err(why) => eprintln!("AMD models not prepared: {why}"),
+            }
+            let all = setup.extracted;
             for done in &all.networks {
                 println!("extracted the {} of build {} ({} tensors, {} bytes) to {}", done.network, done.build, done.tensors, done.bytes, done.dir.display());
                 if !done.verified {

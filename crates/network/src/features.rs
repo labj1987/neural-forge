@@ -1,7 +1,8 @@
 //! Feature structures newer than ash 0.38's registry snapshot.
 //!
 //! Transcribed from the pinned Khronos Vulkan-Headers (MIT), not a second
-//! Vulkan binding. Keep the ABI test against those headers until their removal.
+//! Vulkan binding. Header ABI comparison passed before native headers were retired;
+//! the fixed x86_64 ABI assertions below remain compiler-independent.
 use ash::vk;
 use std::ffi::c_void;
 
@@ -73,63 +74,5 @@ mod tests {
         assert_eq!(align_of::<PhysicalDeviceShaderFloat8FeaturesEXT>(), 8);
         assert_eq!(offset_of!(PhysicalDeviceShaderFloat8FeaturesEXT, shader_float8), 16);
         assert_eq!(offset_of!(PhysicalDeviceShaderFloat8FeaturesEXT, shader_float8_cooperative_matrix), 20);
-    }
-
-    /// One-time migration evidence, explicitly run while the pinned C headers
-    /// exist. Ordinary Rust builds/tests never need a C compiler or the headers.
-    #[test]
-    #[ignore = "migration ABI proof requires the pinned Khronos headers and a C compiler"]
-    fn layout_matches_khronos_headers() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let headers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/native/Vulkan-Headers/include");
-        let mut cc = Command::new("cc")
-            .args(["-std=c11", "-x", "c", "-fsyntax-only", "-I"])
-            .arg(headers)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("C compiler for the one-time Khronos ABI comparison");
-        let mut input = cc.stdin.take().unwrap();
-        writeln!(input, "#include <stddef.h>\n#include <vulkan/vulkan_core.h>\n#include <vulkan/vk_layer.h>").unwrap();
-        for (name, kind) in [
-            ("VkLayerDeviceCreateInfo", vk::StructureType::LOADER_DEVICE_CREATE_INFO),
-            ("VkLayerInstanceCreateInfo", vk::StructureType::LOADER_INSTANCE_CREATE_INFO),
-        ] {
-            writeln!(input, "_Static_assert(sizeof({name}) == {}, \"loader node size\");", vulkan_layer::loader_create_info_size(kind).unwrap()).unwrap();
-        }
-        macro_rules! check {
-            ($ty:ident, $c:literal, $($field:ident => $cf:literal),+) => {{
-                writeln!(input, "_Static_assert(sizeof({}) == {}, \"size\");", $c, size_of::<$ty>()).unwrap();
-                writeln!(input, "_Static_assert(_Alignof({}) == {}, \"align\");", $c, align_of::<$ty>()).unwrap();
-                $(writeln!(input, "_Static_assert(offsetof({}, {}) == {}, \"offset\");", $c, $cf, offset_of!($ty, $field)).unwrap();)+
-            }};
-        }
-        check!(PhysicalDeviceCooperativeMatrix2FeaturesNV, "VkPhysicalDeviceCooperativeMatrix2FeaturesNV",
-            s_type => "sType", p_next => "pNext",
-            cooperative_matrix_workgroup_scope => "cooperativeMatrixWorkgroupScope",
-            cooperative_matrix_flexible_dimensions => "cooperativeMatrixFlexibleDimensions",
-            cooperative_matrix_reductions => "cooperativeMatrixReductions",
-            cooperative_matrix_conversions => "cooperativeMatrixConversions",
-            cooperative_matrix_per_element_operations => "cooperativeMatrixPerElementOperations",
-            cooperative_matrix_tensor_addressing => "cooperativeMatrixTensorAddressing",
-            cooperative_matrix_block_loads => "cooperativeMatrixBlockLoads");
-        check!(PhysicalDeviceShaderFloat8FeaturesEXT, "VkPhysicalDeviceShaderFloat8FeaturesEXT",
-            s_type => "sType", p_next => "pNext", shader_float8 => "shaderFloat8",
-            shader_float8_cooperative_matrix => "shaderFloat8CooperativeMatrix");
-        writeln!(
-            input,
-            "_Static_assert(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV == {}, \"sType\");",
-            PhysicalDeviceCooperativeMatrix2FeaturesNV::default().s_type.as_raw()
-        )
-        .unwrap();
-        writeln!(
-            input,
-            "_Static_assert(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT == {}, \"sType\");",
-            PhysicalDeviceShaderFloat8FeaturesEXT::default().s_type.as_raw()
-        )
-        .unwrap();
-        drop(input);
-        assert!(cc.wait().unwrap().success(), "Rust layout differs from Khronos headers");
     }
 }

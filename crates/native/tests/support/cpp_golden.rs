@@ -56,7 +56,7 @@ functions! {
     nf_golden_graph_commands(n: *const c_void) -> vk::CommandBuffer;
     nf_golden_record_graph(n: *mut c_void, cmd: vk::CommandBuffer, err: *mut c_char, len: usize) -> u32;
     nf_golden_chain_timeouts(n: *const c_void, at: *mut c_char, len: usize) -> u32;
-    nf_golden_set_captures(n: *mut c_void, boundaries: u32, intermediates: u32) -> ();
+    nf_golden_set_captures(n: *mut c_void, boundaries: u32, reserved: u32) -> ();
     nf_golden_captures(n: *const c_void, slot: u32, out: *mut c_char, len: usize) -> ();
     nf_golden_capture(n: *mut c_void, slot: u32, name: *const c_char, out: *mut c_void, bytes: usize, err: *mut c_char, len: usize) -> u32;
     nf_golden_close(n: *mut c_void) -> ();
@@ -73,9 +73,9 @@ pub struct Network<'a> {
     device: &'a ash::Device,
 }
 impl<'a> Network<'a> {
-    pub fn set_captures(&mut self, boundaries: bool, intermediates: bool) {
+    pub fn set_captures(&mut self, boundaries: bool) {
         // SAFETY: live frozen owner; changes only its next-build options.
-        unsafe { nf_golden_set_captures(self.raw, u32::from(boundaries), u32::from(intermediates)) };
+        unsafe { nf_golden_set_captures(self.raw, u32::from(boundaries), 0) };
     }
     pub fn captures(&self, slot: u32) -> Vec<neural_forge_native::Capture> {
         let mut out = vec![0; 1 << 20];

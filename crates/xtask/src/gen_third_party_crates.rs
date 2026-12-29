@@ -37,9 +37,9 @@ type Native = (&'static str, &'static str, &'static [&'static str], &'static str
 
 /// The native code compiled into the layer, and other non-crate works the binaries embed.
 const NATIVE: &[Native] = &[(
-    "OpenDLSS-NR and Khronos Vulkan declarations",
+    "OpenDLSS-NR, DLSSNR-AMD and Khronos Vulkan declarations",
     "MIT",
-    &["crates/network/LICENSE-MIT", "crates/network/NOTICE", "crates/ptx/LICENSE", "crates/ptx/NOTICE"],
+    &["crates/network/LICENSE-MIT", "crates/network/NOTICE", "crates/ptx/LICENSE", "crates/ptx/NOTICE", "crates/amd-network/LICENSE-MIT"],
     "Rust network, embedded shaders and generated PTX in the Vulkan layer",
 )];
 

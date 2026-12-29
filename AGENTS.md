@@ -39,16 +39,20 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 
 - Normal builds embed committed SPIR-V and Rust-generated PTX without a C++ compiler,
   volk or Vulkan headers. The application's `crates/native` facade calls the Rust graph and device owners
-  in `crates/network`, transferred from the accepted PengVIn port. Run `cargo xtask fetch-native-tools`
-  for shader development and migration ABI checks: the task still fetches the pinned glslang,
-  Vulkan-Headers and volk into `tools/native/`. The uncompiled C++ sources remain in
-  `third_party/opendlss-nr` and `crates/native/cpp` until the final native API comparison is proven;
-  `.tracker/NFRUST-REPORT.md` records the remaining transfer work. OpenDLSS-NR's Rust source and shaders
-  stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`, and `crates/ptx/LICENSE` and `NOTICE`).
+  in `crates/network`, transferred from the accepted PengVIn port. C++ sources and the native
+  header/volk toolchain are retired after the frozen-oracle comparison. Shader development alone uses
+  `cargo xtask fetch-shader-tools` (pinned glslang); normal builds fetch nothing.
+  OpenDLSS-NR's Rust source and shaders stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`,
+  and `crates/ptx/LICENSE` and `NOTICE`).
   Record notable changes in CHANGELOG.md and credit later upstream OpenDLSS-NR ports by commit.
   Its PTX generators are Rust (`crates/ptx` and `crates/network/ptx`): after a kernel change,
   diff the generated PTX against the previous code's
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
+- The imported RDNA 4 implementation is `crates/amd-network`, from the accepted `peng-nfamd`
+  worktree. Keep its MIT notice, committed shaders and tested model preparation. The shared Setup/CLI
+  operation prepares packs from the same explicit user DLL. It is not selected by the layer yet:
+  `.tracker/NFRUST-REPORT.md` records the missing record-authorized evaluate boundary and frame connection.
+  Its shader assets are checked by `cargo xtask check-amd-shaders` (and `--self-test`).
 - The Rust graph's counter edges and activation lifetimes change together: launches between actual
   barriers share an arena epoch even when their host calls are in order. The split MLP's internal E4
   conversion follows the native GLSL's non-saturating overflow; replacing it with a saturating conversion
@@ -56,12 +60,11 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `check-shaders` includes local GLSL helpers in each including shader's receipt.
 - The Rust device negotiation is in `crates/network/src/device_contract.rs`.
   Keep ash as the single Vulkan binding. `features.rs` defines the two required
-  newer feature structures from the pinned Khronos headers; its ignored
-  `layout_matches_khronos_headers` test is the one-time migration ABI check.
-  `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs` regenerates
-  the committed size table, with a one-time C layout probe against the pinned
-  headers for nodes newer than ash. Normal Rust builds use the committed table
-  without those tools. Reuse the layer framework's loader node layouts.
+  newer feature structures transcribed from Khronos, with fixed ABI assertions. Their size and layout
+  were compared with the pinned headers before those were retired; evidence is in the tracker.
+  `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs` regenerates the ash size queries,
+  retaining the committed receipt for newer opaque nodes. Reuse the layer framework's loader layouts.
+  Its loader ABI is frozen Rust; hook regeneration uses the committed XML registry, without headers or libclang.
 - The layer framework (`vulkan-layer`, Google's vk-layer-for-rust, Apache-2.0) is this project's own too, in
   `third_party/vk-layer-for-rust`: its own workspace, excluded from the root one. Edit it there directly and
   mark each file changed for the first time with a "Modified for Neural Forge" note (Apache-2.0 asks for one);
@@ -81,7 +84,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   no version bump, no release). main is branch-protected and requires the status "check / build" on the
   commit: a workflow's own check runs are filed under the commit it started from, so the land job records
   the passed check.yml result on the bump commit (Checks API, linked to the run) before it pushes, and retries a
-  refused push with growing waits (protection can lag the recorded check by a few seconds). Vulkan-Headers and volk are pinned to the same `vulkan-sdk-*` tag. It keeps
+  refused push with growing waits (protection can lag the recorded check by a few seconds). It keeps
   one issue about pins behind upstream, left open only when a bump failed; it must never comment or open
   more than that one (each notification is an email).
 - `cargo test` and `cargo build --release` build every crate (x86_64 Linux only; there is no
@@ -135,7 +138,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   `crates/model/src/model_shape.rs` (names and byte lengths): `WEIGHTS_HT` for the full network
   (`EXPECTED`, 71 blocks), `WEIGHTS_CC_SMALL_FP8` for the small one (`EXPECTED_SMALL`, 31 blocks,
   `--network small`). The graph picks its block ranges from the model's block count
-  (`nr::Topology` in `third_party/opendlss-nr/src/nr_graph.*`); a third network needs a new `Topology` and stage table. That table
+  (`neural_forge_network::topology`); a third network needs a new `Topology` and stage table. That table
   changes together with the graph: regenerate it with `cargo xtask gen-model-shape` when the graph takes a new network. `VERIFIED` only marks the networks and builds compared with
   NVIDIA's runtime; it gates nothing.
 

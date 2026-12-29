@@ -1,8 +1,10 @@
 # Neural Forge changelog
 
 Development work (not released): the network now runs through the Rust native
-backend. Final comparison and diagnostic transfer are still in progress; this
-does not record a release or claim open-driver support.
+backend, with byte-exact frozen-oracle comparisons and paired timing checks complete.
+The C++ backend and its build toolchain are removed. This does not record a release
+or claim open-driver support. AMD model preparation and driver diagnostics are
+being connected; the AMD frame path remains under development.
 
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that

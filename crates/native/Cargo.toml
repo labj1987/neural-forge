@@ -7,7 +7,6 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Rust native network on the application's Vulkan device"
-build = false
 
 [lints]
 workspace = true

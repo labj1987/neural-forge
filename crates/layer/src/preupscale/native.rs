@@ -711,7 +711,7 @@ fn failed_miss(why: &str, dead: bool) -> &'static str {
     }
 }
 
-/// The words of `nf_native_open`'s refusal while another network is open in the process (crates/native/cpp/nf_native.cpp).
+/// The words of `nf_native_open`'s refusal while another network is open in the process (crates/native/src/lib.rs).
 const OPEN_ELSEWHERE: &str = "another network is open in this process";
 
 /// This process's loaders by device ([`Loader::register`]), for [`Loader::lend`].

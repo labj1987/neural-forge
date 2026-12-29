@@ -1,16 +1,14 @@
 //! Reports, and updates, the pinned versions Dependabot cannot see.
 //!
-//! The pins: the native toolchain in crates/xtask/src/fetch_native_tools.rs, cargo-deny in crates/xtask/src/cargo_deny.rs,
+//! The pins: the shader development compiler in crates/xtask/src/fetch_shader_tools.rs, cargo-deny in crates/xtask/src/cargo_deny.rs,
 //! appimagetool and the AppImage runtime in build-appimage.sh, and the Rust toolchain in
 //! rust-toolchain.toml. (GitHub Actions are pinned by SHA and updated by Dependabot; Cargo crates by
 //! Dependabot.) Each is compared with upstream's newest release or tag through the GitHub API
-//! ($GITHUB_TOKEN raises its rate limit). Vulkan-Headers and volk follow the Vulkan SDK releases
-//! (vulkan-sdk-* tags), not Khronos's weekly spec-update tags: both are pinned to the same SDK, the newest
-//! one both repositories have tagged, so the headers and the loader always come from one SDK.
+//! ($GITHUB_TOKEN raises its rate limit).
 //!
 //! ```text
 //! cargo xtask check-pins               print a Markdown report; exit 0 when every pin is current, 10 when one
-//!                                      is behind (or Vulkan-Headers and volk name different SDKs), 1 when
+//!                                      is behind, 1 when
 //!                                      upstream could not be asked or named no version to compare with (a pin
 //!                                      that cannot be checked is never current)
 //! cargo xtask check-pins --bump        the same check, then move every pin that is behind to upstream's version:
@@ -27,7 +25,7 @@
 pub(crate) mod http;
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 const BEHIND: u8 = 10;
@@ -38,13 +36,12 @@ const BROKEN: u8 = 4;
 
 /// Every file a pin is named in, by the short name the rewrites use.
 const FILES: [(&str, &str); 5] = [
-    ("fetch", "crates/xtask/src/fetch_native_tools.rs"),
+    ("fetch", "crates/xtask/src/fetch_shader_tools.rs"),
     ("build", "build-appimage.sh"),
     ("toolchain", "rust-toolchain.toml"),
     ("deny", "crates/xtask/src/cargo_deny.rs"),
     ("attribution", "ATTRIBUTION.md"),
 ];
-const SDK: &str = "Vulkan SDK (Vulkan-Headers = volk)";
 const USER_AGENT: &str = "neural-forge-pin-check";
 
 type Res<T> = Result<T, String>;
@@ -76,14 +73,12 @@ type Sha<'a> = &'a dyn Fn(&str) -> Res<String>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Release,
-    Sdk,
 }
 
 impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Release => "release",
-            Kind::Sdk => "sdk",
         }
     }
 }
@@ -93,7 +88,6 @@ enum State {
     Behind,
     Current,
     Unknown,
-    Mismatch,
 }
 
 #[derive(Clone, Debug)]
@@ -154,12 +148,9 @@ fn one(pattern: &str, text: &str, what: &str, multiline: bool) -> Res<String> {
 
 fn pins(texts: &Texts) -> Res<Vec<Pin>> {
     let (fetch, build, toolchain, deny) = (&texts["fetch"], &texts["build"], &texts["toolchain"], &texts["deny"]);
-    let sdk_repos = "KhronosGroup/Vulkan-Headers zeux/volk";
     let mk = |name: &str, pinned: String, kind: Kind, repo: &str| Pin { name: name.into(), pinned, kind, repo: repo.into() };
     Ok(vec![
         mk("glslang", one(r"glslang/releases/download/([^/]+)/", fetch, "glslang", false)?, Kind::Release, "KhronosGroup/glslang"),
-        mk("Vulkan-Headers", one(r"Vulkan-Headers/archive/refs/tags/(vulkan-sdk-[0-9.]+)\.tar", fetch, "Vulkan-Headers", false)?, Kind::Sdk, sdk_repos),
-        mk("volk", one(r"volk/archive/refs/tags/(vulkan-sdk-[0-9.]+)\.tar", fetch, "volk", false)?, Kind::Sdk, sdk_repos),
         mk("cargo-deny", one(r#"^const CARGO_DENY_VERSION: &str = "([^"]+)""#, deny, "cargo-deny", true)?, Kind::Release, "EmbarkStudios/cargo-deny"),
         mk("appimagetool", one(r#"^APPIMAGETOOL_VERSION="([^"]+)""#, build, "appimagetool", true)?, Kind::Release, "AppImage/appimagetool"),
         mk("AppImage type2-runtime", one(r#"^RUNTIME_VERSION="([^"]+)""#, build, "type2-runtime", true)?, Kind::Release, "AppImage/type2-runtime"),
@@ -235,26 +226,7 @@ fn truthy(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Every tag of `repo` starting with `prefix` (matching-refs lists them all, unlike /tags' first page).
-fn tags(repo: &str, prefix: &str) -> UpRes<Vec<String>> {
-    let refs = json_list(api(&format!("repos/{repo}/git/matching-refs/tags/{prefix}"))?, repo)?;
-    refs.iter()
-        .map(|r| {
-            let name = field(r, "ref")?.as_str().ok_or("tag ref is not a string")?;
-            Ok(name.strip_prefix("refs/tags/").unwrap_or(name).to_string())
-        })
-        .collect()
-}
-
-/// The newest vulkan-sdk-* tag every repository has, so headers and loader come from one SDK.
-fn newest_common_sdk(per_repo: &[Vec<String>]) -> Option<String> {
-    let mut sets = per_repo.iter().map(|t| t.iter().cloned().collect::<BTreeSet<String>>());
-    let first = sets.next()?;
-    let common: Vec<String> = sets.fold(first, |acc, s| acc.intersection(&s).cloned().collect()).into_iter().collect();
-    newest(&common)
-}
-
-fn latest(kind: Kind, repo: &str, cache: &mut Option<Option<String>>) -> UpRes<Option<String>> {
+fn latest(kind: Kind, repo: &str, _cache: &mut Option<Option<String>>) -> UpRes<Option<String>> {
     match kind {
         Kind::Release => {
             let releases = json_list(api(&format!("repos/{repo}/releases?per_page=100"))?, repo)?;
@@ -266,13 +238,6 @@ fn latest(kind: Kind, repo: &str, cache: &mut Option<Option<String>>) -> UpRes<O
             }
             Ok(newest(&names))
         }
-        Kind::Sdk => {
-            if cache.is_none() {
-                let per_repo = repo.split_whitespace().map(|r| tags(r, "vulkan-sdk-")).collect::<UpRes<Vec<_>>>()?;
-                *cache = Some(newest_common_sdk(&per_repo));
-            }
-            Ok(cache.clone().flatten())
-        }
     }
 }
 
@@ -283,14 +248,6 @@ fn state(pinned: &str, upstream: Option<&str>) -> State {
         Some(u) if version_key(u) > version_key(pinned) => State::Behind,
         Some(_) => State::Current,
     }
-}
-
-/// The row that keeps Vulkan-Headers and volk on one SDK: current when both name the same tag.
-fn sdk_row(rows: &[Row]) -> Row {
-    let pinned = |name: &str| rows.iter().find(|r| r.name == name).map(|r| r.pinned.clone()).unwrap_or_default();
-    let (headers, volk) = (pinned("Vulkan-Headers"), pinned("volk"));
-    let st = if headers == volk { State::Current } else { State::Mismatch };
-    Row { name: SDK.into(), pinned: format!("{headers} = {volk}"), upstream: None, state: st }
 }
 
 fn report(rows: &[Row]) -> String {
@@ -310,9 +267,8 @@ fn report(rows: &[Row]) -> String {
             State::Behind => "**behind**",
             State::Current => "current",
             State::Unknown => "**unknown**",
-            State::Mismatch => "**mismatch**",
         };
-        let upstream = if r.name == SDK { "" } else { r.upstream.as_deref().unwrap_or("?") };
+        let upstream = r.upstream.as_deref().unwrap_or("?");
         lines.push(format!("| {} | {} | {} | {} |", r.name, r.pinned, upstream, shown));
     }
     lines.join("\n") + "\n"
@@ -323,7 +279,7 @@ fn exit_status(rows: &[Row], failed: &[String]) -> u8 {
     if !failed.is_empty() || rows.iter().any(|r| r.state == State::Unknown) {
         return 1;
     }
-    if rows.iter().any(|r| matches!(r.state, State::Behind | State::Mismatch)) {
+    if rows.iter().any(|r| r.state == State::Behind) {
         BEHIND
     } else {
         0
@@ -358,15 +314,11 @@ fn glslang_url(v: &str) -> String {
     format!("https://github.com/KhronosGroup/glslang/releases/download/{v}/glslang-{v}-linux-x86_64-release.tar.gz")
 }
 
-fn tag_url(repo: &str, v: &str) -> String {
-    format!("https://github.com/{repo}/archive/refs/tags/{v}.tar.gz")
-}
-
 fn deny_url(v: &str) -> String {
     format!("https://github.com/EmbarkStudios/cargo-deny/releases/download/{v}/cargo-deny-{v}-x86_64-unknown-linux-musl.tar.gz")
 }
 
-/// The `name|url|sha256|check` entry in fetch_native_tools.rs's PINS.
+/// The `name|url|sha256|check` entry in fetch_shader_tools.rs's PINS.
 fn fetch_line(texts: &Texts, name: &str) -> Res<Vec<String>> {
     let pattern = format!(r#"^\s*"({}\|[^"]+)""#, py_escape(name));
     let parts: Vec<String> = one(&pattern, &texts["fetch"], name, true)?.split('|').map(String::from).collect();
@@ -389,13 +341,6 @@ fn bump(texts: &mut Texts, name: &str, old: &str, new: &str, sha_of: Sha, sha_fi
             let sha = sha_of(&glslang_url(new))?;
             bump_fetch_pin(texts, name, &glslang_url(new), &sha)?;
             replace(texts, "fetch", &format!("glslang {old} ("), &format!("glslang {new} ("), 1)
-        }
-        "Vulkan-Headers" | "volk" => {
-            let repo = if name == "volk" { "zeux/volk" } else { "KhronosGroup/Vulkan-Headers" };
-            let sha = sha_of(&tag_url(repo, new))?;
-            bump_fetch_pin(texts, name, &tag_url(repo, new), &sha)?;
-            replace(texts, "fetch", &format!("{name} {old}"), &format!("{name} {new}"), 1)?;
-            replace(texts, "attribution", &format!("/{repo}) | {old} |"), &format!("/{repo}) | {new} |"), 1)
         }
         "cargo-deny" => {
             let sha = sha_of(&deny_url(new))?;
@@ -424,34 +369,24 @@ fn bump(texts: &mut Texts, name: &str, old: &str, new: &str, sha_of: Sha, sha_fi
     }
 }
 
-/// Bump every behind (or SDK-mismatched) pin in `texts`; returns one summary line per bump.
-/// The SDK pair always moves together, to the newest SDK both repositories have.
+/// Bump every behind pin, then verify all rewritten versions.
 fn bump_all(texts: &mut Texts, rows: &[Row], sha_of: Sha, sha_file: Sha) -> Res<Vec<String>> {
     let mut lines = Vec::new();
-    let mismatch = rows.iter().any(|r| r.name == SDK && r.state == State::Mismatch);
-    let is_sdk = |name: &str| matches!(name, "Vulkan-Headers" | "volk");
-    for r in rows.iter().filter(|r| r.name != SDK) {
-        let moves_with_sdk = is_sdk(&r.name) && mismatch && r.upstream.as_ref().is_some_and(|u| *u != r.pinned);
-        if r.state == State::Behind || moves_with_sdk {
-            let upstream = r.upstream.clone().unwrap_or_else(|| "None".into());
-            bump(texts, &r.name, &r.pinned, &upstream, sha_of, sha_file)?;
-            lines.push(format!("{}: {} -> {}", r.name, r.pinned, upstream));
-        }
+    for r in rows.iter().filter(|r| r.state == State::Behind) {
+        let upstream = r.upstream.as_deref().ok_or("behind pin has no upstream version")?;
+        bump(texts, &r.name, &r.pinned, upstream, sha_of, sha_file)?;
+        lines.push(format!("{}: {} -> {}", r.name, r.pinned, upstream));
     }
-    let after: BTreeMap<String, String> = pins(texts)?.into_iter().map(|p| (p.name, p.pinned)).collect();
-    for r in rows.iter().filter(|r| r.name != SDK) {
-        if (r.state == State::Behind || (is_sdk(&r.name) && mismatch)) && r.upstream.as_deref() != after.get(&r.name).map(String::as_str) {
-            let now = after.get(&r.name).cloned().unwrap_or_default();
-            return Err(format!("{}: still reads {now} after the bump to {}", r.name, r.upstream.as_deref().unwrap_or("None")));
+    let after: BTreeMap<_, _> = pins(texts)?.into_iter().map(|p| (p.name, p.pinned)).collect();
+    for r in rows.iter().filter(|r| r.state == State::Behind) {
+        if r.upstream.as_deref() != after.get(&r.name).map(String::as_str) {
+            return Err(format!("{}: version still differs after bump", r.name));
         }
-    }
-    if after["Vulkan-Headers"] != after["volk"] {
-        return Err(format!("Vulkan-Headers {} and volk {} would name different SDKs", after["Vulkan-Headers"], after["volk"]));
     }
     Ok(lines)
 }
 
-/// The rows with the SDK row appended, and the failures.
+/// The rows and failures.
 fn check() -> Res<(Vec<Row>, Vec<String>)> {
     let (mut rows, mut failed, mut cache) = (Vec::new(), Vec::new(), None);
     for p in pins(&read_all()?)? {
@@ -472,8 +407,6 @@ fn check() -> Res<(Vec<Row>, Vec<String>)> {
         let st = state(&p.pinned, upstream.as_deref());
         rows.push(Row { name: p.name, pinned: p.pinned, upstream, state: st });
     }
-    let sdk = sdk_row(&rows);
-    rows.push(sdk);
     Ok((rows, failed))
 }
 
@@ -556,29 +489,14 @@ macro_rules! ensure {
 fn fixture() -> Texts {
     let hex = |c: &str| c.repeat(64);
     let mut t = Texts::new();
-    t.insert(
-        "fetch",
-        format!(
-            "//!   glslang 16.5.0 (Linux x86_64 release binary), Vulkan-Headers vulkan-sdk-1.4.357.0 and volk vulkan-sdk-1.4.357.0.\nconst PINS: &[&str] = &[\n  \
-             \"glslang|https://github.com/KhronosGroup/glslang/releases/download/16.5.0/glslang-16.5.0-linux-x86_64-release.tar.gz|{}|bin/glslang\",\n  \
-             \"Vulkan-Headers|https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz|{}|include/vulkan/vulkan_core.h\",\n  \
-             \"volk|https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz|{}|volk.c\",\n];\n",
-            hex("a"),
-            hex("b"),
-            hex("c")
-        ),
-    );
+    t.insert("fetch", format!("//!   glslang 16.5.0 (Linux x86_64 release binary).\nconst PINS: &[&str] = &[\n  \"glslang|https://github.com/KhronosGroup/glslang/releases/download/16.5.0/glslang-16.5.0-linux-x86_64-release.tar.gz|{}|bin/glslang\",\n];\n", hex("a")));
     t.insert(
         "build",
         format!("APPIMAGETOOL_VERSION=\"1.9.0\"\nAPPIMAGETOOL_SHA256=\"{}\"\nRUNTIME_VERSION=\"20251108\"\nRUNTIME_SHA256=\"{}\"\n", hex("d"), hex("e")),
     );
     t.insert("toolchain", "[toolchain]\nchannel = \"1.98.0\"\n".to_string());
     t.insert("deny", format!("const CARGO_DENY_VERSION: &str = \"0.19.9\";\nconst SHA: &str = \"{}\";\n", hex("f")));
-    t.insert(
-        "attribution",
-        "| [volk](https://github.com/zeux/volk) | vulkan-sdk-1.4.357.0 | MIT | x |\n| [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | vulkan-sdk-1.4.357.0 | Apache-2.0 / MIT | x |\n"
-            .to_string(),
-    );
+    t.insert("attribution", String::new());
     t
 }
 
@@ -592,122 +510,43 @@ fn strings(v: &[&str]) -> Vec<String> {
 
 fn self_test() -> Res<()> {
     let found = pins(&read_all()?)?;
-    ensure!(
-        found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
-            == ["glslang", "Vulkan-Headers", "volk", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain"]
-    );
+    ensure!(found.iter().map(|p| p.name.as_str()).collect::<Vec<_>>() == ["glslang", "cargo-deny", "appimagetool", "AppImage type2-runtime", "Rust toolchain"]);
     ensure!(found.iter().all(|p| !p.pinned.is_empty()));
-    if found[1].pinned != found[2].pinned {
-        return Err("the repository's Vulkan-Headers and volk name different SDKs".into());
-    }
-    ensure!(version_key("vulkan-sdk-1.4.357.0") < version_key("vulkan-sdk-1.4.360.0"));
     ensure!(newest(&strings(&["v1.4.363", "v1.4.370", "v1.4.99", "v1.5.0-rc1", "continuous"])).as_deref() == Some("v1.4.370"));
     ensure!(newest(&strings(&["continuous"])).is_none());
-    let sdk = |a: &[&str]| strings(a);
-    ensure!(
-        newest_common_sdk(&[
-            sdk(&["vulkan-sdk-1.4.357.0", "vulkan-sdk-1.4.363.0", "vulkan-sdk-1.4.370.0"]),
-            sdk(&["vulkan-sdk-1.4.357.0", "vulkan-sdk-1.4.363.0"])
-        ])
-        .as_deref()
-            == Some("vulkan-sdk-1.4.363.0")
-    );
-    ensure!(newest_common_sdk(&[sdk(&["vulkan-sdk-1.4.370.0"]), sdk(&["vulkan-sdk-1.4.363.0"])]).is_none());
-    // 1.100 is newer than 1.99, not older.
     ensure!(state("1.99.1", Some("1.100.0")) == State::Behind && state("1.100.0", Some("1.99.1")) == State::Current);
-    ensure!(state("1.96.0", Some("1.97.0")) == State::Behind && state("1.96.0", Some("1.96.0")) == State::Current);
-    // Upstream that names no version (only `continuous` or -rc tags) is not a current pin.
-    ensure!(state("vulkan-sdk-1.4.363.0", None) == State::Unknown && state("1.96.0", None) == State::Unknown);
-    let text = report(&[
-        row("x", "1.0", Some("1.1"), State::Behind),
-        row("y", "3.0", Some("3.0"), State::Current),
-        row("z", "2.0", None, State::Unknown),
-        row(SDK, "a = b", None, State::Mismatch),
-    ]);
-    ensure!(text.contains("| x | 1.0 | 1.1 | **behind** |") && text.contains("| y | 3.0 | 3.0 | current |"));
-    ensure!(text.contains("| z | 2.0 | ? | **unknown** |") && text.contains(&format!("| {SDK} | a = b |  | **mismatch** |")));
-    ensure!(exit_status(&[row("x", "1.0", Some("1.1"), State::Behind)], &[]) == BEHIND);
-    ensure!(exit_status(&[row("y", "1.0", Some("1.0"), State::Current)], &[]) == 0);
-    ensure!(exit_status(&[row("y", "1.0", Some("1.0"), State::Current), row(SDK, "a = b", None, State::Mismatch)], &[]) == BEHIND);
-    ensure!(exit_status(&[row("x", "1.0", Some("1.1"), State::Behind), row("z", "2.0", None, State::Unknown)], &strings(&["z: no version"])) == 1);
-    let sdk_rows = [row("Vulkan-Headers", "vulkan-sdk-1.4.363.0", None, State::Current), row("volk", "vulkan-sdk-1.4.357.0", None, State::Current)];
-    ensure!(sdk_row(&sdk_rows).state == State::Mismatch);
-    ensure!(sdk_row(&[sdk_rows[0].clone(), row("volk", "vulkan-sdk-1.4.363.0", None, State::Current)]).state == State::Current);
-
-    // Bumping, on fixture text: every pin one step back.
+    ensure!(state("1.0", None) == State::Unknown);
+    let shown = report(&[row("x", "1", Some("2"), State::Behind), row("y", "1", Some("1"), State::Current), row("z", "1", None, State::Unknown)]);
+    ensure!(shown.contains("| x | 1 | 2 | **behind** |") && shown.contains("| z | 1 | ? | **unknown** |"));
+    ensure!(exit_status(&[row("x", "1", Some("2"), State::Behind)], &[]) == BEHIND);
+    ensure!(exit_status(&[row("y", "1", Some("1"), State::Current)], &[]) == 0);
+    ensure!(exit_status(&[row("z", "1", None, State::Unknown)], &[]) == 1);
     let mut texts = fixture();
-    let up = [
-        ("glslang", "16.6.0"),
-        ("Vulkan-Headers", "vulkan-sdk-1.4.363.0"),
-        ("volk", "vulkan-sdk-1.4.363.0"),
-        ("cargo-deny", "0.20.2"),
-        ("appimagetool", "1.9.1"),
-        ("AppImage type2-runtime", "20251108"),
-        ("Rust toolchain", "1.99.1"),
-    ];
-    let upstream_of = |name: &str| up.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).unwrap_or("");
-    let mut rows: Vec<Row> =
+    let up = [("glslang", "16.6.0"), ("cargo-deny", "0.20.2"), ("appimagetool", "1.9.1"), ("AppImage type2-runtime", "20251108"), ("Rust toolchain", "1.99.1")];
+    let upstream_of = |name: &str| up.iter().find(|(n, _)| *n == name).unwrap().1;
+    let rows: Vec<Row> =
         pins(&texts)?.iter().map(|p| row(&p.name, &p.pinned, Some(upstream_of(&p.name)), state(&p.pinned, Some(upstream_of(&p.name))))).collect();
-    let sdk = sdk_row(&rows);
-    rows.push(sdk);
     let sha_of = |url: &str| Ok(fake_sha(url));
     let sha_file = |url: &str| Ok(format!("{}  file\n", fake_sha(url.strip_suffix(".sha256").unwrap_or(url))));
-    let no_file = |_: &str| -> Res<String> { Err("no published checksum expected".into()) };
     let lines = bump_all(&mut texts, &rows, &sha_of, &sha_file)?;
     ensure!(
-        lines
-            == strings(&[
-                "glslang: 16.5.0 -> 16.6.0",
-                "Vulkan-Headers: vulkan-sdk-1.4.357.0 -> vulkan-sdk-1.4.363.0",
-                "volk: vulkan-sdk-1.4.357.0 -> vulkan-sdk-1.4.363.0",
-                "cargo-deny: 0.19.9 -> 0.20.2",
-                "appimagetool: 1.9.0 -> 1.9.1",
-                "Rust toolchain: 1.98.0 -> 1.99.1"
-            ])
+        lines == strings(&["glslang: 16.5.0 -> 16.6.0", "cargo-deny: 0.19.9 -> 0.20.2", "appimagetool: 1.9.0 -> 1.9.1", "Rust toolchain: 1.98.0 -> 1.99.1"])
     );
     ensure!(pins(&texts)?.iter().all(|p| p.pinned == upstream_of(&p.name)));
-    ensure!(texts["fetch"].contains(&format!("download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz|{}|bin/glslang", fake_sha(&glslang_url("16.6.0")))));
-    ensure!(texts["fetch"].contains("glslang 16.6.0 (") && texts["fetch"].contains("Vulkan-Headers vulkan-sdk-1.4.363.0 and volk vulkan-sdk-1.4.363.0."));
-    ensure!(texts["deny"].contains(&format!("const SHA: &str = \"{}\";", fake_sha(&deny_url("0.20.2")))));
-    ensure!(texts["build"].contains(&format!(
-        "APPIMAGETOOL_SHA256=\"{}\"",
-        fake_sha("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage")
-    )));
-    ensure!(texts["build"].contains(&format!("RUNTIME_SHA256=\"{}", "e".repeat(64)))); // current: untouched
-    ensure!(texts["attribution"].matches("vulkan-sdk-1.4.363.0").count() == 2 && !texts["attribution"].contains("1.4.357"));
-    ensure!(!texts["fetch"].contains(&"a".repeat(64)) && !texts["fetch"].contains(&"b".repeat(64)) && !texts["fetch"].contains(&"c".repeat(64)));
-    // Nothing behind: nothing bumped.
-    let mut current: Vec<Row> = up.iter().map(|(n, v)| row(n, v, Some(v), State::Current)).collect();
-    current.push(row(SDK, "x = x", None, State::Current));
-    ensure!(bump_all(&mut texts.clone(), &current, &sha_of, &no_file)?.is_empty());
-    // A mismatched pair is brought to the common SDK even when neither is behind it.
-    let mut texts2 = fixture();
-    let fetch = texts2["fetch"].replace("volk/archive/refs/tags/vulkan-sdk-1.4.357.0", "volk/archive/refs/tags/vulkan-sdk-1.4.363.0");
-    texts2.insert("fetch", fetch.replace("volk vulkan-sdk-1.4.357.0", "volk vulkan-sdk-1.4.363.0"));
-    let attribution = texts2["attribution"].replace("volk) | vulkan-sdk-1.4.357.0", "volk) | vulkan-sdk-1.4.363.0");
-    texts2.insert("attribution", attribution);
-    let mut rows2 = vec![
-        row("Vulkan-Headers", "vulkan-sdk-1.4.357.0", Some("vulkan-sdk-1.4.363.0"), State::Behind),
-        row("volk", "vulkan-sdk-1.4.363.0", Some("vulkan-sdk-1.4.363.0"), State::Current),
-    ];
-    let sdk2 = sdk_row(&rows2);
-    rows2.push(sdk2);
-    ensure!(bump_all(&mut texts2, &rows2, &sha_of, &no_file)? == strings(&["Vulkan-Headers: vulkan-sdk-1.4.357.0 -> vulkan-sdk-1.4.363.0"]));
-    // A published checksum that disagrees with the download stops the bump.
-    let deny_rows: Vec<Row> = rows.iter().filter(|r| r.name == "cargo-deny").cloned().chain([row(SDK, "x = x", None, State::Current)]).collect();
+    ensure!(texts["fetch"].contains(&fake_sha(&glslang_url("16.6.0"))));
+    ensure!(texts["fetch"].contains("glslang 16.6.0 ("));
+    ensure!(texts["deny"].contains(&fake_sha(&deny_url("0.20.2"))));
+    ensure!(texts["build"].contains(&fake_sha("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage")));
+    ensure!(texts["build"].contains(&format!("RUNTIME_SHA256=\"{}", "e".repeat(64))));
+    let current: Vec<Row> = up.iter().map(|(n, v)| row(n, v, Some(v), State::Current)).collect();
+    ensure!(bump_all(&mut texts, &current, &sha_of, &sha_file)?.is_empty());
+    let deny_rows: Vec<Row> = rows.iter().filter(|r| r.name == "cargo-deny").cloned().collect();
     let zeros = |_: &str| Ok("0".repeat(64));
-    match bump_all(&mut fixture(), &deny_rows, &sha_of, &zeros) {
-        Err(e) => ensure!(e.contains("not the published")),
-        Ok(_) => return Err("a wrong published cargo-deny checksum was accepted".into()),
-    }
-    // A pin whose text has drifted from what the rewrite expects fails loudly instead of half-bumping.
+    ensure!(bump_all(&mut fixture(), &deny_rows, &sha_of, &zeros).unwrap_err().contains("not the published"));
     let mut drifted = fixture();
-    drifted.insert("attribution", String::new());
-    let headers_rows: Vec<Row> = rows.iter().filter(|r| r.name == "Vulkan-Headers").cloned().chain([row(SDK, "x = x", None, State::Current)]).collect();
-    match bump_all(&mut drifted, &headers_rows, &sha_of, &no_file) {
-        Err(e) => ensure!(e.contains("ATTRIBUTION.md")),
-        Ok(_) => return Err("a bump with a missing site was accepted".into()),
-    }
+    drifted.insert("toolchain", String::new());
+    let rust_rows: Vec<Row> = rows.iter().filter(|r| r.name == "Rust toolchain").cloned().collect();
+    ensure!(bump_all(&mut drifted, &rust_rows, &sha_of, &sha_file).is_err());
     Ok(())
 }
 

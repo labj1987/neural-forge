@@ -10,6 +10,7 @@ mod bench_iq;
 mod bench_report;
 mod build_ngx_wrapper;
 mod cargo_deny;
+mod check_amd_shaders;
 mod check_namespace;
 mod check_pins;
 mod check_proton_scripts;
@@ -17,7 +18,7 @@ mod check_shaders;
 mod check_stalls;
 mod deploy_rig;
 mod fetch;
-mod fetch_native_tools;
+mod fetch_shader_tools;
 mod game_reg;
 mod game_sweep;
 mod gen_device_chain;
@@ -54,10 +55,11 @@ const TASKS: &[(&str, Task, &str)] = &[
     ("check-namespace", check_namespace::main, "the Neural Forge namespace in the shipped files"),
     ("check-pins", check_pins::main, "pins Dependabot cannot see, against upstream (--bump rewrites them)"),
     ("check-proton-scripts", check_proton_scripts::main, "the Proton scripts the NGX wrapper patches, against upstream"),
+    ("check-amd-shaders", check_amd_shaders::main, "check the committed RDNA 4 shader assets"),
     ("check-shaders", check_shaders::main, "the committed SPIR-V against the shaders (--update rebuilds it)"),
     ("check-stalls", check_stalls::main, "a layer log's fence-wait timeouts, breadcrumb dumps and presented frame rate"),
     ("deploy-rig", deploy_rig::main, "the working tree's AppImage, built, installed on a rig over ssh and verified there"),
-    ("fetch-native-tools", fetch_native_tools::main, "the pinned glslang, Vulkan-Headers and volk into tools/native"),
+    ("fetch-shader-tools", fetch_shader_tools::main, "the pinned glslang for shader development"),
     ("game-reg", game_reg::main, "one run of a Steam game with the layer: launch, controller steps, measure, quit"),
     ("game-sweep", game_sweep::main, "the pre-release game sweep (--help)"),
     ("gen-model-shape", gen_model_shape::main, "crates/model/src/model_shape.rs from a weights listing"),

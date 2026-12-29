@@ -528,8 +528,9 @@ the code (`crates/`, `scripts/`).
 | `NEURAL_FORGE_BENCH=1`, `NEURAL_FORGE_REQUIRE_VULKAN=1`, `NEURAL_FORGE_TEST_DISPLAY=:N` | layer tests | Testing aids: run the hot-path GPU benchmark; fail instead of skipping when no Vulkan device exists; run the present-fence test on a real swapchain in an X server (an Xvfb's display). |
 | `NEURAL_FORGE_NATIVE_TOOLS=<dir>` | development | The pinned shader-development and migration-check tools' folder (default `tools/native`). Normal Rust builds embed committed shaders. |
 | `NEURAL_FORGE_NATIVE_RIG`, `NEURAL_FORGE_NATIVE_MODEL`, `NEURAL_FORGE_NATIVE_HEADS`, `NEURAL_FORGE_NATIVE_PROFILE=1`, `NEURAL_FORGE_NATIVE_TRACE` | native tests | Testing aids: run the network tests on a dumped frame, with a model folder, saving or comparing output heads, timing each kernel, or writing the Rust migration's launch/readback trace to a scratch directory. |
+| `NEURAL_FORGE_TEST_AMD_SOURCE` | ignored AMD comparison tests | Read-only checkout of the pinned original DLSSNR-AMD source for independent CPU comparisons. Never needed by the application. |
+| `NEURAL_FORGE_TEST_AMD_ORACLES` | ignored AMD comparison tests | Explicit read-only directory holding the original C++ oracle scaffolds; kept outside the application tree. |
 | `NEURAL_FORGE_NATIVE_CPP_GOLDEN` | native tests | Absolute path to the frozen external C++ oracle library for the ignored Rust migration comparison. |
-| `NEURAL_FORGE_NR_NO_FUSE_PRE=1`, `_NO_FUSE_POOL=1`, `_NO_FUSE_UPRES=1`, `_NO_FUSE_POST=1`, `_NO_PTX_MLP=1`, `NEURAL_FORGE_NR_CHAIN=0`, `_VIT_CHAIN=0`, `_CHAIN_MASK=N`, `_DEFER_MAX=N`, `_PTX_GEMM=0`, `_PTX_GEMMT=0`, `_PTX_GEMMV=0`, `_PTX_QKV=0`, `_PTX_FFN=0`, `_PTX_ATTN=0`, `_PTX_BLOCK32=0`, `_SPLITK=N`, `_ATTN_STREAM=N`, `_VALIDATION=1`, `_DEBUG=1` | retained C++ reference only | Internal controls of the frozen migration oracle. The Rust application uses its transferred native schedule; these controls do not alter it. Use `NEURAL_FORGE_NATIVE_CHAIN` and `NEURAL_FORGE_NATIVE_SHARED_ACTIVATIONS` for its synchronization/allocation diagnostics. |
 | `NEURAL_FORGE_SMOKE_SO=/path` | `cargo xtask smoke-test` | Test this layer library instead of building the debug one. |
 | `PROTON_NO_NEURAL_FORGE_NGX=1` | a Proton copy's `proton` script | The game runs without the NGX wrapper (NVIDIA's core directly), as with the original Proton. |
 | `NEURAL_FORGE_NGX_RING=off\|/path` | layer | `off`: the layer reads no NGX records, so nothing is held before or after DLSS (as without the wrapper). A path: read that ring file (left in place) instead of this process's. |
@@ -824,3 +825,9 @@ the games that used one).
   (`~/.local/share/neural-forge/installation.json`) is missing, run
   `~/.local/share/neural-forge/bin/neural-forge-cli uninstall` first.
 - **32-bit games** are not supported (see [Requirements](../README.md#requirements)).
+
+The model extraction operation also prepares the four AMD model packs when the
+supplied DLL matches the supported AMD source. Preparation writes only below
+Neural Forge's model directory and reports a reason if it cannot prepare them.
+AMD frame integration is still under development; prepared packs alone do not
+enable the network on AMD. The diagnosis shows exact missing RDNA 4/RADV features.

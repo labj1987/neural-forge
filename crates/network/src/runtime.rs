@@ -26,7 +26,7 @@ pub struct Runtime {
     chain_requested: bool,
     fake_timeouts: u32,
     fake_warm_up: bool,
-    captures: (bool, bool),
+    captures: bool,
 }
 impl Runtime {
     /// # Safety
@@ -42,7 +42,7 @@ impl Runtime {
             chain_requested: chain && !FELL_BACK.load(Ordering::Acquire),
             fake_timeouts: 0,
             fake_warm_up: false,
-            captures: (false, false),
+            captures: false,
         })
     }
     /// The built graph, if any. Its returned recordings inherit open's lifetime
@@ -59,8 +59,8 @@ impl Runtime {
     pub fn weight_bytes(&self) -> (u64, u64) {
         self.weights.weight_bytes()
     }
-    pub fn set_captures(&mut self, boundaries: bool, intermediates: bool) {
-        self.captures = (boundaries, intermediates);
+    pub fn set_captures(&mut self, boundaries: bool) {
+        self.captures = boundaries;
     }
     /// # Safety
     /// Nothing recorded with the previous build may still be pending, including
@@ -70,9 +70,6 @@ impl Runtime {
             return Err("the network's queue stalled earlier; it takes no more work".into());
         }
         validate_sizes(sizes)?;
-        if self.captures.1 {
-            return Err("unfused intermediate diagnostic recording has not been transferred to Rust".into());
-        }
         // SAFETY: the caller drained every prior graph execution before build.
         if unsafe { self.chain_timeouts() }.0 != 0 {
             if self.chain_requested {
@@ -88,7 +85,7 @@ impl Runtime {
         let chained = self.chain_requested;
         // SAFETY: old recordings were drained and released, weights are on this
         // exact context, and new_sizes completes every warm-up before return.
-        let mut graph = unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, chained, self.captures.0) };
+        let mut graph = unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, chained, self.captures) };
         // Native watchdog tests inject a completed warm-up's status, never a
         // real GPU hang. Consume the injection only after a successful warm-up.
         if graph.is_ok() && self.fake_warm_up {
@@ -103,7 +100,7 @@ impl Runtime {
                 FELL_BACK.store(true, Ordering::Release);
                 self.chain_requested = false;
                 self.fake_timeouts = 0;
-                unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, false, self.captures.0) }?
+                unsafe { Graph::new_sizes_with_captures(&self.ctx, self.weights.clone(), sizes, shared, false, self.captures) }?
             }
             other => other?,
         };

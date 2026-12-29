@@ -10,13 +10,15 @@ use std::{
 
 include!("device_chain_sizes.rs");
 
-struct Need {
-    name: &'static str,
-    aggregate: Option<(vk::StructureType, usize)>,
-    single: vk::StructureType,
-    size: usize,
-    offset: usize,
-    extension: &'static CStr,
+/// A required VkBool32 field in a Vulkan feature node.
+/// Used by the shared read-only device-chain copier for each backend.
+pub struct Need {
+    pub name: &'static str,
+    pub aggregate: Option<(vk::StructureType, usize)>,
+    pub single: vk::StructureType,
+    pub size: usize,
+    pub offset: usize,
+    pub extension: &'static CStr,
 }
 macro_rules! promoted {
     ($name:literal, $field:ident, $agg:ident, $single:ident, $ext:literal) => {
@@ -276,6 +278,32 @@ pub struct DeviceExtension<'a> {
 }
 impl<'a> DeviceExtension<'a> {
     unsafe fn copy(input: &vk::DeviceCreateInfo<'a>, supported: &[std::ffi::CString]) -> Result<Self, String> {
+        // SAFETY: the fixed native requirements use offsets of their exact Vulkan types.
+        unsafe {
+            Self::copy_for(
+                input,
+                supported,
+                NEEDS,
+                EXTENSIONS,
+                &[offset_of!(vk::PhysicalDeviceFeatures, shader_int16), offset_of!(vk::PhysicalDeviceFeatures, shader_int64)],
+            )
+        }
+    }
+
+    /// Copy a valid application's create chain and enable an admitted backend's
+    /// requirements. No caller-owned node is changed, including unknown tails.
+    /// Physical support must be checked before this function is called.
+    /// # Safety
+    /// input and its shallow pointers remain valid through vkCreateDevice.
+    /// Each Need's size/tag/offset must describe its exact repr(C) Vulkan type;
+    /// core_bits are aligned VkBool32 offsets in PhysicalDeviceFeatures.
+    pub unsafe fn copy_for(
+        input: &vk::DeviceCreateInfo<'a>,
+        supported: &[std::ffi::CString],
+        needs: &[Need],
+        extensions: &[&'static CStr],
+        core_bits: &[usize],
+    ) -> Result<Self, String> {
         let mut out = Self { info: *input, nodes: Vec::new(), names: Vec::new(), core: Box::default() };
         if input.enabled_extension_count != 0 {
             out.names.extend_from_slice(unsafe { std::slice::from_raw_parts(input.pp_enabled_extension_names, input.enabled_extension_count as usize) });
@@ -306,10 +334,10 @@ impl<'a> DeviceExtension<'a> {
             }
             out.nodes.push(node);
         }
-        for &extension in EXTENSIONS {
+        for &extension in extensions {
             out.add_extension(extension, supported);
         }
-        for need in NEEDS {
+        for need in needs {
             let (kind, size, offset) = if bda_ext && need.name == "bufferDeviceAddress" {
                 (
                     vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT::STRUCTURE_TYPE,
@@ -349,8 +377,15 @@ impl<'a> DeviceExtension<'a> {
             out.info.p_enabled_features = &*out.core;
             &mut out.core
         };
-        core.shader_int16 = vk::TRUE;
-        core.shader_int64 = vk::TRUE;
+        for &offset in core_bits {
+            if offset % std::mem::align_of::<vk::Bool32>() != 0
+                || offset.checked_add(size_of::<vk::Bool32>()).is_none_or(|end| end > size_of::<vk::PhysicalDeviceFeatures>())
+            {
+                return Err("invalid core feature offset in backend contract".into());
+            }
+            // SAFETY: checked bounds/alignment; the caller supplies actual Bool32 fields.
+            unsafe { *ptr::from_mut(core).cast::<u8>().add(offset).cast::<vk::Bool32>() = vk::TRUE };
+        }
         out.info.p_next = head.cast();
         out.info.enabled_extension_count = out.names.len() as u32;
         out.info.pp_enabled_extension_names = out.names.as_ptr();

@@ -3915,6 +3915,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "neural-forge-amd-network"
+version = "4.7.1"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "half",
+ "libc",
+ "libloading",
+ "neural-forge-model",
+ "neural-forge-network",
+ "neural-forge-protocol",
+ "rayon",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
 name = "neural-forge-cli"
 version = "4.7.1"
 dependencies = [
@@ -3991,8 +4009,10 @@ dependencies = [
 name = "neural-forge-supervisor"
 version = "4.7.1"
 dependencies = [
+ "ash",
  "libc",
  "miniz_oxide 0.9.1",
+ "neural-forge-amd-network",
  "neural-forge-model",
  "neural-forge-protocol",
  "serde_json",
@@ -8377,6 +8397,7 @@ version = "4.7.1"
 dependencies = [
  "evdev",
  "libc",
+ "neural-forge-amd-network",
  "neural-forge-protocol",
  "png 0.18.1",
  "regex",

@@ -9,10 +9,10 @@ that measured it say so.
 
 ## 1. Build and test
 
-Once, the pinned tools the native backend (`crates/native`) builds with:
+Only for shader development, fetch the pinned GLSL compiler:
 
 ```bash
-cargo xtask fetch-native-tools
+cargo xtask fetch-shader-tools
 ```
 
 Every crate (protocol, layer, native, GUI, CLI, supervisor):
@@ -31,7 +31,7 @@ Checks, in the order CI runs them (`.github/workflows/check.yml`, on every push 
 and again for a release tag):
 
 ```bash
-cargo xtask fetch-native-tools
+cargo xtask fetch-shader-tools
 VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:) cargo test --locked
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```

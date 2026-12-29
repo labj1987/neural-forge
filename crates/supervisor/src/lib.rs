@@ -9,6 +9,7 @@ pub mod compat_tool;
 pub mod config;
 pub mod desktop_hdr;
 pub mod doctor;
+pub mod driver;
 pub mod game_settings;
 pub mod install;
 pub mod launch_options;

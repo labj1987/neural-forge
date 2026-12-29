@@ -1,93 +1,5 @@
 //! Record ash's device-chain sizes as Rust expressions; no vendor headers at build time.
-use std::{
-    fmt::Write as _,
-    fs,
-    path::Path,
-    process::{Command, ExitCode},
-};
-
-// Reuse native/build.rs's registry contract: all core-header structures that
-// extend VkDeviceCreateInfo, including nodes newer than ash's registry. This is
-// a one-time migration/layout probe, never a normal crate build dependency.
-fn header_types(xml: &str, header: &str) -> Result<Vec<(String, String)>, String> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
-    let mut types = std::collections::BTreeMap::new();
-    for node in doc.descendants().filter(|n| n.has_tag_name("type") && n.attribute("category") == Some("struct")) {
-        if !node.attribute("structextends").is_some_and(|s| s.split(',').any(|s| s == "VkDeviceCreateInfo")) {
-            continue;
-        }
-        let Some(name) = node.attribute("name") else {
-            continue;
-        };
-        if !header.contains(&format!("typedef struct {name} {{")) {
-            continue;
-        }
-        let stype = node
-            .children()
-            .filter(|n| n.has_tag_name("member"))
-            .find_map(|member| member.children().any(|n| n.has_tag_name("name") && n.text() == Some("sType")).then(|| member.attribute("values")).flatten())
-            .ok_or_else(|| format!("missing sType for {name}"))?;
-        for identifier in [name, stype] {
-            if !identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err("non-identifier in device registry".into());
-            }
-        }
-        types.insert(name.to_string(), stype.to_string());
-    }
-    Ok(types.into_iter().collect())
-}
-
-fn header_sizes(headers: &Path) -> Result<String, String> {
-    if std::env::consts::ARCH != "x86_64" || std::env::consts::OS != "linux" {
-        return Err("device-chain migration layouts require x86_64 Linux".into());
-    }
-    let xml = fs::read_to_string(headers.join("registry/vk.xml")).map_err(|e| e.to_string())?;
-    let core = fs::read_to_string(headers.join("include/vulkan/vulkan_core.h")).map_err(|e| e.to_string())?;
-    let types = header_types(&xml, &core)?;
-    if types.len() < 100 {
-        return Err(format!("only {} device-chain types in headers", types.len()));
-    }
-    let dir = crate::sh::mktemp_d(&std::env::temp_dir().join("neural-forge-device-layout-")).map_err(|e| e.to_string())?;
-    let source = dir.path().join("layout.c");
-    let executable = dir.path().join("layout");
-    let mut c = String::from("#define VK_ENABLE_BETA_EXTENSIONS\n#include <stdio.h>\n#include <vulkan/vulkan_core.h>\nint main(void) {\n");
-    for (name, stype) in &types {
-        writeln!(c, "printf(\"%d %zu {name}\\n\", (int){stype}, sizeof({name}));").unwrap();
-    }
-    c.push_str("return 0;\n}\n");
-    fs::write(&source, c).map_err(|e| e.to_string())?;
-    let compiled = Command::new("cc")
-        .arg("-std=c11")
-        .arg("-I")
-        .arg(headers.join("include"))
-        .arg(&source)
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !compiled.status.success() {
-        return Err(String::from_utf8_lossy(&compiled.stderr).into_owned());
-    }
-    let output = Command::new(&executable).output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("device-chain layout probe failed".into());
-    }
-    let mut sizes = Vec::new();
-    for line in std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [kind, size, name] = fields.as_slice() else {
-            return Err("invalid layout probe row".into());
-        };
-        sizes.push((kind.parse::<i32>().map_err(|e| e.to_string())?, size.parse::<usize>().map_err(|e| e.to_string())?, *name));
-    }
-    sizes.sort_by_key(|row| row.0);
-    let mut rust = String::from("\n// Pinned Khronos core-header layouts (MIT option), measured on x86_64 Linux.\n// Opaque copy sizes preserve C++ chain coverage without another Vulkan binding.\nconst HEADER_CHAIN_SIZES: &[(i32, usize)] = &[\n");
-    for (kind, size, name) in sizes {
-        writeln!(rust, "    ({kind}, {size}), // {name}").unwrap();
-    }
-    rust.push_str("];\nfn header_chain_size(kind: vk::StructureType) -> Option<usize> {\n    HEADER_CHAIN_SIZES.iter().find(|(tag, _)| *tag == kind.as_raw()).map(|(_, size)| *size)\n}\n");
-    Ok(rust)
-}
+use std::{fs, path::Path, process::ExitCode};
 
 fn generate(definitions: &str) -> Result<String, String> {
     let re = regex::Regex::new(r"unsafe impl ExtendsDeviceCreateInfo for ([A-Za-z0-9_]+)(?:<'_>)? \{\}").unwrap();
@@ -114,9 +26,6 @@ pub fn main(args: &[String]) -> ExitCode {
         assert!(result.contains("size_of::<vk::Example>"));
         assert!(!result.contains("Other"));
         assert!(generate("").is_err());
-        let xml = r#"<registry><types><type category="struct" name="VkExample" structextends="VkDeviceCreateInfo"><member values="VK_STRUCTURE_TYPE_EXAMPLE"><type>VkStructureType</type><name>sType</name></member></type></types></registry>"#;
-        assert_eq!(header_types(xml, "typedef struct VkExample {").unwrap(), [("VkExample".into(), "VK_STRUCTURE_TYPE_EXAMPLE".into())]);
-        assert!(header_types(xml, "").unwrap().is_empty());
         return ExitCode::SUCCESS;
     }
     let [source] = args else {
@@ -126,7 +35,10 @@ pub fn main(args: &[String]) -> ExitCode {
     let result = (|| {
         let input = fs::read_to_string(Path::new(source)).map_err(|e| e.to_string())?;
         let mut output = generate(&input)?;
-        output.push_str(&header_sizes(&crate::root().join("tools/native/Vulkan-Headers"))?);
+        let destination = crate::root().join("crates/network/src/device_chain_sizes.rs");
+        let previous = fs::read_to_string(&destination).map_err(|e| e.to_string())?;
+        let receipt = previous.find("\n// Pinned Khronos core-header layouts").ok_or("missing recorded newer-node layouts")?;
+        output.push_str(&previous[receipt..]);
         fs::write(crate::root().join("crates/network/src/device_chain_sizes.rs"), output).map_err(|e| e.to_string())
     })();
     match result {

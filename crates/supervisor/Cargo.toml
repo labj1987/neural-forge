@@ -12,6 +12,8 @@ description = "Shared config, paths, model extraction and install for neural-for
 workspace = true
 
 [dependencies]
+ash = "=0.38.0"
+neural-forge-amd-network = { path = "../amd-network" }
 neural-forge-model = { path = "../model" }
 neural-forge-protocol = { path = "../protocol" }
 # install.rs's file-integrity digest, recorded in installation.json: worth a real, audited

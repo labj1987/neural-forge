@@ -176,7 +176,7 @@ code, not just a preference.
 This project's own code is licensed under the **GNU Affero General Public License v3.0 or later
 (AGPL-3.0-or-later)**; see [LICENSE](LICENSE). NVIDIA's model weights, which the user extracts from
 NVIDIA's DLL, are not covered by it and are not redistributed here. The network's source in
-`third_party/opendlss-nr` keeps its MIT licence (`third_party/opendlss-nr/UPSTREAM.md`); the Rust
+`crates/network` keeps its MIT source licence (`crates/network/UPSTREAM.md`); the Rust
 crates and their licences are listed in [THIRD_PARTY_CRATES.md](THIRD_PARTY_CRATES.md).
 
 ## Acknowledgements
@@ -184,7 +184,7 @@ crates and their licences are listed in [THIRD_PARTY_CRATES.md](THIRD_PARTY_CRAT
 - [DLSS5VKLayer](https://github.com/bmitch87/DLSS5VKLayer) (bmitch87): the architecture, the
   composition strategy and many ported functions ([ATTRIBUTION.md](ATTRIBUTION.md)).
 - [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (maan): the network implementation the
-  layer runs (in `third_party/opendlss-nr`).
+  layer runs (in `crates/network`, with its Rust PTX generators in `crates/ptx`).
 - [vk-layer-for-rust](https://github.com/google/vk-layer-for-rust) (Google): the Vulkan layer
   framework (in `third_party/vk-layer-for-rust`).
 - [OptiScaler](https://github.com/cdozdil/OptiScaler),

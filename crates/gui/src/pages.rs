@@ -1841,9 +1841,15 @@ impl MainView {
             // Which network runs: a persisted setting, so a running game switches over at its next frame.
             self.combo_row("network", "Network", subtitle, &NETWORK_CHOICES, |h| &h.network, true, cx),
             row("extract", "Extract from DLL", "Choose nvngx_dlssnr.dll; every network it has is written to Neural Forge's data folder", cx)
-                .child(Button::new("extract").small().label("Extract…").disabled(self.pages.extracting).on_click(
-                    cx.listener(|this, _, window, cx| this.pick_file("Select nvngx_dlssnr.dll", EXTRACT_WITHOUT_DIALOG, window, cx, Self::extract_model)),
-                ))
+                .child(
+                    Button::new("extract")
+                        .small()
+                        .label(if self.pages.extracting { "Preparing models…" } else { "Extract…" })
+                        .disabled(self.pages.extracting)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_file("Select nvngx_dlssnr.dll", EXTRACT_WITHOUT_DIALOG, window, cx, Self::extract_model)
+                        })),
+                )
                 .into_any_element(),
         ];
         group(
@@ -1865,10 +1871,18 @@ impl MainView {
         self.run(
             window,
             cx,
-            move || neural_forge_supervisor::model::extract_all(&path, &root),
+            move || neural_forge_supervisor::model::extract_and_prepare(&path, &root, None),
             |this, result, window, cx| {
                 match result {
-                    Ok(all) => {
+                    Ok(setup) => {
+                        let amd = match setup.amd {
+                            Ok(prepared) => format!("; prepared {} AMD model packs", prepared.len()),
+                            Err(why) => {
+                                eprintln!("neural-forge: AMD models not prepared: {why}");
+                                format!("; AMD models not prepared: {why}")
+                            }
+                        };
+                        let all = setup.extracted;
                         let networks: Vec<String> = all
                             .networks
                             .iter()
@@ -1885,7 +1899,7 @@ impl MainView {
                             eprintln!("neural-forge: the DLL's {network} was not extracted: {why}");
                         }
                         let refused = if all.refused.is_empty() { "" } else { " -- a network of the DLL was refused, see the log" };
-                        toast(window, cx, &format!("Extracted {}{refused} -- restart the game to use it", networks.join(" and ")));
+                        toast(window, cx, &format!("Extracted {}{amd}{refused} -- restart the game to use it", networks.join(" and ")));
                     }
                     // The report is too long for a message: its summary line there, all of it in the log.
                     Err(neural_forge_supervisor::model::ModelError::Shape(report)) => {

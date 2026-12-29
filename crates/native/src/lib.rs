@@ -245,8 +245,8 @@ impl Network {
         self.runtime.fake_chain_timeout(in_warm_up);
     }
     #[doc(hidden)]
-    pub fn set_captures(&mut self, boundaries: bool, intermediates: bool) {
-        self.runtime.set_captures(boundaries, intermediates);
+    pub fn set_captures(&mut self, boundaries: bool) {
+        self.runtime.set_captures(boundaries);
     }
     #[doc(hidden)]
     pub fn captures(&self, slot: u32) -> Vec<Capture> {

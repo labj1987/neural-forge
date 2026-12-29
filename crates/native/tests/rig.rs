@@ -1087,7 +1087,7 @@ impl Drop for SharedActivations {
     }
 }
 
-/// The graph's captures (the copies of every block's and transition's output, and of the tensors inside each block)
+/// The graph's boundary captures (copies of every block's and transition's output)
 /// with the activations sharing memory by lifetime are, byte for byte, what they are with each activation in its own
 /// allocation, and so is the head. Each capture is copied into a buffer of its full size (checked before anything
 /// runs), and a copy's source lives until the copy has read it: the copies are uses the lifetimes see.
@@ -1108,8 +1108,8 @@ fn captures_with_shared_activations_match_own_allocations() {
         let reset = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
         let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(reset), None).unwrap();
         let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
-        for intermediates in [false, true] {
-            net.set_captures(true, intermediates);
+        {
+            net.set_captures(true);
             let mut runs = Vec::new();
             for shared in [false, true] {
                 let _shared = SharedActivations::set(shared);
@@ -1126,7 +1126,7 @@ fn captures_with_shared_activations_match_own_allocations() {
                 runs.push((head, copies));
             }
             let ((own_head, own), (shared_head, shared)) = (&runs[0], &runs[1]);
-            let what = if intermediates { "with the tensors inside the blocks" } else { "the blocks' outputs" };
+            let what = "the blocks' outputs";
             eprintln!("{what}: {} captures, {} head values", own.len(), own_head.len() / 4);
             assert_eq!(differing(shared_head, own_head), 0, "{what}: the head differs with shared activations");
             assert_eq!(own.iter().map(|c| &c.0).collect::<Vec<_>>(), shared.iter().map(|c| &c.0).collect::<Vec<_>>());
@@ -1134,7 +1134,7 @@ fn captures_with_shared_activations_match_own_allocations() {
                 assert_eq!(differing(b, a), 0, "{what}: capture {name} differs with shared activations");
             }
         }
-        net.set_captures(false, false);
+        net.set_captures(false);
         drop(net);
         d.destroy_command_pool(pool, None);
         d.destroy_device(None);
@@ -1741,7 +1741,7 @@ fn rust_boundary_captures_match_the_frozen_cpp_graph() {
             let mut expected = std::collections::BTreeMap::new();
             let baseline = device_local_usage(&g);
             let mut cpp = open_cpp_network(&g, &model, false);
-            cpp.set_captures(true, false);
+            cpp.set_captures(true);
             let frame = cpp.build(width, height).unwrap();
             let features = pattern(frame.features_bytes);
             let head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[cpp.graph_commands()]));
@@ -1755,7 +1755,7 @@ fn rust_boundary_captures_match_the_frozen_cpp_graph() {
                     let _shared = SharedActivations::set(shared);
                     let mut rust = open_network(&g, &model, chained);
                     let probe = rust.memory_probe();
-                    rust.set_captures(true, false);
+                    rust.set_captures(true);
                     let frame = rust.build(width, height).unwrap();
                     assert_eq!(frame.chained, u32::from(chained));
                     let got_head = run_head(&g, queue, cmd, &frame, &features, |cmd| d.cmd_execute_commands(cmd, &[rust.graph_commands()]));

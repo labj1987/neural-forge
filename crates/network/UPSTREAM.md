@@ -16,11 +16,9 @@ read-only input chains, promoted features and EXT buffer device addresses. The
 chain-size table uses ash 0.38.0's registered types, with opaque copy sizes from
 the pinned Khronos headers for newer nodes, preserving the C++ coverage without
 a second binding. Truly unknown nodes retain the read-only-tail rule. The two required feature structures absent
-from ash are defined in `features.rs` from the pinned Khronos headers and have a
-one-time header ABI test. Loader-private node sizes come from the existing layer
+from ash are defined in `features.rs` from the pinned Khronos headers and passed the one-time header ABI test before the C headers were retired. Loader-private node sizes come from the existing layer
 framework. `cargo xtask gen-device-chain PATH-TO-ASH/src/vk/definitions.rs`
-regenerates the committed size table. This migration task also probes the pinned
-headers with the system C compiler; normal builds need neither compiler nor headers.
+regenerates the committed size table. It preserves the measured newer-node layout receipt without a C compiler or vendor headers.
 The frame shaders are preserved as source and committed SPIR-V, checked by
 `cargo xtask check-shaders`. Normal crate builds generate PTX in Rust and need no
 C++ or GLSL compiler.
@@ -29,10 +27,11 @@ OpenDLSS-NR's MIT licence is retained in `LICENSE-MIT` and its original notice i
 `NOTICE`. Neural Forge model preparation and frame adaptation remain
 AGPL-3.0-or-later. The combined crate is AGPL-3.0-or-later.
 
-This worktree's application still calls the C++ backend in `crates/native`.
-This crate has not yet replaced that API. The PengVIn acceptance evidence does
-not prove this Vulkan adaptation on NVIDIA's driver. Current Neural Forge work
-and proof status are recorded in `.tracker/NFRUST-REPORT.md`.
+The application's native facade calls these Rust owners directly. Both networks,
+all nine comparison sizes, both memory layouts and synchronization modes passed
+byte-exact head checks against the frozen external C++ oracle. Block/transition
+boundary captures also passed. See `.tracker/NFRUST-REPORT.md` for evidence and
+remaining backend work. The unfused developer diagnosis is retired.
 
 The Rust native shader catalogue reuses all 13 tensor `.comp` sources and their
 three GLSL helpers verbatim from this project's OpenDLSS-NR tree. The current
@@ -43,5 +42,8 @@ conversion changes heads on NVIDIA. Default native counter edges are ported in
 `chaining.rs`; allocation lifetimes are coarsened to their actual barrier epochs.
 The shader receipt includes local GLSL helpers so changes cannot silently keep
 stale committed SPIR-V. The profiler and counter-status decoder preserve the
-native API using per-device Vulkan resources. See the migration report for the
-limits of current proof; none of this claims the application has switched yet.
+native API using per-device Vulkan resources. See the migration report for the limits of current proof.
+
+The device-chain copier exposes the same owned-prefix/read-only-tail mechanism
+for the AMD contract. NVIDIA's original requirement list and core bits remain
+unchanged; AMD supplies its own admitted requirements and enabled snapshot.

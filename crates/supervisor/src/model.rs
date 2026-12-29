@@ -6,3 +6,35 @@ pub use neural_forge_model::model::*;
 pub fn model_dir() -> String {
     format!("{}/model", crate::paths::data_dir())
 }
+
+/// Result of the shared Setup/CLI operation. NVIDIA shape admission remains
+/// independent of AMD's pinned model pack format; preparation failures are
+/// reported explicitly alongside the successful standard extraction.
+#[derive(Debug)]
+pub struct SetupModels {
+    pub extracted: ExtractedAll,
+    pub amd: Result<Vec<neural_forge_amd_network::preparation::Prepared>, String>,
+}
+
+/// One explicit user DLL supplies both implementations. All writes are below
+/// the caller's model root; this never discovers or modifies another app's files.
+/// Runs on the front end's background executor, with no GPU operation.
+pub fn extract_and_prepare(source: &std::path::Path, root: &std::path::Path, selected: Option<Network>) -> Result<SetupModels, ModelError> {
+    let extracted = match selected {
+        Some(network) => ExtractedAll { networks: vec![extract(source, root, network)?], refused: Vec::new() },
+        None => extract_all(source, root)?,
+    };
+    let amd = neural_forge_amd_network::preparation::prepare_dll(source, &root.join("amd"), 512 << 20);
+    Ok(SetupModels { extracted, amd })
+}
+
+#[cfg(test)]
+mod setup_tests {
+    #[test]
+    fn rejected_input_does_not_prepare_or_create_an_output() {
+        let root = std::env::temp_dir().join(format!("neural-forge-setup-missing-{}", std::process::id()));
+        assert!(!root.exists());
+        assert!(super::extract_and_prepare(&root.join("missing.dll"), &root, None).is_err());
+        assert!(!root.exists());
+    }
+}

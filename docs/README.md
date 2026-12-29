@@ -21,7 +21,7 @@ disagree, the more recent measurement wins.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): the layer, the shared-memory channel (versions 1-20), both
   frame paths step by step, the network the layer runs, and the timing of each stage.
-- [NATIVE_BACKEND.md](NATIVE_BACKEND.md): how the network moved into the layer for 3.0 (OpenDLSS-NR,
+- [NATIVE_BACKEND.md](NATIVE_BACKEND.md): the Rust network in the layer (OpenDLSS-NR,
   the model directory and its extractor, the device setup, the hold inside DLSS's buffer), and every
   measurement against NVIDIA's runtime through the 2.x helper.
 - [PROTON_NGX.md](PROTON_NGX.md): the NGX wrapper for Proton (a builtin `_nvngx.dll` that forwards NVIDIA's core
@@ -105,3 +105,8 @@ disagree, the more recent measurement wins.
   function.
 - [../THIRD_PARTY_CRATES.md](../THIRD_PARTY_CRATES.md): the statically linked Rust crates and their
   licences.
+
+Historical native-port records: [C++ backend](history/native-backend-cpp.md),
+[OpenDLSS-NR adaptations](history/opendlss-native-adaptations.md).
+
+- [RUST_SOURCE.md](RUST_SOURCE.md): Rust source ownership and the retained GPU/specification/metadata files.

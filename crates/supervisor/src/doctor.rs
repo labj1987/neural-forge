@@ -114,6 +114,8 @@ pub struct Roots {
     pub shm_path: PathBuf,
     /// `nvidia-smi`.
     pub nvidia_smi: Command,
+    /// Read-only Vulkan backend admission query; fixtures never touch a real driver.
+    pub network_driver: Box<dyn Fn() -> Result<Vec<crate::driver::Adapter>, String> + Send + Sync>,
     /// `journalctl`.
     pub journalctl: Command,
     /// Whether the launch option is set, when something knows; `None` derives it from
@@ -232,6 +234,7 @@ impl Roots {
             model_dir: crate::model::model_dir().into(),
             shm_path: crate::channel_path(&cfg).into(),
             nvidia_smi: cached_command("nvidia-smi"),
+            network_driver: Box::new(crate::driver::probe),
             journalctl: cached_command("journalctl"),
             launch_option_state: None,
             steam_roots: crate::steam::roots(),
@@ -263,6 +266,7 @@ pub fn run(roots: &Roots) -> Vec<Finding> {
     let manifest_ok = manifest.severity == Severity::Ok;
     out.push(manifest);
     out.extend(check_gpu(roots));
+    out.extend(check_amd_driver((roots.network_driver)()));
     let gpus = query_gpus(roots);
     out.extend(check_compute_capability(&gpus));
     let events = state_log::read_dir_events(&roots.state_dir);
@@ -527,6 +531,33 @@ fn check_manifest(roots: &Roots) -> Finding {
     Finding::new(CHECK, Severity::Ok, "the Vulkan layer is installed", format!("{shown} -> {library}"), None)
 }
 
+/// Expose exact driver admission failures in the existing doctor's findings;
+/// the window displays these same findings without a second probe/parser.
+fn check_amd_driver(probe: Result<Vec<crate::driver::Adapter>, String>) -> Vec<Finding> {
+    let adapters = match probe {
+        Ok(adapters) => adapters,
+        Err(why) => return vec![Finding::new("network-driver", Severity::Info, "Vulkan network capabilities could not be queried", why, None)],
+    };
+    let another_backend = adapters.iter().any(|a| a.vendor == 0x10de || a.amd.is_ok());
+    adapters
+        .into_iter()
+        .filter(|a| a.vendor == 0x1002)
+        .map(|a| {
+            let (severity, summary) = match a.amd {
+                Ok(()) => (Severity::Info, format!("{} offers the RDNA 4 network features; AMD frame integration is not ready", a.name)),
+                Err(why) => (if another_backend { Severity::Info } else { Severity::Failure }, format!("{} cannot run the AMD network: {why}", a.name)),
+            };
+            Finding::new(
+                "network-driver",
+                severity,
+                summary,
+                format!("Vulkan vendor {:#06x}, device {:#06x}; read-only physical-device query", a.vendor, a.device),
+                None,
+            )
+        })
+        .collect()
+}
+
 // ---- the GPU and driver --------------------------------------------------------------------------
 
 /// The "Model:" line of every `driver/nvidia/gpus/*/information` under `proc_root`, sorted by bus.
@@ -626,7 +657,7 @@ fn parse_gpu_line(line: &str) -> Gpu {
 /// The lowest compute capability the network runs on: its kernels are PTX for `sm_89`
 /// (`crates/ptx/src/ptxgen.rs`, `Ptx::new`) using FP8 (e4m3) tensor-core
 /// instructions (`mma.sync...e4m3`, e.g. `mlp_e4m3.rs`), and the device needs `VK_EXT_shader_float8`
-/// (`crates/native/cpp/nf_native.cpp`). PTX for sm_89 is only compiled by the driver for 8.9 and newer,
+/// (`crates/network/src/device_contract.rs`). PTX for sm_89 is only compiled by the driver for 8.9 and newer,
 /// and FP8 tensor cores start with Ada (RTX 40): an RTX 20 (7.5) or 30 (8.6) cannot run it at all.
 pub const MIN_COMPUTE_CAPABILITY: u32 = 89;
 
@@ -1770,6 +1801,7 @@ mod tests {
             model_dir: dir.join("data/neural-forge/model"),
             shm_path: dir.join("run/shm.bin"),
             nvidia_smi: Box::new(move |_| smi.clone()),
+            network_driver: Box::new(|| Ok(Vec::new())),
             journalctl: Box::new(move |_| journal.clone()),
             launch_option_state: None,
             steam_roots: Vec::new(),
@@ -1777,6 +1809,20 @@ mod tests {
             ring_dir: dir.join("shm"),
         };
         Fixture { dir, roots }
+    }
+
+    #[test]
+    fn amd_driver_findings_keep_exact_missing_features_and_do_not_claim_runtime_support() {
+        let adapter = |amd| crate::driver::Adapter { name: "RDNA 4 fixture".into(), vendor: 0x1002, device: 0x7550, amd };
+        let missing = check_amd_driver(Ok(vec![adapter(Err("AMD network requires shaderFloat8".into()))]));
+        assert_eq!(missing[0].severity, Severity::Failure);
+        assert!(missing[0].summary.contains("shaderFloat8"));
+        let capable = check_amd_driver(Ok(vec![adapter(Ok(()))]));
+        assert_eq!(capable[0].severity, Severity::Info);
+        assert!(capable[0].summary.contains("integration is not ready"));
+        let other = crate::driver::Adapter { name: "NVIDIA fixture".into(), vendor: 0x10de, device: 1, amd: Err("not AMD".into()) };
+        let mixed = check_amd_driver(Ok(vec![adapter(Err("RDNA 4 required".into())), other]));
+        assert_eq!(mixed[0].severity, Severity::Info, "an unsupported secondary GPU must not fail the usable NVIDIA system");
     }
 
     fn quiet() -> Fixture {
