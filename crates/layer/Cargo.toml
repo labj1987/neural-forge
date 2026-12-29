@@ -17,6 +17,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 neural-forge-protocol = { path = "../protocol" }
+# Reuse the application's model/kernel preparation on the loader worker.
+neural-forge-supervisor = { path = "../supervisor" }
 # The layer framework (third_party/vk-layer-for-rust/UPSTREAM.md), and ash pinned to
 # the exact version vulkan-layer depends on (0.38.0): vulkan-layer's public API is
 # expressed in terms of `ash::vk` types, and Cargo treats different 0.x versions of the
@@ -39,5 +41,3 @@ neural-forge-amd-network = { path = "../amd-network" }
 # cadence, and the dump writer's test loads its dump with it.
 [dev-dependencies]
 cache-replay = { path = "../cache-replay" }
-# The optional real-card WSI proof uses the application's exact setup operation.
-neural-forge-supervisor = { path = "../supervisor" }

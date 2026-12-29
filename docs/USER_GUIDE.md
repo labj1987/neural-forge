@@ -337,7 +337,9 @@ Settings are live: the GUI and the running layer share them through shared memor
 Capture button (and `shmctl capture`) saves the next presented frame before and after Neural
 Forge's composition and says what happened: where the files are and whether the effect changed the
 frame, or why nothing was written; clicking again while it waits cancels it, and a request no game
-takes is withdrawn after 5 seconds.
+takes is withdrawn after 5 seconds. On a shared presenting queue, captures read back after the GPU
+finishes on a worker; a series captures the next available frames, skipping presents while its
+previous pair is still being read or written. The game keeps presenting.
 
 ![Debug tab: compare mode, split, zoom and swap, the debug view, the edit cache and scene cuts, and Captures with the Capture button and the captures folder](../screenshots/debug.png)
 
@@ -414,7 +416,15 @@ settings win over built-in ones, and an update never changes your files.
 
 ## Tested games
 
-Each game was run on the test machine (RTX 5070, 2560x1440 or 3840x2160, Proton) with its own settings as found:
+Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
+2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;
+RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
+RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
+stock NVK is untested and lacks the support listed in
+[the NVK capability inventory](../.tracker/NVK-CAPABILITIES.md).
+
+
+The DLSS games below were run on the test machine (RTX 5070, 2560x1440 or 3840x2160, Proton) with its own settings as found:
 DLSS on, the game's frame generation on wherever it has it, no frame-rate cap. In each one the model
 ran with no missed frames and no GPU fault. GTA V Enhanced (`FrameLimit` 120), Cyberpunk 2077, Red Dead
 Redemption 2 and Crimson Desert were run again at 3840x2160, the last three with the game's HDR (HDR10) on
@@ -430,6 +440,7 @@ Great Circle and Clair Obscur: Expedition 33 (#51); the list carries them too.
 
 | Game | Engine, API | DLSS used | Where the model runs |
 |---|---|---|---|
+| Serious Sam Fusion 2017 | Serious Engine, native Vulkan | None | Finished frame; full network, NVIDIA / tested patched NVK / RDNA 4 RADV (no history on AMD) |
 | GTA V Enhanced | RAGE, DX12 | Super Resolution, Frame Generation 4x | Before the upscaler |
 | Crimson Desert | BlackSpace, DX12 | Ray Reconstruction, dynamic Frame Generation | After DLSS with Ray Reconstruction on; before the upscaler, inside DLSS's buffer, with it off |
 | GTA San Andreas - The Definitive Edition | Unreal Engine 4, DX11 | Super Resolution | Before the upscaler, inside DLSS's buffer |
@@ -836,20 +847,24 @@ Neural Forge's model directory and reports a reason if it cannot prepare them.
 On RDNA 4 with RADV, the layer uses the AMD network on the finished frame only,
 without temporal history. Full-resolution frames stay on the GPU. Reduced model
 resolution, frame hold and explicit pipelined mode use host transport and are
-slower on AMD. The first build reports “Preparing AMD network” with pipeline
-progress in Status; it can take about a minute. Inside the upscaler is NVIDIA only. The diagnosis shows
+slower on AMD. Setup and `extract-model` warm the disk pipeline cache when an RDNA 4/RADV card is present.
+If a game still needs to build pipelines, Status shows preparation progress; this can take about a minute,
+and frames pass through untouched while it works in the background. Inside the upscaler is NVIDIA only. The diagnosis shows
 exact missing driver features, and Status names the network that actually ran.
-Hardware validation for this development work is tracked in `.tracker/NFRUST-REPORT.md`.
+Hardware validation is tracked in `.tracker/NFRUST-REPORT.md`.
 
 
 ### Kernel interfaces in the Rust backend
 
 The device's offered features choose the kernel interface. NVIDIA's CUDA kernel
 launch extension takes priority. A Blackwell device offering binary import
-instead uses cubins compiled during model setup with the pinned compiler.
+instead uses cubins prepared in Setup or automatically on first start in the background with the pinned compiler.
 Setup stores the compiler, its licence and the source-keyed kernels below Neural
-Forge's data directory; nothing is compiled during a game or a normal build.
-Repeat model setup after a stale/missing-kernel diagnosis. Doctor and the window
+Forge's data directory. The first start shows “Preparing the network for this driver” and
+presents frames untouched until preparation finishes (about ten seconds when the compiler is cached).
+A compiler download needs an internet connection; refusal, offline access or another failure is shown
+in Status with the instruction to check the connection and prepare the model in Setup. A normal build
+needs no compiler download. Doctor and the window
 show the exact unsupported extension/feature rather than selecting another math
 implementation. Stock NVK does not normally advertise its experimental binary
 import extension and cannot use the proprietary driver's Float8 shader route.

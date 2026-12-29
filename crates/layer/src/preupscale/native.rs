@@ -804,6 +804,15 @@ impl Loader {
         loader
     }
     #[cfg(test)]
+    pub(crate) fn test_memory_probe(&self) -> nn::MemoryProbe {
+        let state = self.shared.0.lock().unwrap();
+        match state.network.as_ref().unwrap() {
+            Network::Nvidia(n) => n.memory_probe(),
+            Network::Amd(_) => panic!("NVIDIA card proof"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_card_nvidia(setup: Setup, built: Built, network: nn::Network) -> Self {
         Self::for_card(setup, built, Network::Nvidia(Box::new(network)))
     }
@@ -1135,6 +1144,9 @@ impl Loader {
                 network::name(running)
             );
         }
+        if unsafe { nn::device_launch(setup.gipa, setup.instance, vk::API_VERSION_1_3, setup.physical) } == Ok(nn::LaunchKind::Binary) {
+            neural_forge_supervisor::nvk::prepare(&model_dir(), |_, _| {}).map_err(|message| nn::OpenError { message, stalled: false })?;
+        }
         let dir = network_dir(running);
         let cache = crate::dump::captures_dir().with_file_name("cache").join("network");
         let open = nn::OpenInfo {
@@ -1328,7 +1340,7 @@ impl Loader {
             let choice = state.target().unwrap_or(state.choice);
             let barriers_from_start = state.barriers_from_start;
             state.built = Vec::new();
-            state.progress = setup.amd.then(|| "Preparing AMD network".into());
+            state.progress = Some("Preparing the network for this driver".into());
             drop(state);
             if step == Step::ReinitThenBuild && network.take().is_some() {
                 // Owned again ([`NETWORK_OWNER`]) only if the attempt after the reopen succeeds or the loader still holds
@@ -1644,6 +1656,11 @@ impl Loader {
     /// A wait on the network's own queue timed out: its work may still run, so nothing of it may be freed.
     pub(crate) fn dead(&self) -> bool {
         self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead
+    }
+
+    pub(crate) fn waiting_reason(&self) -> String {
+        let st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.progress.clone().or_else(|| st.failed.clone()).unwrap_or_else(|| "Network waiting for a frame or disabled".into())
     }
 
     pub(crate) fn failed(&self) -> Option<String> {

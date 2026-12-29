@@ -1199,7 +1199,9 @@ unsafe fn capture_untouched(
     // SAFETY: per this function's contract; the relay (if any) is the only submission so far.
     unsafe {
         series.before(device, instance, physical_device, queue, queue_family, image, width, height);
-        if let crate::series::PresentWait::Instead(semaphore) = series.after(device, queue, image, width, height, bgr_order, None, why) {
+        if let crate::series::PresentWait::Instead(semaphore) | crate::series::PresentWait::Alongside(semaphore) =
+            series.after(device, queue, image, width, height, bgr_order, None, why)
+        {
             *series_wait = Some(semaphore);
         }
     }
@@ -5132,6 +5134,10 @@ impl DeviceHooks for NeuralForgeDeviceInfo {
                             crate::series::PresentWait::ConsumedUnordered => {
                                 series_consumed = wait_semaphore.take().map(|s| (s, Some(crate::present_sync::LastUse::Unknown)));
                                 series_composed |= series_consumed.is_some();
+                            }
+                            crate::series::PresentWait::Alongside(semaphore) => {
+                                series_composed |= wait_semaphore.is_some();
+                                series_wait = Some(semaphore);
                             }
                             crate::series::PresentWait::Instead(semaphore) => {
                                 // The present waits on `semaphore`, signalled once the readback that

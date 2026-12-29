@@ -9,8 +9,7 @@ target-ownership rules. Benchmarks run with `cargo xtask gta-bench`
 game sweep sets it to 2560x1440 (since 2026-11-12: at 4K the 12 GB card runs out of video memory with Ray
 Reconstruction and the model after DLSS); `cargo xtask gta-bench` sets none and uses GTA's `settings.xml` as found. Games that have HDR are tested with their HDR on; video memory is sampled. Every release is
 checked in Cyberpunk 2077, GTA V Enhanced, Red Dead Redemption 2 and Crimson Desert; the old Phase 1 plan is in
-[docs/history/phase1-benchmark-plan.md](docs/history/phase1-benchmark-plan.md). The former app name was dlssnr; upstream DLSS5VKLayer remains a
-separate application and must not be modified or uninstalled by this project.
+[docs/history/phase1-benchmark-plan.md](docs/history/phase1-benchmark-plan.md). Other applications must not be modified or uninstalled by this project.
 
 All documentation is indexed in [docs/README.md](docs/README.md); start with docs/ARCHITECTURE.md and docs/LESSONS.md.
 
@@ -39,7 +38,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
 
 - Normal builds embed committed SPIR-V and Rust-generated PTX without a C++ compiler,
   volk or Vulkan headers. The application's `crates/native` facade calls the Rust graph and device owners
-  in `crates/network`, transferred from the accepted PengVIn port. C++ sources and the native
+  in `crates/network`, transferred from the accepted Rust reference. C++ sources and the native
   header/volk toolchain are retired after the frozen-oracle comparison. Shader development alone uses
   `cargo xtask fetch-shader-tools` (pinned glslang); normal builds fetch nothing.
   OpenDLSS-NR's Rust source and shaders stay MIT (keep `crates/network/LICENSE-MIT` and `NOTICE`,
@@ -48,8 +47,7 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   Its PTX generators are Rust (`crates/ptx` and `crates/network/ptx`): after a kernel change,
   diff the generated PTX against the previous code's
   (`cargo run -p neural-forge-ptx --example write_ptx DIR`).
-- The imported RDNA 4 implementation is `crates/amd-network`, from the accepted `peng-nfamd`
-  worktree. Keep its MIT notice, committed shaders and tested model preparation. The shared Setup/CLI
+- The imported RDNA 4 implementation is `crates/amd-network`, from the accepted RDNA 4 reference. Keep its MIT notice, committed shaders and tested model preparation. The shared Setup/CLI
   operation prepares packs from the same explicit user DLL. The layer admits RDNA 4/RADV
   through its successful device-create feature snapshot and runs the AMD Owner at the finished
   frame only (`preupscale/backend.rs`). Inside the upscaler stays NVIDIA-only. AMD uses no
@@ -72,10 +70,10 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   reads permuted W1/tiled W2; the CUDA native GLSL layout stays unchanged.
   NVX admits combined graphics/compute families and uses the existing queue
   lock if it must share; CUDA keeps its dedicated-compute policy.
-  Model setup reuses PengVIn's pinned ptxas archive/flags; normal builds and play
-  run no compiler and fetch nothing. `check-pins` covers the compiler URL, SHA and
-  cache version together. Preserve GPL-3.0-or-later for PengVIn import/setup code
-  (`crates/network/LICENSE-GPL`, `NOTICE-PENGVIN`) alongside the numerical MIT code.
+  Model setup and first-start background preparation reuse the pinned ptxas archive/flags;
+  frames pass through while kernels are prepared. Normal builds fetch nothing. `check-pins` covers the compiler URL, SHA and
+  cache version together. Preserve GPL-3.0-or-later for imported setup code
+  (licence and provenance notices in `crates/network`) alongside the numerical MIT code.
   A shared presenting queue uses resident frames: publish the answer after the network submit,
   compose behind it on the GPU and leave completion/reset to the worker. Try-poll busy resources
   and present untouched when none is free; never wait for GPU completion in the present call.
@@ -424,8 +422,7 @@ is [docs/history/handoff-2026-09-12-fps-freeze-regression.md](docs/history/hando
 
 ## Composition invariants (checklist for every change to the pass)
 
-Adopted from upstream DLSS5VKLayer's `DEVELOPMENT.md`; check each before committing shader or
-composition changes.
+Check each before committing shader or composition changes.
 
 - **Default-identical toggles.** A new control's default must leave the shipped picture bit
   for bit as it was (or the change says in its commit why the picture moves). Transfer modes

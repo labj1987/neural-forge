@@ -1035,7 +1035,11 @@ fn serve(
             continue;
         }
         hdr.server_state.store(neural_forge_protocol::enums::server_state::RUNNING, Ordering::Relaxed);
-        hdr.model_up.store(u32::from(loader.failed().is_none()), Ordering::Relaxed);
+        hdr.model_up.store(u32::from(loader.network_open() && loader.failed().is_none()), Ordering::Relaxed);
+        if !loader.network_open() || loader.failed().is_some() {
+            let why = loader.waiting_reason();
+            hdr.set_layer_reason(&why);
+        }
         for slot in Slot::ALL {
             let seq = hdr.seq_req_slot(slot).load(Ordering::Acquire);
             if seq == last[slot.index()] {
@@ -1241,6 +1245,19 @@ fn process(
     if gpu.stalled && gpu.slow.is_some() && gpu.give_up.is_none() {
         gpu.give_up = Some("a frame did not finish in time on the other GPU (or its device was lost)".into());
     }
+    if !loader.setup().amd {
+        if evaluated {
+            hdr.set_layer_reason(if ran_network == Some(neural_forge_protocol::enums::network::SMALL) {
+                "NVIDIA: running small network on the finished frame"
+            } else {
+                "NVIDIA: running full network on the finished frame"
+            });
+        } else if wanted {
+            hdr.set_layer_reason(&loader.waiting_reason());
+        } else {
+            hdr.set_layer_reason("Network disabled or frame unavailable; presenting untouched");
+        }
+    }
     if !evaluated {
         // The effect off, the model not ready, a failed frame: the next frame starts afresh.
         gpu.history[slot.index()].skipped();
@@ -1289,7 +1306,9 @@ fn process(
         hdr.server_busy_us.store(u32::try_from(t.elapsed().as_micros()).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
     hdr.seq_resp_slot(slot).store(seq, Ordering::Release);
-    *frames += 1;
+    if evaluated {
+        *frames += 1;
+    }
     neural_forge_protocol::store64(&hdr.server_frames_lo, &hdr.server_frames_hi, *frames);
 }
 
@@ -3569,6 +3588,51 @@ mod tests {
                 self.device.destroy_device(None);
             }
         }
+    }
+
+    #[test]
+    fn an_unprepared_or_disabled_network_echoes_without_counting_server_frames() {
+        let Some(mut rig) = Rig::new() else { return };
+        let family = unsafe { rig.instance.get_physical_device_queue_family_properties(rig.physical) }
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .unwrap() as u32;
+        let setup = Setup::for_test(&rig._entry, &rig.instance, rig.physical, family);
+        let loader = Loader::for_test(setup, Vec::new(), Default::default(), Box::new(|_, _| {}));
+        let root = std::env::temp_dir().join(format!("neural-forge-post-count-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(root);
+        let path = root.0.join("shm.bin");
+        let mut shm = crate::shm::ShmClient::default();
+        assert!(shm.test_open_at(&path.to_string_lossy()));
+        let view = shm.view().unwrap();
+        let hdr = view.header();
+        hdr.width.store(64, Ordering::Relaxed);
+        hdr.height.store(64, Ordering::Relaxed);
+        hdr.proxy_format.store(proxy_format::RGBA8, Ordering::Relaxed);
+        let mut frames = 0;
+        for (seq, enabled) in [(1, 1), (2, 0)] {
+            hdr.enabled.store(enabled, Ordering::Relaxed);
+            unsafe {
+                std::slice::from_raw_parts_mut(view.regions(Slot::Primary).0, 64 * 64 * 4).fill(73);
+            }
+            process(&rig.device, &rig.instance, rig.physical, false, &loader, view, &mut rig.gpu, Slot::Primary, seq, &mut frames);
+            assert_eq!(hdr.seq_resp.load(Ordering::Acquire), seq);
+            assert_ne!(hdr.seq_eval.load(Ordering::Relaxed), seq);
+            assert_eq!(frames, 0);
+            assert_eq!(hdr.server_frames_lo.load(Ordering::Relaxed), 0);
+            assert!(!hdr.layer_reason().is_empty());
+            assert!(unsafe { std::slice::from_raw_parts(view.regions(Slot::Primary).1, 64 * 64 * 4) }.iter().all(|&b| b == 73));
+        }
+        drop(shm);
     }
 
     /// A deterministic RGBA8 test picture (alpha varies too: it must come back as it was).

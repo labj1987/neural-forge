@@ -599,8 +599,8 @@ fn check_nvidia_driver(adapters: &[crate::driver::Adapter], model: &Path) -> Vec
                         neural_forge_network::kernels::for_device(&model.join("kernels"), a.device).is_ok_and(|p| neural_forge_network::kernels::verified(&p));
                     (
                         Severity::Info,
-                        format!("{} offers binary import; {}", a.name, if ready { "NVX kernels prepared" } else { "NVX kernels missing or stale" }),
-                        (!ready).then(|| "Prepare your nvngx_dlssnr.dll again in Setup on this driver.".into()),
+                        format!("{} offers binary import; {}", a.name, if ready { "NVX kernels prepared" } else { "preparing the network for this driver on first start (kernels missing or stale)" }),
+                        (!ready).then(|| "First start prepares the kernels in the background. If a download fails or is refused, check your connection and prepare your nvngx_dlssnr.dll in Setup.".into()),
                     )
                 }
                 Err(why) => (Severity::Failure, format!("{} cannot run the NVIDIA network: {why}", a.name), None),

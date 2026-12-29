@@ -52,14 +52,15 @@ unchanged; AMD supplies its own admitted requirements and enabled snapshot.
 The NV/NVX launch border chooses the offered extension, preferring
 VK_NV_cuda_kernel_launch and otherwise VK_NVX_binary_import. NVX uses the
 same typed launch scalars, dimensions and dynamic shared memory, and the
-setup-compiled source-keyed cache adapted from the reference. The native GLSL
+background-prepared source-keyed cache adapted from the reference. The native GLSL
 programs are not created on that route. Both models and all nine sizes passed
 frozen C++ head comparisons on the manager-authorized patched NVK driver,
 with zero tracked/added heap after close; see the report for exact scope.
 NVX ownership and setup/compiler integration from PengVIn's vk/cuda.rs and
 setup/kernels.rs retain GPL-3.0-or-later in LICENSE-GPL/NOTICE-PENGVIN. The
 native numerical graph and kernels retain MIT. The normal build invokes no
-compiler or network fetch; optional ptxas preparation happens at explicit setup.
+compiler or network fetch; ptxas preparation happens in Setup or automatically
+on the first-start background loader while frames pass through untouched.
 
 The NVX device-limit choices follow PengVIn nrjoin round 5 (29 December 2026):
 `_m96` ViT GEMM when the 192-row tile exceeds offered shared memory, and the

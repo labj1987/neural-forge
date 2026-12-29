@@ -18,6 +18,29 @@ pub(super) unsafe fn offscreen_models(
         let queue = device.get_device_queue(0, 0);
         let shared = setup.shared.unwrap();
         let props = instance.get_physical_device_memory_properties(physical);
+        // Exercise the actual asynchronous Loader::open too: the production
+        // model root has weights but no driver kernels. Setup's compiler is
+        // reused from private scratch; first start prepares the kernels itself.
+        for choice in [0, 1] {
+            let loader = crate::preupscale::native::Loader::start(device.handle(), setup, Default::default(), true);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let mut preparing = false;
+            loop {
+                if loader.ready(64, 64, choice).is_some() {
+                    break;
+                }
+                preparing |= loader.waiting_reason().contains("Preparing");
+                assert!(loader.failed().is_none(), "{}", loader.waiting_reason());
+                assert!(std::time::Instant::now() < until, "{}", loader.waiting_reason());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let probe = loader.test_memory_probe();
+            assert!(preparing, "first start reports preparation while frames can pass through");
+            loader.stop_worker();
+            drop(loader);
+            assert_eq!(probe.live_bytes(), 0, "first-start owner closes with no tracked bytes");
+            eprintln!("first-start driver preparation PASS model={choice}, zero bytes at close");
+        }
         for choice in [0, 1] {
             let mut results = Vec::new();
             let mut heads = Vec::new();

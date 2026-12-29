@@ -1,23 +1,29 @@
 # Measured results
 
-The current measurements on the test machine, RTX 5070 (12 GB) with Proton, at 3840x2160 (4K), each with its
-date and settings; games that have HDR run with it on. The GPU draws 2.25 times the pixels of 2560x1440 at 4K,
-so every frame rate here is lower than at 1440p, with or without the model: the earlier 1440p measurements are
-kept at the end, marked as such, and are not comparable with the 4K ones. How they were taken:
-[RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md); the dated record of every test:
+The native Vulkan validation below uses 2560×1440. The dated DLSS/Proton measurements
+use the RTX 5070 (12 GB) at the resolution stated for each run; games with HDR run
+with HDR on. Different resolutions and drivers are separate runs and are not directly
+comparable. Method: [RUNNING_AND_MEASURING.md](RUNNING_AND_MEASURING.md); dated evidence:
 [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md).
 
-## AMD finished frame at 1440p
+## Serious Sam Fusion 2017 at 1440p
 
-The maintainer's 2026-12-29 repeat in a real Serious Sam Fusion level, native
-Vulkan under headless gamescope, R9700 with RADV, 2560×1440 and the full network:
-65.2 fps, 13.6 ms network GPU time and 0.6 ms worker CPU time. The card was 96%
-busy at 202 W; the picture and F11 off/on were checked, with no card fault.
-This measures the full-resolution device-local transport. Reduced resolution,
-frame hold and explicit pipelined mode use host transport and are slower on AMD.
-The first pipeline build can take about a minute and reports progress in Status.
-The exact build identity and the maintainer's evidence are recorded in
-[the migration report](../.tracker/NFRUST-REPORT.md).
+The maintainer's 2026-12-29 native Vulkan runs, in a real level at 2560×1440,
+full network (F11 and the picture checked):
+
+| Card and driver | Frame rate | Network GPU time | Worker CPU time |
+|---|---|---|---|
+| RTX 5070, NVIDIA 620.85.02 | 47–50 fps | — | — |
+| RTX 5070, tested patched NVK | 54 fps | 15.3 ms | — |
+| Radeon AI PRO R9700, RADV Mesa 26.2.4 | 65 fps | 13.6 ms | 0.6 ms |
+
+AMD runs at the finished frame only, without history. Its full-resolution frames
+stay on the GPU; reduced resolution, frame hold and explicit pipelined mode are
+slower. Setup warms its disk pipeline cache; any remaining first-start pipeline
+build runs in the background and reports progress in Status.
+A distribution's stock NVK is untested and lacks the support listed in
+[the capability inventory](../.tracker/NVK-CAPABILITIES.md).
+These are manager-reported game measurements, not a paired driver benchmark.
 
 ## GTA V Enhanced at 4K, before the upscaler
 

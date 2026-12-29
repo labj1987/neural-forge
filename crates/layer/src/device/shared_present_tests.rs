@@ -46,6 +46,14 @@ fn one_presenting_queue_edits_resizes_and_closes() {
             // Exact production setup: pinned compiler/receipt, source-keyed
             // kernels, private scratch only. No compiler runs during frames.
             neural_forge_supervisor::nvk::prepare_if_needed(&local).unwrap();
+            let production = root.join("data/neural-forge/model");
+            std::fs::create_dir_all(&production).unwrap();
+            for model in ["full", "small"] {
+                std::os::unix::fs::symlink(models.join(model), production.join(model)).unwrap();
+            }
+            if root.join("tools").is_dir() {
+                std::os::unix::fs::symlink(root.join("tools"), root.join("data/neural-forge/tools")).unwrap();
+            }
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
@@ -266,9 +274,12 @@ fn one_presenting_queue_edits_resizes_and_closes() {
             );
             let acquired = device.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
             let app = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap();
-            let input: Vec<u8> = (0..size * size).flat_map(|_| [80, 80, 80, 255]).collect();
+            let input: Vec<u8> = (0..size * size).flat_map(|_| [40, 80, 120, 255]).collect();
             let before = hdr.layer_frames_lo.load(Ordering::Relaxed);
             let mut edited = None;
+            let mut capture_request = None;
+            let capture_frames = if size == 64 { 3 } else { 1 };
+            let capture_done = |id: Option<u32>| id.is_some_and(|id| neural_forge_protocol::capture::result(hdr).is_some_and(|o| o.id == id && o.finished()));
             let mut skipped_busy = false;
             let application_done = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -291,7 +302,7 @@ fn one_presenting_queue_edits_resizes_and_closes() {
                 }
                 let stop_application = Stop(&application_done);
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                while std::time::Instant::now() < until && edited.is_none() {
+                while std::time::Instant::now() < until && (edited.is_none() || (sharing && !capture_done(capture_request))) {
                     let mut index = 0;
                     assert_eq!(acquire(device.handle(), sc, u64::MAX, vk::Semaphore::null(), acquired, &mut index), vk::Result::SUCCESS);
                     device.wait_for_fences(&[acquired], true, 5_000_000_000).unwrap();
@@ -313,6 +324,9 @@ fn one_presenting_queue_edits_resizes_and_closes() {
                         if sharing {
                             device.queue_submit(queue, &[submit], vk::Fence::null()).unwrap();
                         }
+                    }
+                    if sharing && edited.is_some() && capture_request.is_none() {
+                        capture_request = Some(neural_forge_protocol::capture::request(hdr, capture_frames).unwrap());
                     }
                     let present = vk::PresentInfoKHR::default()
                         .swapchains(std::slice::from_ref(&sc))
@@ -360,7 +374,40 @@ fn one_presenting_queue_edits_resizes_and_closes() {
                 }
             });
             assert!(hdr.layer_frames_lo.load(Ordering::Relaxed) > before, "shared presents must edit frames");
-            results.push(edited.expect("the network's edit reaches the swapchain"));
+            let edited = edited.expect("the network's edit reaches the swapchain");
+            if sharing {
+                let outcome = neural_forge_protocol::capture::result(hdr).unwrap();
+                assert_eq!(Some(outcome.id), capture_request);
+                assert_eq!(outcome.state, neural_forge_protocol::capture::state::WRITTEN, "{outcome:?}");
+                assert_eq!(outcome.done, capture_frames);
+                assert!(outcome.composed > 0, "{outcome:?}");
+                let read_png = |path: &std::path::Path| {
+                    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).read_info().unwrap();
+                    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+                    reader.next_frame(&mut pixels).unwrap();
+                    pixels
+                };
+                let rgba = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect::<Vec<_>>();
+                let mut changed = false;
+                for seq in 0..capture_frames {
+                    let paths: Vec<_> = outcome.paths.lines().collect();
+                    let (a, b) = if capture_frames == 1 {
+                        (std::path::PathBuf::from(paths[0]), std::path::PathBuf::from(paths[1]))
+                    } else {
+                        let (a, b) = crate::series::pair_names(seq);
+                        (std::path::Path::new(paths[0]).join(a), std::path::Path::new(paths[0]).join(b))
+                    };
+                    let original = read_png(&a);
+                    let composed = read_png(&b);
+                    assert_eq!(original, rgba(&input), "original capture pixels and BGR normalization");
+                    if composed != original {
+                        assert_eq!(composed, rgba(&edited), "composited capture pixels and BGR normalization");
+                        changed = true;
+                    }
+                }
+                assert!(changed, "the captured pair contains the model's edit");
+            }
+            results.push(edited);
             if sharing {
                 assert!(skipped_busy, "a pending network slot was skipped without waiting");
             }

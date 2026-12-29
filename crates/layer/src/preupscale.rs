@@ -7113,6 +7113,9 @@ impl Session {
         import: bool,
         shm: &ShmClient,
     ) {
+        if let Some(loader) = self.native.as_ref().filter(|l| !l.setup().amd && (!l.network_open() || l.failed().is_some())) {
+            shm.set_layer_reason(&loader.waiting_reason());
+        }
         if let Some(loader) = self.native.as_ref().filter(|l| l.setup().amd) {
             let line = loader.amd_status();
             if shm.layer_reason() != neural_forge_protocol::stored_reason(&line) {

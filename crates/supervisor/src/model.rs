@@ -19,13 +19,16 @@ pub struct SetupModels {
 
 /// One explicit user DLL supplies both implementations. All writes are below
 /// the caller's model root; this never discovers or modifies another app's files.
-/// Runs on the front end's background executor, with no GPU operation.
+/// Runs on the front end's background executor, including AMD pipeline cache warming on an admitted local card.
 pub fn extract_and_prepare(source: &std::path::Path, root: &std::path::Path, selected: Option<Network>) -> Result<SetupModels, ModelError> {
     let extracted = match selected {
         Some(network) => ExtractedAll { networks: vec![extract(source, root, network)?], refused: Vec::new() },
         None => extract_all(source, root)?,
     };
-    let amd = neural_forge_amd_network::preparation::prepare_dll(source, &root.join("amd"), 512 << 20);
+    let amd = neural_forge_amd_network::preparation::prepare_dll(source, &root.join("amd"), 512 << 20).and_then(|packs| {
+        crate::amd_setup::prepare(root)?;
+        Ok(packs)
+    });
     let nvk = crate::nvk::prepare_if_needed(root);
     Ok(SetupModels { extracted, amd, nvk })
 }

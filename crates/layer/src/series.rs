@@ -16,7 +16,10 @@
 //! with a reason. The PNGs are encoded and written on writer threads, never on the present thread; the
 //! last writer to finish publishes the final outcome.
 //!
-//! Cost while a capture runs: two blocking image readbacks per present. The writers are bounded
+//! Shared presenting queues submit both copies without a CPU wait. A worker
+//! reads/writes the pair after the fences, then returns resources for the next
+//! available frame; while it is busy, presents proceed without another capture.
+//! Other routes use two blocking image readbacks per captured present. The writers are bounded
 //! ([`BACKLOG_BYTES`]): a long series whose PNGs cannot keep up paces the presents down to the
 //! writers' speed rather than growing memory without limit.
 
@@ -56,6 +59,8 @@ pub enum PresentWait {
     /// A readback was not seen complete (its bounded wait failed): the present waits on this, signalled
     /// once everything the layer submitted for it has run, in place of the composition's semaphore.
     Instead(vk::Semaphore),
+    /// Same-queue copy: preserve the composition wait and also wait on readback.
+    Alongside(vk::Semaphore),
 }
 
 struct Job {
@@ -93,6 +98,10 @@ enum Target {
     /// A series: `<dir>/<seq>-original.png` ... and `<dir>/index.tsv`.
     Series { dir: PathBuf },
 }
+
+// SAFETY: ownership moves to the readback worker; the present thread cannot
+// reuse or destroy these mappings until the worker returns them.
+unsafe impl Send for Resources {}
 
 impl Target {
     fn names(&self, seq: u32) -> (PathBuf, PathBuf) {
@@ -257,6 +266,8 @@ pub struct Series {
     stranded_fences: Vec<vk::Fence>,
     /// Writers of finished captures still writing: waited for (bounded) only at device teardown.
     draining: Vec<std::thread::JoinHandle<()>>,
+    readback_worker: Option<std::thread::JoinHandle<(Resources, bool)>>,
+    readback_signal: Option<vk::Semaphore>,
 }
 
 // SAFETY: the raw mapped pointers are only dereferenced on the thread holding the device
@@ -382,8 +393,12 @@ impl Series {
         width: u32,
         height: u32,
     ) {
+        self.poll_readback(false);
         let Some(active) = self.active.as_mut() else { return };
         active.original_pending = false;
+        if self.readback_worker.is_some() {
+            return;
+        }
         let cancelled = active
             .report
             .channel
@@ -408,8 +423,21 @@ impl Series {
             self.finish(Close::Failed(reason::READBACK_FAILED));
             return;
         };
+        if crate::resident_frame::shared(device.handle()) && self.readback_signal.is_none() {
+            self.readback_signal = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.ok();
+            if self.readback_signal.is_none() {
+                self.finish(Close::Failed(reason::READBACK_FAILED));
+                return;
+            }
+        }
+        // The shared worker returns signalled fences. No recording is reused
+        // until it returns; resetting a completed/unsignalled fence never waits.
+        if unsafe { device.reset_fences(&[r.original.fence, r.composited.fence]) }.is_err() {
+            self.finish(Close::Failed(reason::READBACK_FAILED));
+            return;
+        }
         // SAFETY: per this function's contract.
-        active.original_pending = unsafe { submit_copy(device, queue, &r.original, image, width, height, None) };
+        active.original_pending = unsafe { submit_copy(device, queue, &r.original, image, width, height, None, None) };
     }
 
     /// Reads `image` back as this present's composited result, waiting on `compose_done` (the
@@ -439,8 +467,82 @@ impl Series {
         }
         active.original_pending = false;
         // SAFETY: per this function's contract.
-        let submitted = unsafe { submit_copy(device, queue, &r.composited, image, width, height, compose_done) };
+        let shared = crate::resident_frame::shared(device.handle());
+        let signal = if shared { self.readback_signal.take() } else { None };
+        let submitted = unsafe { submit_copy(device, queue, &r.composited, image, width, height, compose_done.filter(|_| !shared), signal) };
+        if let Some(signal) = signal.filter(|_| !submitted) {
+            unsafe { device.destroy_semaphore(signal, None) };
+        }
         let consumed = if submitted { PresentWait::Consumed } else { PresentWait::Unchanged };
+        if submitted && shared {
+            // Queue the copy before presenting, then read mapped bytes only on
+            // the worker after BOTH fences. The game's future timeline signal
+            // may be required to complete these submissions.
+            let semaphore = signal.expect("shared readback reserved a present semaphore before submitting");
+            let r = self.resources.take().unwrap();
+            let active = self.active.as_mut().unwrap();
+            let target = active.target.clone();
+            let report = active.report.clone();
+            let seq = active.seq;
+            let composed = compose_done.is_some();
+            if let Some(index) = active.index.as_mut() {
+                if seq == 0 {
+                    let _ = writeln!(index, "seq\tms\tgpu_composed\twidth\theight");
+                }
+                let _ = writeln!(index, "{seq}\t{:.3}\t{}\t{width}\t{height}", active.started.elapsed().as_secs_f64() * 1000.0, u8::from(composed));
+            }
+            report.update(|p| {
+                p.queued += 1;
+                if composed {
+                    p.composed += 1;
+                } else if p.untouched == reason::NONE {
+                    p.untouched = untouched;
+                }
+            });
+            active.seq += 1;
+            active.remaining = active.remaining.saturating_sub(1);
+            let complete = active.remaining == 0;
+            let device = device.clone();
+            self.readback_worker = Some(std::thread::spawn(move || {
+                let done = crate::note_fence_wait(
+                    device.handle(),
+                    unsafe { device.wait_for_fences(&[r.original.fence, r.composited.fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) },
+                    "shared capture readback",
+                )
+                .is_ok();
+                let ok = done
+                    && unsafe {
+                        invalidate(&device, &r.original);
+                        invalidate(&device, &r.composited);
+                        let len = (u64::from(width) * u64::from(height) * 4) as usize;
+                        let job = Job {
+                            seq,
+                            width,
+                            height,
+                            bgr_order,
+                            original: std::slice::from_raw_parts(r.original.ptr, len).to_vec(),
+                            composited: std::slice::from_raw_parts(r.composited.ptr, len).to_vec(),
+                        };
+                        write_job(&target, &job, matches!(target, Target::Series { .. }))
+                    };
+                report.update(|p| {
+                    if ok {
+                        p.written += 1;
+                    } else {
+                        p.failed += 1;
+                    }
+                    if !done {
+                        p.closed = Some(Close::Failed(reason::READBACK_FAILED));
+                    }
+                });
+                (r, done)
+            }));
+            if complete {
+                self.finish(Close::Complete);
+            }
+            self.stranded_semaphores.push(semaphore);
+            return PresentWait::Alongside(semaphore);
+        }
         let original_done = unsafe { wait_and_reset(device, &r.original) };
         let composited_done = submitted && unsafe { wait_and_reset(device, &r.composited) };
         let (original_fence, composited_fence) = (r.original.fence, r.composited.fence);
@@ -544,6 +646,20 @@ impl Series {
         consumed
     }
 
+    fn poll_readback(&mut self, wait: bool) {
+        if self.readback_worker.as_ref().is_none_or(|w| !wait && !w.is_finished()) {
+            return;
+        }
+        let (resources, done) = self.readback_worker.take().unwrap().join().expect("capture readback worker");
+        if done {
+            self.resources = Some(resources);
+        } else {
+            self.stranded_fences.extend([resources.original.fence, resources.composited.fence]);
+            self.stranded.push(resources);
+            self.finish(Close::Failed(reason::READBACK_FAILED));
+        }
+    }
+
     /// Ends the running capture on the present thread. Never waits for its files: the writers drain
     /// what is queued and the last of them publishes the final outcome.
     fn finish(&mut self, close: Close) {
@@ -566,6 +682,7 @@ impl Series {
     /// Waits (bounded, [`crate::FENCE_WAIT_TIMEOUT`]) for the stranded readbacks still reading a swapchain
     /// image: whether none is left in flight. The resources stay stranded until teardown either way.
     pub fn wait_stranded(&mut self, device: &ash::Device) -> bool {
+        self.poll_readback(true);
         if self.stranded_fences.is_empty() {
             return true;
         }
@@ -586,6 +703,10 @@ impl Series {
     /// readbacks (nothing else is after [`Self::after`] returns), and with `idle` not those either,
     /// nor any present waiting on a stranded semaphore.
     pub unsafe fn destroy(&mut self, device: &ash::Device, idle: bool) {
+        self.poll_readback(true);
+        if let Some(signal) = self.readback_signal.take() {
+            unsafe { device.destroy_semaphore(signal, None) };
+        }
         if self.active.is_some() {
             self.finish(Close::Failed(reason::GAME_ENDED));
         }
@@ -785,7 +906,17 @@ unsafe fn destroy_resources(resources: Option<Resources>, device: &ash::Device) 
 
 /// Records and submits "`image` (`PRESENT_SRC_KHR`) -> `r.buffer`, back to `PRESENT_SRC_KHR`",
 /// optionally waiting on `wait` at the transfer stage, signalling `r.fence`.
-unsafe fn submit_copy(device: &ash::Device, queue: vk::Queue, r: &Readback, image: vk::Image, width: u32, height: u32, wait: Option<vk::Semaphore>) -> bool {
+#[allow(clippy::too_many_arguments)]
+unsafe fn submit_copy(
+    device: &ash::Device,
+    queue: vk::Queue,
+    r: &Readback,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    wait: Option<vk::Semaphore>,
+    signal: Option<vk::Semaphore>,
+) -> bool {
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
     let to_src = vk::ImageMemoryBarrier::default()
         .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
@@ -845,7 +976,11 @@ unsafe fn submit_copy(device: &ash::Device, queue: vk::Queue, r: &Readback, imag
         }
         let stage = [vk::PipelineStageFlags::TRANSFER];
         let waits: Vec<vk::Semaphore> = wait.into_iter().collect();
-        let submit = vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stage[..waits.len()]).command_buffers(std::slice::from_ref(&r.cmd));
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&waits)
+            .wait_dst_stage_mask(&stage[..waits.len()])
+            .command_buffers(std::slice::from_ref(&r.cmd))
+            .signal_semaphores(signal.as_slice());
         crate::shared_queue::submit(device, queue, &[submit], r.fence).is_ok()
     }
 }

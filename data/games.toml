@@ -237,3 +237,16 @@ notes = ["It hands DLSS an already brightened frame; Neural Forge measures the b
 verified = "3.14.0 test build"
 verified_on = "2026-11-10"
 verified_by = "user report (#51)"
+
+[[game]]
+name = "Serious Sam Fusion 2017"
+steam_appid = 564310
+exe = ["Sam2017", "Sam2017_Unrestricted"]
+engine = "Serious Engine"
+api = "Vulkan"
+dlss = "None"
+placement = "finished-frame"
+hdr = "unknown"
+notes = ["Native Vulkan, 2560x1440, full network: RTX 5070 / NVIDIA 620.85.02 47-50 fps; RTX 5070 / tested patched NVK 54 fps; Radeon AI PRO R9700 / RADV Mesa 26.2.4 65 fps. AMD: finished frame only, no history. Stock NVK is not tested; see NVK-CAPABILITIES.md for missing support."]
+verified_on = "2026-12-29"
+verified_by = "maintainer, Rust release candidate"

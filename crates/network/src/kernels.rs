@@ -59,7 +59,8 @@ fn seal(folder: &Path) -> Result<(), String> {
     neural_forge_model::write_atomic(&folder.join("manifest.json"), &bytes, 0o600).map_err(|e| e.to_string())
 }
 /// Setup only. Reuse the reference compiler version, flags, source catalogue,
-/// content receipts and complete-generation publication; never compile in play.
+/// content receipts and complete-generation publication. Setup and first-start
+/// background preparation share this operation; no frame compiles a kernel.
 /// The caller supplies Neural Forge-owned output/scratch and an explicit compiler.
 pub fn prepare(root: &Path, scratch: &Path, compiler: &Path, progress: impl Fn(usize, usize)) -> Result<PathBuf, String> {
     let output = directory(root);

@@ -45,3 +45,7 @@ terms; the combined application is AGPL-3.0-or-later (GPLv3 section 13).
 NVX shared-memory/workgroup route selection and split-512 PTX weight layouts
 follow PengVIn nrjoin round 5 (29 December 2026), preserving the numerical
 OpenDLSS-NR MIT notices above. No new third-party dependency was introduced.
+
+The same credited NVX setup operation is reused by first-start background
+preparation. AMD Setup-time pipeline warming reuses the credited Rust Runtime
+and its Vulkan cache. These application lifecycle/capture adapters remain AGPL.

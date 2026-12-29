@@ -25,7 +25,7 @@ NVIDIA's own runtime. Read [Legal](#legal) before you use it.
   mode and, where the desktop has one (GNOME, KDE Plasma, COSMIC), its accent colour.
 - An NVIDIA RTX 40-series or newer GPU with a Vulkan driver that offers `VK_NV_cuda_kernel_launch`,
   `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8` (tested with
-  615.71.09, 615.78.08 and 620.70.06), or AMD RDNA 4 with RADV for the finished-frame
+  620.85.02), or AMD RDNA 4 with RADV for the finished-frame
   path. Blackwell also supports NVK when the driver offers `VK_NVX_binary_import`;
   stock NVK does not advertise it by default. See the [driver and validation notes](.tracker/NFRUST-REPORT.md).
   Other devices remain inactive.
@@ -34,6 +34,13 @@ NVIDIA's own runtime. Read [Legal](#legal) before you use it.
   see the layer: use your distribution's package.
 - Your own `nvngx_dlssnr.dll` (from a game that ships it, or NVIDIA's SDK), once. It is not shipped
   here.
+
+Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
+2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;
+RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
+RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
+stock NVK is untested and lacks the support listed in
+[the NVK capability inventory](.tracker/NVK-CAPABILITIES.md).
 
 ## Install
 

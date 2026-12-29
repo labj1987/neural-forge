@@ -247,7 +247,7 @@ integration (`crates/supervisor/src/nvk.rs`) adapt PengVIn commit
 retained as `crates/network/LICENSE-GPL` and `NOTICE-PENGVIN` and included in
 the generated application licence listing. The source-keyed kernel receipts
 reuse the same reference's MIT native/kernels.rs. Normal builds embed PTX and
-SPIR-V, while explicit setup on a binary-import device compiles cubins into
+SPIR-V, while Setup or the first-start background worker on a binary-import device compiles cubins into
 Neural Forge's data directory with the pinned compiler. No downloaded compiler
 or NVIDIA DLL is shipped by the application. Driver/card proof remains separate
 from source integration; see `.tracker/NFRUST-REPORT.md`.

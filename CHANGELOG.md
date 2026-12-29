@@ -2,8 +2,9 @@
 
 Development work (not released): the network now runs in Rust. The C++
 backend and its build toolchain are removed. Frozen C++ comparisons cover both
-networks on NVIDIA's driver and the tested patched NVK driver. NVK uses kernels
-prepared in Setup and reports missing driver support plainly. RDNA 4 with RADV
+networks on NVIDIA's driver and the tested patched NVK driver. NVK prepares missing
+kernels in the background on first start and reports preparation or failures in
+Status and diagnosis. RDNA 4 with RADV
 runs on the finished frame without history; full-resolution frames stay on the
 GPU. Reduced resolution, frame hold and pipelined mode are slower on AMD.
 Status reports GPU and CPU time separately and shows initial network preparation
@@ -12,6 +13,15 @@ explain skipped copies. Games that present on the only queue available to the
 network now receive edited frames on NVK and AMD too.
 The model starts on shared queues without waiting for GPU completion in the game's
 present call; a frame passes through untouched while its network slot is busy.
+Shared-queue captures and series read back in the background after the GPU finishes.
+Setup warms the AMD pipeline cache for the local RDNA 4/RADV card.
+
+Serious Sam Fusion 2017 is tested in a real level with native Vulkan at
+2560×1440 and the full network: RTX 5070 on NVIDIA 620.85.02 at 47–50 fps;
+RTX 5070 on the tested patched NVK driver at 54 fps; Radeon AI PRO R9700 on
+RADV, Mesa 26.2.4, at 65 fps (finished frame only, no history). A distribution's
+stock NVK is untested and lacks the support listed in
+[the NVK capability inventory](.tracker/NVK-CAPABILITIES.md).
 
 One heading per released version, newest first. Versions 0.1.55 to 0.1.63 were
 previously filed under "Unreleased" phase headings and are grouped by the release that
