@@ -115,8 +115,8 @@ All documentation is indexed in [docs/README.md](docs/README.md); start with doc
   Each attempt starts from the latest branch head and runs the full check.yml; every passing bump
   fast-forwards that branch, so a failed pin never blocks the others (pins only: no version bump, no release).
   A Rust toolchain bump stopped only by Clippy first tries `cargo clippy --fix` and
-  `cargo fmt`, then repeats the full check. Unfixed failures go in the run summary and fail the run;
-  next week's run retries them. The job never reads, opens, reopens, comments on or edits an issue.
+  `cargo fmt`, then repeats the full check. Unfixed failures are a warning in the run summary, never a failed run
+  (that sends a mail); next week's run retries them. The job never reads, opens, reopens, comments on or edits an issue.
   Always delete the temporary `pin-bump` branch, on success or failure. Add every new pin to the
   sequential workflow calls, rewrite rules and self-test. main requires "check / build" on the
   candidate commit: record the passed check.yml result there (Checks API, linked to the run),

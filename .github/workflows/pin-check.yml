@@ -1,7 +1,7 @@
 name: Pin check
 
 # Each pin starts from the latest branch head and gets the full check independently.
-# Failures appear only in the run summary, fail the run, and are retried next week.
+# A pin that could not be updated is a warning in the run summary and is retried next week; the run does not fail.
 # No issue is read or changed. Every attempt removes pin-bump, including a failed check.
 on:
   schedule:

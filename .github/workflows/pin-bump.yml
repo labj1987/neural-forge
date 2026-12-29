@@ -15,14 +15,18 @@ defaults:
     shell: bash
 
 jobs:
+  # A pin that cannot be bumped yet is a warning on the run, not a failed run: a failed scheduled run sends a mail.
+  # needs.*.result is "success" for a job with continue-on-error, so each job reports through an output instead.
   bump:
     runs-on: ubuntu-24.04
+    continue-on-error: true
     timeout-minutes: 15
     permissions:
       contents: write
     outputs:
       sha: ${{ steps.bump.outputs.sha }}
       summary: ${{ steps.bump.outputs.summary }}
+      done: ${{ steps.bump.outputs.done }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +49,7 @@ jobs:
           cat bump.txt bump.err
           if [ "$status" = 3 ]; then
             cat bump.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "done=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$status" != 0 ]; then
@@ -59,6 +64,7 @@ jobs:
           {
             echo "sha=$(git rev-parse HEAD)"
             echo "summary=$summary"
+            echo "done=true"
           } >> "$GITHUB_OUTPUT"
 
   check:
@@ -77,6 +83,7 @@ jobs:
       always() && !cancelled() && inputs.pin == 'Rust toolchain' &&
       needs.check.outputs.clippy_failure == 'true'
     runs-on: ubuntu-24.04
+    continue-on-error: true
     timeout-minutes: 30
     permissions:
       contents: write
@@ -122,6 +129,9 @@ jobs:
 
   land:
     needs: [bump, check, repair, recheck]
+    continue-on-error: true
+    outputs:
+      landed: ${{ steps.land.outputs.landed }}
     if: >-
       always() && !cancelled() &&
       (needs.check.outputs.passed == 'true' || needs.recheck.outputs.passed == 'true')
@@ -137,6 +147,7 @@ jobs:
       # Reusable checks are attached to the calling run's commit. Record their
       # actual passing result on this candidate for main's required check.
       - name: Record the check and fast-forward
+        id: land
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.repair.outputs.sha || needs.bump.outputs.sha }}
@@ -149,7 +160,10 @@ jobs:
             -f 'output[title]=check.yml passed on this commit' \
             -f "output[summary]=Full check passed before landing this pin: $RUN_URL" >/dev/null
           for wait in 5 10 20 40 0; do
-            git push origin "$SHA:refs/heads/$TARGET_BRANCH" && exit 0
+            if git push origin "$SHA:refs/heads/$TARGET_BRANCH"; then
+              echo "landed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             [ "$wait" -gt 0 ] || exit 1
             sleep "$wait"
           done
@@ -178,24 +192,24 @@ jobs:
         if: always()
         env:
           PIN: ${{ inputs.pin }}
-          BUMP: ${{ needs.bump.result }}
+          BUMP: ${{ needs.bump.outputs.done || 'failed' }}
           SHA: ${{ needs.bump.outputs.sha }}
           SUMMARY: ${{ needs.bump.outputs.summary }}
           CHECK: ${{ needs.check.outputs.passed || needs.check.result }}
-          REPAIR: ${{ needs.repair.result }}
+          REPAIR: ${{ needs.repair.outputs.sha || 'none' }}
           RECHECK: ${{ needs.recheck.outputs.passed || needs.recheck.result }}
-          LAND: ${{ needs.land.result }}
+          LAND: ${{ needs.land.outputs.landed || 'no' }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           if [ "$CLEANUP" != success ]; then
             echo "$PIN: temporary branch cleanup failed; see the cleanup step." >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "$LAND" = success ]; then
+          if [ "$LAND" = true ]; then
             echo "$SUMMARY: checked and landed (Clippy repair: $REPAIR)." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$BUMP" = success ] && [ -z "$SHA" ]; then
+          elif [ "$BUMP" = true ] && [ -z "$SHA" ]; then
             echo "$PIN: current or held (see bump summary)." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "$PIN failed: bump=$BUMP, check=$CHECK, repair=$REPAIR, recheck=$RECHECK, land=$LAND. Retried next week; no issue changed." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+            echo "$PIN failed: bump=$BUMP, check=$CHECK, repair=$REPAIR, recheck=$RECHECK, land=$LAND. Retried next week." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=$PIN not updated::bump=$BUMP, check=$CHECK, repair=$REPAIR, recheck=$RECHECK, land=$LAND"
           fi
           test "$CLEANUP" = success

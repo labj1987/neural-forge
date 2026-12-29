@@ -37,7 +37,7 @@ The scheduled job attempts each pin separately from the latest branch head, runs
 `check.yml`, and fast-forwards every passing bump. A failed bump does not hold up the others.
 If a Rust toolchain bump stops only at Clippy, the job first applies
 `cargo clippy --fix`, formats, and repeats the full check. Remaining failures appear in the
-run summary and fail the run; they are tried again the next week. The job never reads or
+run summary as a warning (the run itself does not fail); they are tried again the next week. The job never reads or
 changes an issue and always removes its temporary `pin-bump` branch. Dispatching it on
 another branch follows the same rules and lands passing bumps on that branch.
 
