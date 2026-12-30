@@ -152,13 +152,62 @@ fn unix_now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32).max(1)
 }
 
-/// What a game's layer states on the channel when it opens it, once: `device_lost_at` describes this
-/// session (cleared, or set when the device was already lost before the channel opened), and a device
+/// What a game's layer states on the channel when it opens it: a new session (a new lease generation,
+/// [`SESSION_GENERATION`]) starts without the last one's status ([`forget_last_session`]), `device_lost_at`
+/// describes this session (set when the device was already lost before the channel opened), and a device
 /// that cannot run the network says so in `layer_reason`, which the Status tab shows (nothing else
 /// writes that line on such a device: the native backend's status comes only from holds).
 fn note_channel_open(hdr: &neural_forge_protocol::ShmHeader, lost: bool, cannot_run: Option<&str>) {
     CHANNEL.store(std::ptr::from_ref(hdr).cast_mut(), Ordering::Release);
-    state_session(hdr, lost, cannot_run);
+    let new_session = SESSION_GENERATION.load(Ordering::Acquire) != crate::ownership::generation();
+    state_session(hdr, new_session, lost, cannot_run);
+}
+
+/// Every status field a game's layer writes for its own session, back to what a fresh channel holds, and the
+/// name replaced with this process's: the header outlives the game, and much of this is only written again when
+/// something happens. The settings and the model server's numbers are not the session's and stay.
+fn forget_last_session(hdr: &neural_forge_protocol::ShmHeader) {
+    for field in [
+        &hdr.device_lost_at,
+        &hdr.layer_attached,
+        &hdr.layer_heartbeat,
+        &hdr.layer_frames_lo,
+        &hdr.layer_frames_hi,
+        &hdr.layer_width,
+        &hdr.layer_height,
+        &hdr.layer_format,
+        &hdr.frame_width,
+        &hdr.frame_height,
+        &hdr.layer_composition_up,
+        &hdr.layer_ms_bits,
+        &hdr.layer_capture_gpu_ms_bits,
+        &hdr.layer_compose_gpu_ms_bits,
+        &hdr.layer_measured_white_bits,
+        &hdr.preupscale_state,
+        &hdr.preupscale_width,
+        &hdr.preupscale_height,
+        &hdr.preupscale_hold_ms_bits,
+        &hdr.preupscale_misses,
+        &hdr.preupscale_network_gpu_ms_bits,
+        &hdr.native_running,
+        &hdr.hdr_detected,
+        &hdr.hdr_active,
+        &hdr.ngx_records,
+        &hdr.ngx_matched,
+        &hdr.cache_refresh_holds,
+        &hdr.cache_cached_holds,
+        &hdr.cache_rejected,
+        &hdr.cache_gpu_ms_bits,
+        &hdr.scene_cuts,
+        &hdr.settings_group,
+    ] {
+        field.store(0, Ordering::Relaxed);
+    }
+    hdr.set_layer_reason("");
+    hdr.set_preupscale_reason("");
+    hdr.set_hdr_verdict("");
+    hdr.set_second_gpu_present_line("");
+    hdr.set_game_name(crate::ownership::process_name());
 }
 
 /// The lease generation (`ownership::generation`) the channel's session was last started for: a
@@ -313,8 +362,13 @@ thread_local! {
     static TEST_FALLOCATE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn state_session(hdr: &neural_forge_protocol::ShmHeader, lost: bool, cannot_run: Option<&str>) {
-    hdr.device_lost_at.store(if lost { unix_now() } else { 0 }, Ordering::Relaxed);
+fn state_session(hdr: &neural_forge_protocol::ShmHeader, new_session: bool, lost: bool, cannot_run: Option<&str>) {
+    if new_session {
+        forget_last_session(hdr);
+    }
+    if lost {
+        stamp_device_lost(hdr);
+    }
     if let Some(line) = cannot_run {
         hdr.set_layer_reason(line);
     } else if hdr.layer_reason().starts_with(neural_forge_protocol::state_log::CANNOT_RUN_PREFIX) {
@@ -1681,9 +1735,9 @@ mod tests {
         let active = ShmClient::for_device(present, true);
         let h = neural_forge_protocol::ShmHeader::default();
         h.init_defaults();
-        state_session(&h, false, refused.cannot_run.as_deref());
+        state_session(&h, true, false, refused.cannot_run.as_deref());
         assert!(h.layer_reason().starts_with("device cannot run"));
-        state_session(&h, false, active.cannot_run.as_deref());
+        state_session(&h, false, false, active.cannot_run.as_deref());
         assert_eq!(h.layer_reason(), "");
         assert!(ShmClient::for_device(other, true).cannot_run.is_none(), "successful admission overrides a previous refusal on that GPU");
         crate::NATIVE_UNAVAILABLE.lock().unwrap().remove(&other);
@@ -1697,7 +1751,7 @@ mod tests {
         h.init_defaults();
         // A previous game's loss is cleared by the next game's open.
         h.device_lost_at.store(7, Ordering::Relaxed);
-        state_session(h, false, None);
+        state_session(h, true, false, None);
         assert_eq!(h.device_lost_at.load(Ordering::Relaxed), 0);
         assert_eq!(h.layer_reason(), "");
         // The latch fires after the open: stamped once, not moved by a second call.
@@ -1708,8 +1762,222 @@ mod tests {
         stamp_device_lost(h);
         assert_eq!(h.device_lost_at.load(Ordering::Relaxed), 5);
         // Lost before the open, on a device that cannot run the network.
-        state_session(h, true, Some("device cannot run the network: VK_EXT_shader_float8"));
+        state_session(h, true, true, Some("device cannot run the network: VK_EXT_shader_float8"));
         assert!(h.device_lost_at.load(Ordering::Relaxed) > 1_700_000_000);
         assert_eq!(h.layer_reason(), "device cannot run the network: VK_EXT_shader_float8");
+    }
+
+    /// Set in the child processes of the two tests below: a scratch channel, HOME and XDG directories of their own,
+    /// and a process of their own for the lease and the session generation `ShmClient::open` goes by.
+    const SESSION_CHILD: &str = "NEURAL_FORGE_TEST_SESSION_CHILD";
+
+    /// Runs `test` again in such a child. `true` in the child, which goes on with the test's body.
+    fn in_session_child(test: &str) -> bool {
+        if std::env::var_os(SESSION_CHILD).is_some() {
+            return true;
+        }
+        let shm = scratch_path();
+        let dir = std::path::Path::new(&shm).parent().unwrap().to_path_buf();
+        assert!(ensure_private_parent_dir(&shm));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([test, "--exact", "--nocapture", "--test-threads=1"]).env(SESSION_CHILD, "1").env("NEURAL_FORGE_SHM", &shm);
+        for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"] {
+            child.env(name, &dir);
+        }
+        for name in ["NEURAL_FORGE_TARGET_EXE", "SteamAppId", "STEAM_COMPAT_APP_ID"] {
+            child.env_remove(name);
+        }
+        let out = child.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+        false
+    }
+
+    /// Every status field a game's session owns, as the status readers see it, with what an idle session reads.
+    fn session_status(h: &ShmHeader) -> Vec<(&'static str, String, String)> {
+        let n = |v: &std::sync::atomic::AtomicU32| v.load(Ordering::Relaxed).to_string();
+        let mut fields: Vec<(&'static str, String, String)> = [
+            ("device_lost_at", &h.device_lost_at),
+            ("layer_attached", &h.layer_attached),
+            ("layer_heartbeat", &h.layer_heartbeat),
+            ("layer_frames_lo", &h.layer_frames_lo),
+            ("layer_frames_hi", &h.layer_frames_hi),
+            ("layer_width", &h.layer_width),
+            ("layer_height", &h.layer_height),
+            ("layer_format", &h.layer_format),
+            ("frame_width", &h.frame_width),
+            ("frame_height", &h.frame_height),
+            ("layer_composition_up", &h.layer_composition_up),
+            ("layer_ms", &h.layer_ms_bits),
+            ("layer_capture_gpu_ms", &h.layer_capture_gpu_ms_bits),
+            ("layer_compose_gpu_ms", &h.layer_compose_gpu_ms_bits),
+            ("layer_measured_white", &h.layer_measured_white_bits),
+            ("preupscale_state", &h.preupscale_state),
+            ("preupscale_width", &h.preupscale_width),
+            ("preupscale_height", &h.preupscale_height),
+            ("preupscale_hold_ms", &h.preupscale_hold_ms_bits),
+            ("preupscale_misses", &h.preupscale_misses),
+            ("preupscale_network_gpu_ms", &h.preupscale_network_gpu_ms_bits),
+            ("native_running", &h.native_running),
+            ("hdr_detected", &h.hdr_detected),
+            ("hdr_active", &h.hdr_active),
+            ("ngx_records", &h.ngx_records),
+            ("ngx_matched", &h.ngx_matched),
+            ("cache_refresh_holds", &h.cache_refresh_holds),
+            ("cache_cached_holds", &h.cache_cached_holds),
+            ("cache_rejected", &h.cache_rejected),
+            ("cache_gpu_ms", &h.cache_gpu_ms_bits),
+            ("scene_cuts", &h.scene_cuts),
+            ("settings_group", &h.settings_group),
+        ]
+        .into_iter()
+        .map(|(name, v)| (name, n(v), "0".to_string()))
+        .collect();
+        fields.extend([
+            ("layer_reason", h.layer_reason(), String::new()),
+            ("preupscale_reason", h.preupscale_reason(), String::new()),
+            ("hdr_verdict", h.hdr_verdict(), String::new()),
+            ("second_gpu_present_line", h.second_gpu_present_line(), String::new()),
+            ("game_name", h.game_name(), crate::ownership::process_name().to_string()),
+        ]);
+        fields
+    }
+
+    /// Leaves on the channel what a session of `title` leaves behind: every session status field, a capture under way,
+    /// a saved setting and the model server's numbers.
+    fn leave_session(h: &ShmHeader, title: &str) {
+        for v in [
+            &h.layer_attached,
+            &h.layer_heartbeat,
+            &h.layer_frames_lo,
+            &h.layer_frames_hi,
+            &h.layer_width,
+            &h.layer_height,
+            &h.layer_format,
+            &h.frame_width,
+            &h.frame_height,
+            &h.layer_composition_up,
+            &h.layer_ms_bits,
+            &h.layer_capture_gpu_ms_bits,
+            &h.layer_compose_gpu_ms_bits,
+            &h.layer_measured_white_bits,
+            &h.preupscale_state,
+            &h.preupscale_width,
+            &h.preupscale_height,
+            &h.preupscale_hold_ms_bits,
+            &h.preupscale_misses,
+            &h.preupscale_network_gpu_ms_bits,
+            &h.native_running,
+            &h.hdr_detected,
+            &h.hdr_active,
+            &h.ngx_records,
+            &h.ngx_matched,
+            &h.cache_refresh_holds,
+            &h.cache_cached_holds,
+            &h.cache_rejected,
+            &h.cache_gpu_ms_bits,
+            &h.scene_cuts,
+            &h.settings_group,
+        ] {
+            v.store(3, Ordering::Relaxed);
+        }
+        h.device_lost_at.store(7, Ordering::Relaxed);
+        h.set_layer_reason("the last game's network timed out");
+        h.set_preupscale_reason("the last game's render size changed");
+        h.set_hdr_verdict("the last game outputs HDR10");
+        h.set_second_gpu_present_line("the last game's second GPU");
+        h.set_game_name(title);
+
+        h.intensity_bits.store(0.25f32.to_bits(), Ordering::Relaxed);
+        h.tuning_seq.store(1, Ordering::Relaxed);
+        h.server_state.store(neural_forge_protocol::enums::server_state::RUNNING, Ordering::Relaxed);
+        h.model_up.store(1, Ordering::Relaxed);
+        for v in server_numbers(h) {
+            v.store(11, Ordering::Relaxed);
+        }
+        use neural_forge_protocol::capture;
+        capture::publish(h, &capture::Outcome { id: 4243, state: capture::state::RUNNING, total: 3, ..Default::default() });
+    }
+
+    /// What the model server wrote, which a game's new session leaves alone.
+    fn server_numbers(h: &ShmHeader) -> [&std::sync::atomic::AtomicU32; 9] {
+        [
+            &h.server_frames_lo,
+            &h.server_eval_ms_bits,
+            &h.server_gpu_ms_bits,
+            &h.server_cpu_ms_bits,
+            &h.server_busy_us,
+            &h.seq_eval,
+            &h.seq_resp,
+            &h.answered_w,
+            &h.answered_h,
+        ]
+    }
+
+    /// A game opening the channel another session left: none of that session's status is read as this game's,
+    /// whether it was another game or this one run again.
+    fn new_session_over(title: &str) {
+        use neural_forge_protocol::{capture, enums::server_state};
+        let mut before = ShmClient::default();
+        assert!(before.open_at(&neural_forge_protocol::env::var("NEURAL_FORGE_SHM").unwrap()));
+        leave_session(before.header().unwrap(), title);
+
+        let mut client = ShmClient::default();
+        assert!(client.open());
+        let h = client.header().unwrap();
+        assert_ne!(crate::ownership::generation(), 0);
+        let stale: Vec<String> = session_status(h).into_iter().filter(|(_, got, idle)| got != idle).map(|(name, got, _)| format!("{name}={got:?}")).collect();
+        assert!(stale.is_empty(), "left from the last session: {stale:#?}");
+        assert_eq!(capture::result(h).unwrap().state, capture::state::FAILED, "the capture session is reset");
+        assert_eq!(h.server_state.load(Ordering::Relaxed), server_state::STOPPED);
+        assert_eq!(h.model_up.load(Ordering::Relaxed), 0);
+        assert_eq!(f32::from_bits(h.intensity_bits.load(Ordering::Relaxed)), 0.25, "settings stay");
+        assert!(server_numbers(h).iter().all(|v| v.load(Ordering::Relaxed) == 11), "the model server's numbers stay");
+    }
+
+    #[test]
+    fn another_games_session_status_does_not_survive_into_this_one() {
+        if in_session_child("shm::tests::another_games_session_status_does_not_survive_into_this_one") {
+            new_session_over("TheLastGame.exe");
+        }
+    }
+
+    #[test]
+    fn the_same_games_last_run_does_not_survive_into_this_one() {
+        if in_session_child("shm::tests::the_same_games_last_run_does_not_survive_into_this_one") {
+            new_session_over(crate::ownership::process_name());
+        }
+    }
+
+    /// A second device of the running game opens the channel: the same session, its status kept.
+    #[test]
+    fn a_second_open_in_the_same_session_keeps_its_status() {
+        if !in_session_child("shm::tests::a_second_open_in_the_same_session_keeps_its_status") {
+            return;
+        }
+        use neural_forge_protocol::{capture, enums::server_state};
+        let mut first = ShmClient::default();
+        assert!(first.open());
+        let h = first.header().unwrap();
+        let generation = crate::ownership::generation();
+        leave_session(h, crate::ownership::process_name());
+        let left = session_status(h);
+
+        let mut second = ShmClient::default();
+        assert!(second.open());
+        assert_eq!(crate::ownership::generation(), generation);
+        let changed: Vec<String> = session_status(h)
+            .into_iter()
+            .zip(left)
+            .filter(|(now, was)| now.1 != was.1)
+            .map(|(now, was)| format!("{}: {:?} -> {:?}", now.0, was.1, now.1))
+            .collect();
+        assert!(changed.is_empty(), "{changed:#?}");
+        assert_eq!(capture::result(h).unwrap().state, capture::state::RUNNING, "the capture is not reset again");
+        assert_eq!(h.server_state.load(Ordering::Relaxed), server_state::RUNNING);
+        assert_eq!(h.model_up.load(Ordering::Relaxed), 1);
+        assert_eq!(f32::from_bits(h.intensity_bits.load(Ordering::Relaxed)), 0.25);
+        assert!(server_numbers(h).iter().all(|v| v.load(Ordering::Relaxed) == 11));
     }
 }
