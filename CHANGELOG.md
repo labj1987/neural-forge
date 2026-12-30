@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A game no longer starts with what the last one left in the Status tab, `doctor` and `shmctl status`, such as its status messages, its name, its HDR line or its frame counts.
+- Update the D-Bus libraries `zbus` and `zvariant` for two security notices (RUSTSEC-2026-0740 and RUSTSEC-2026-0741): one message could cut the app off from D-Bus or use up its memory.
 - Weekly pin maintenance tests and lands each dependency bump independently, retries new toolchain Clippy suggestions automatically, and reports failures in the run summary without changing issues.
 - Update the pinned Rust toolchain to 1.101.0. Hold ptxas and the AMD shader compiler until card proof is renewed.
 - The brightness lift recognises a game exposure of 0 on every driver. Mesa 26.3 dropped the sign that marked it, and the lifted value was taken for the game's own.
