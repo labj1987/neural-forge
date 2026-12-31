@@ -1,5 +1,9 @@
 # Neural Forge changelog
 
+## 5.0.2 — 2026-12-31
+
+- The Status tab keeps the current game's readings when two parts of the layer open the same session. It also keeps device loss visible if it happens during startup.
+
 ## 5.0.1 — 2026-12-30
 
 - A game no longer starts with what the last one left in the Status tab, `doctor` and `shmctl status`, such as its status messages, its name, its HDR line or its frame counts.

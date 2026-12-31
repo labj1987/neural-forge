@@ -222,7 +222,7 @@ pub(crate) fn note_secondary_device(device: vk::Device, on: bool) {
 /// Whether a device of this process is lost now (the channel's session record, `device_lost_at`). A
 /// game that recovered by destroying the lost device and creating another is no longer reported.
 pub(crate) fn any_device_lost() -> bool {
-    ANY_DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+    ANY_DEVICE_LOST.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// A destroyed device's handle may be reused by the next one: it starts unlatched. With the last
@@ -261,7 +261,8 @@ pub(crate) fn note_vk<T>(device: vk::Device, result: ash::prelude::VkResult<T>) 
             }
             first
         };
-        let first_of_process = !ANY_DEVICE_LOST.swap(true, std::sync::atomic::Ordering::Relaxed);
+        // Paired with the channel publication and latch recheck in shm::note_channel_open.
+        let first_of_process = !ANY_DEVICE_LOST.swap(true, std::sync::atomic::Ordering::SeqCst);
         if first_of_device {
             crate::log!("[layer] VK_ERROR_DEVICE_LOST on device {:#x}; the layer is inert on it from here on", vk::Handle::as_raw(device));
             crate::logging::flush();

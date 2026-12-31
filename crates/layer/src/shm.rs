@@ -152,15 +152,32 @@ fn unix_now() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32).max(1)
 }
 
-/// What a game's layer states on the channel when it opens it: a new session (a new lease generation,
-/// [`SESSION_GENERATION`]) starts without the last one's status ([`forget_last_session`]), `device_lost_at`
-/// describes this session (set when the device was already lost before the channel opened), and a device
-/// that cannot run the network says so in `layer_reason`, which the Status tab shows (nothing else
-/// writes that line on such a device: the native backend's status comes only from holds).
-fn note_channel_open(hdr: &neural_forge_protocol::ShmHeader, lost: bool, cannot_run: Option<&str>) {
-    CHANNEL.store(std::ptr::from_ref(hdr).cast_mut(), Ordering::Release);
-    let new_session = SESSION_GENERATION.load(Ordering::Acquire) != crate::ownership::generation();
-    state_session(hdr, new_session, lost, cannot_run);
+/// A new lease needs fresh status, saved settings and capture state before any of its clients
+/// can publish. The present and hold clients have separate locks, so serialize only the first
+/// open of a generation and publish completion after the reset.
+fn note_channel_open(hdr: &'static neural_forge_protocol::ShmHeader, cannot_run: Option<&str>) {
+    if SESSION_GENERATION.load(Ordering::Acquire) != crate::ownership::generation() {
+        #[cfg(test)]
+        TEST_SESSION_OPEN.with(|hook| {
+            if let Some(run) = hook.take() {
+                run();
+            }
+        });
+        let _init = SESSION_INIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = crate::ownership::generation();
+        if SESSION_GENERATION.load(Ordering::Acquire) != generation {
+            forget_last_session(hdr);
+            apply_game_settings(hdr);
+            if !own_session_continues(hdr) {
+                neural_forge_protocol::capture::reset_session(hdr);
+            }
+            SESSION_GENERATION.store(generation, Ordering::Release);
+        }
+    }
+    // Together with note_device_lost, publish the channel before rechecking the latch. A loss
+    // during the reset is recovered here, and one after this check sees the published channel.
+    CHANNEL.store(std::ptr::from_ref(hdr).cast_mut(), Ordering::SeqCst);
+    state_session(hdr, crate::any_device_lost(), cannot_run);
 }
 
 /// Every status field a game's layer writes for its own session, back to what a fresh channel holds, and the
@@ -215,15 +232,7 @@ fn forget_last_session(hdr: &neural_forge_protocol::ShmHeader) {
 /// capture the first one is running), regaining the lease after another process held it is.
 static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn start_session(hdr: &'static neural_forge_protocol::ShmHeader) {
-    let generation = crate::ownership::generation();
-    if SESSION_GENERATION.swap(generation, Ordering::AcqRel) != generation {
-        apply_game_settings(hdr);
-        if !own_session_continues(hdr) {
-            neural_forge_protocol::capture::reset_session(hdr);
-        }
-    }
-}
+static SESSION_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The settings this game runs with, put on the channel as its session starts (`persist::apply_for_game`):
 /// its own (`games.ini`, and those Neural Forge ships for it) over the settings for all games, which a game
@@ -356,16 +365,15 @@ fn fallocate(fd: &OwnedFd, offset: libc::off_t, len: libc::off_t) -> i32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_SESSION_OPEN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+
     /// Makes [`fallocate`] fail with this error on this thread (a full tmpfs: `ENOSPC`).
     static TEST_FALLOCATE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     /// How many times [`fallocate`] was called on this thread.
     static TEST_FALLOCATE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn state_session(hdr: &neural_forge_protocol::ShmHeader, new_session: bool, lost: bool, cannot_run: Option<&str>) {
-    if new_session {
-        forget_last_session(hdr);
-    }
+fn state_session(hdr: &neural_forge_protocol::ShmHeader, lost: bool, cannot_run: Option<&str>) {
     if lost {
         stamp_device_lost(hdr);
     }
@@ -378,7 +386,7 @@ fn state_session(hdr: &neural_forge_protocol::ShmHeader, new_session: bool, lost
 
 /// Stamps `device_lost_at` on the channel, if this process has it open. Called once, by the latch.
 pub(crate) fn note_device_lost() {
-    let hdr = CHANNEL.load(Ordering::Acquire);
+    let hdr = CHANNEL.load(Ordering::SeqCst);
     if !hdr.is_null() && crate::ownership::held() {
         // SAFETY: set from a mapping that stays mapped for the life of the process (`ShmClient::open`).
         stamp_device_lost(unsafe { &*hdr });
@@ -1023,8 +1031,7 @@ impl ShmClient {
             // Leased again after another process held the channel: a new session on it.
             if let Some(hdr) = self.header() {
                 if SESSION_GENERATION.load(Ordering::Acquire) != crate::ownership::generation() {
-                    note_channel_open(hdr, crate::any_device_lost(), self.cannot_run.as_deref());
-                    start_session(hdr);
+                    note_channel_open(hdr, self.cannot_run.as_deref());
                 }
             }
             return true;
@@ -1057,10 +1064,9 @@ impl ShmClient {
         // go on it as the session starts, since no other process (the GUI may not be running) does it before
         // the game's first frame.
         if let Some(hdr) = self.header() {
-            // Where the network runs is read at record time, outside the hold's state.
+            note_channel_open(hdr, self.cannot_run.as_deref());
+            // Recording reads placement outside the hold's state. Publish it after applying the game's settings.
             crate::preupscale::placement::watch(hdr);
-            note_channel_open(hdr, crate::any_device_lost(), self.cannot_run.as_deref());
-            start_session(hdr);
         }
         true
     }
@@ -1735,9 +1741,9 @@ mod tests {
         let active = ShmClient::for_device(present, true);
         let h = neural_forge_protocol::ShmHeader::default();
         h.init_defaults();
-        state_session(&h, true, false, refused.cannot_run.as_deref());
+        state_session(&h, false, refused.cannot_run.as_deref());
         assert!(h.layer_reason().starts_with("device cannot run"));
-        state_session(&h, false, false, active.cannot_run.as_deref());
+        state_session(&h, false, active.cannot_run.as_deref());
         assert_eq!(h.layer_reason(), "");
         assert!(ShmClient::for_device(other, true).cannot_run.is_none(), "successful admission overrides a previous refusal on that GPU");
         crate::NATIVE_UNAVAILABLE.lock().unwrap().remove(&other);
@@ -1751,7 +1757,8 @@ mod tests {
         h.init_defaults();
         // A previous game's loss is cleared by the next game's open.
         h.device_lost_at.store(7, Ordering::Relaxed);
-        state_session(h, true, false, None);
+        forget_last_session(h);
+        state_session(h, false, None);
         assert_eq!(h.device_lost_at.load(Ordering::Relaxed), 0);
         assert_eq!(h.layer_reason(), "");
         // The latch fires after the open: stamped once, not moved by a second call.
@@ -1762,7 +1769,8 @@ mod tests {
         stamp_device_lost(h);
         assert_eq!(h.device_lost_at.load(Ordering::Relaxed), 5);
         // Lost before the open, on a device that cannot run the network.
-        state_session(h, true, true, Some("device cannot run the network: VK_EXT_shader_float8"));
+        forget_last_session(h);
+        state_session(h, true, Some("device cannot run the network: VK_EXT_shader_float8"));
         assert!(h.device_lost_at.load(Ordering::Relaxed) > 1_700_000_000);
         assert_eq!(h.layer_reason(), "device cannot run the network: VK_EXT_shader_float8");
     }
@@ -1948,6 +1956,47 @@ mod tests {
         if in_session_child("shm::tests::the_same_games_last_run_does_not_survive_into_this_one") {
             new_session_over(crate::ownership::process_name());
         }
+    }
+
+    /// Pause one client after it sees a new generation. Let the other finish and publish before
+    /// the first resumes, without depending on thread scheduling.
+    #[test]
+    fn overlapping_opens_keep_the_live_session_status() {
+        if !in_session_child("shm::tests::overlapping_opens_keep_the_live_session_status") {
+            return;
+        }
+        TEST_SESSION_OPEN.with(|hook| {
+            hook.set(Some(|| {
+                let mut first = ShmClient::default();
+                assert!(first.open());
+                let h = header_of(&first);
+                h.layer_heartbeat.store(44, Ordering::Relaxed);
+                stamp_device_lost(h);
+            }));
+        });
+        let mut second = ShmClient::default();
+        assert!(second.open());
+        let h = header_of(&second);
+        assert_eq!(h.layer_heartbeat.load(Ordering::Relaxed), 44);
+        assert_ne!(h.device_lost_at.load(Ordering::Relaxed), 0);
+    }
+
+    /// A device loss during the first open belongs to the new session, even if the channel is
+    /// being reset when the device-loss latch fires.
+    #[test]
+    fn a_device_loss_during_open_survives_the_reset() {
+        if !in_session_child("shm::tests::a_device_loss_during_open_survives_the_reset") {
+            return;
+        }
+        TEST_SESSION_OPEN.with(|hook| {
+            hook.set(Some(|| {
+                use ash::vk::Handle;
+                let _ = crate::note_vk::<()>(ash::vk::Device::from_raw(42), Err(ash::vk::Result::ERROR_DEVICE_LOST));
+            }));
+        });
+        let mut client = ShmClient::default();
+        assert!(client.open());
+        assert_ne!(header_of(&client).device_lost_at.load(Ordering::Relaxed), 0);
     }
 
     /// A second device of the running game opens the channel: the same session, its status kept.
