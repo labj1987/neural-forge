@@ -47,6 +47,8 @@ disagree, the more recent measurement wins.
 
 ## Decisions and history
 
+- [BRIDGE_MEASUREMENTS.md](BRIDGE_MEASUREMENTS.md): same-card transfer-queue/upload-overlap experiment, method, results and validation limits.
+
 - [DLSSNR_EXPERIMENTS.md](DLSSNR_EXPERIMENTS.md): API-based preset comparison tooling and the
   validation gates for real depth and game motion-vector inputs.
 

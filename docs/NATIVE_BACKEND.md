@@ -64,3 +64,18 @@ Driver requirements and validation scope are in [NVK_DRIVER.md](NVK_DRIVER.md) a
 
 The [historical C++ engineering record](history/native-backend-cpp.md) preserves
 prior design decisions and measurements; it does not describe the current build.
+
+## Second GPU and viewer
+
+The second-GPU path uses the same Rust native facade. Its placement trial keeps a
+separate verdict for the hold before DLSS, the hold after DLSS and the finished
+frame, and repeats only when the stage or pixel count leaves the measured size
+band. Dynamic resolution within the band reuses the verdict. At most four trials
+run per process; an aborted trial records no verdict. Only frames answered by the
+model count toward a timing window, including carried and pipelined answers.
+
+The [finished-frame viewer](FINISHED_FRAME_CONSUMER_DESIGN.md) exports the
+presenter's images instead of presenting to a window. Its explicit device choice
+is not taken away by the placement trial. It uses the NVIDIA offload route with
+spare queues; it does not export images from the shared-queue or AMD card-resident
+routes. See the [user guide](USER_GUIDE.md#trying-the-sink) for the probe consumer.

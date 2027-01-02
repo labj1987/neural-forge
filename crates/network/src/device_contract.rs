@@ -571,6 +571,36 @@ mod tests {
         assert_eq!(names.len(), unique.len(), "extension list has duplicates");
     }
 
+    /// The sink's feature chain must survive the production Rust copier, even on a
+    /// machine without NVIDIA's launch extensions (the native card rig is gated).
+    #[test]
+    fn the_sink_timeline_and_present_id_chain_is_copied_without_an_aggregate() {
+        let mut present = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        timeline.p_next = ptr::from_mut(&mut present).cast();
+        let original_timeline = ptr::from_ref(&timeline).cast::<c_void>();
+        let input = vk::DeviceCreateInfo::default().push_next(&mut timeline);
+        let out = unsafe { DeviceExtension::copy(&input, &extensions()) }.unwrap();
+        unsafe {
+            let copy = find(out.info.p_next, vk::PhysicalDeviceTimelineSemaphoreFeatures::STRUCTURE_TYPE);
+            let next = find(out.info.p_next, vk::PhysicalDevicePresentIdFeaturesKHR::STRUCTURE_TYPE);
+            assert!(!copy.is_null() && !next.is_null());
+            assert_ne!(copy.cast_const().cast::<c_void>(), original_timeline);
+            assert_ne!(next.cast_const().cast::<c_void>(), ptr::from_ref(&present).cast());
+            assert_eq!((*copy).p_next, next);
+            assert_eq!((*copy.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures>()).timeline_semaphore, vk::TRUE);
+            assert_eq!((*next.cast::<vk::PhysicalDevicePresentIdFeaturesKHR>()).present_id, vk::TRUE);
+            assert!(find(out.info.p_next, vk::PhysicalDeviceVulkan12Features::STRUCTURE_TYPE).is_null());
+            assert!(enabled(
+                &out.info,
+                vk::PhysicalDeviceBufferDeviceAddressFeatures::STRUCTURE_TYPE,
+                offset_of!(vk::PhysicalDeviceBufferDeviceAddressFeatures, buffer_device_address)
+            ));
+        }
+        assert_eq!(timeline.p_next, ptr::from_mut(&mut present).cast());
+        assert_eq!(timeline.timeline_semaphore, vk::TRUE);
+    }
+
     #[test]
     fn promoted_features_are_set_in_copies_of_the_aggregates() {
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default().multiview(true);

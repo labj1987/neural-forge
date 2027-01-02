@@ -790,7 +790,7 @@ impl Gpu {
         unsafe {
             step(0)?;
             g.gpu.queue = device.get_device_queue(setup.family, setup.post_index);
-            g.gpu.shared = setup.shared;
+            g.gpu.shared = setup.post_queue_lock();
             crate::loader_data::initialize_queue(device.handle(), g.gpu.queue).ok()?;
             let binding = |n: u32| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -2989,6 +2989,30 @@ pub(super) unsafe fn card_process(
 mod tests {
     use super::*;
 
+    /// Virtual acquires and the post server use the same VkQueue. Private queues need the existing queue lock too;
+    /// application-sharing mode must remain false (it also selects scheduling, timeout and shader behaviour).
+    #[test]
+    fn virtual_acquires_and_post_frames_share_one_queue_lock() {
+        let Some((entry, instance, physical, device, queue, family)) = crate::composition::gpu::test_device() else { return };
+        let mut setup = Setup::for_test(&entry, &instance, physical, family);
+        setup.post_index = 0;
+        setup.index = 0;
+        let signal = crate::gpu2_present::Signal { queue, lock: setup.share_post_queue() };
+        assert!(std::ptr::eq(signal.lock, setup.share_post_queue()), "asking twice reuses the same lock");
+        assert!(setup.shared.is_none(), "a private queue keeps its private-queue scheduling and shader");
+        let mut gpu = unsafe { Gpu::new(&device, setup) }.unwrap();
+        assert_eq!(gpu.queue, signal.queue);
+        assert!(std::ptr::eq(gpu.shared.expect("the post worker takes the acquire queue's lock"), signal.lock));
+        assert!(std::ptr::eq(setup.load_queue_lock().unwrap(), signal.lock), "a loader using that same queue takes the lock too");
+        setup.index = 1;
+        assert!(setup.load_queue_lock().is_none(), "a separate loader queue does not take the post lock");
+        unsafe {
+            gpu.destroy(&device);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
     #[test]
     #[ignore = "offscreen RTX 5070, exclusive gpu.lock and explicit previous preprocess SPIR-V required"]
     fn spare_preprocess_cost_in_alternating_pairs() {
@@ -3123,6 +3147,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -3167,6 +3192,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -3372,6 +3398,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -3474,6 +3501,7 @@ mod tests {
                 properties2: crate::vram::Properties2::None,
                 flow: None,
                 shared: None,
+                post_lock: None,
                 bda_ext: false,
                 amd: false,
             };

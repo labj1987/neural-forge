@@ -172,7 +172,9 @@ a game evaluated a frame. See [USER_GUIDE.md](USER_GUIDE.md) for exact texts and
 
 NVIDIA offload can create a separate network device on another selected card, keeping the game's
 device borrowed. Its transport, pacing, trial and optional second-card presentation have additional
-requirements. They are described in [USER_GUIDE.md](USER_GUIDE.md#the-model-on-a-second-gpu) and
+requirements. Spare transfer-only queues can move host staging bytes without tying up the present queue; a
+replaceable upload lookahead overlaps the next upload with the current network evaluation. Images and layout
+changes stay on their existing families; concurrent local buffers bridge the queues. They are described in [USER_GUIDE.md](USER_GUIDE.md#the-model-on-a-second-gpu) and
 [SECOND_GPU_PRESENT_DESIGN.md](SECOND_GPU_PRESENT_DESIGN.md). AMD offload is not implemented.
 
 A missing model, unsupported feature, unavailable slot or failed build leaves the frame unchanged.

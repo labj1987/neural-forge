@@ -142,10 +142,28 @@ pub(crate) struct Setup {
     /// `family`/`index` (and `post_index`, the same queue then) is the application's, shared: every submit to it
     /// holds this lock ([`crate::shared_queue`]).
     pub shared: Option<&'static crate::shared_queue::SharedQueue>,
+    /// The private post queue is also used for virtual acquires. Its users share this lock; `shared` still
+    /// describes only application queues (and retains its scheduling and timeout meaning).
+    pub post_lock: Option<&'static crate::shared_queue::SharedQueue>,
     /// The application enables `VK_EXT_buffer_device_address` (Red Dead Redemption 2): the network uses its feature.
     pub bda_ext: bool,
     /// True only after successful RDNA 4/RADV feature negotiation.
     pub amd: bool,
+}
+
+impl Setup {
+    /// Reuse the application's queue lock, or give all users of the private post queue one lock.
+    pub(crate) fn share_post_queue(&mut self) -> &'static crate::shared_queue::SharedQueue {
+        self.shared.unwrap_or_else(|| *self.post_lock.get_or_insert_with(|| crate::shared_queue::SharedQueue::new(self.family, self.post_index)))
+    }
+
+    pub(crate) fn post_queue_lock(self) -> Option<&'static crate::shared_queue::SharedQueue> {
+        self.shared.or(self.post_lock)
+    }
+
+    pub(crate) fn load_queue_lock(self) -> Option<&'static crate::shared_queue::SharedQueue> {
+        self.shared.or(self.post_lock.filter(|_| self.index == self.post_index))
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +181,7 @@ impl Setup {
             properties2: crate::vram::Properties2::default(),
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         }
@@ -925,6 +944,7 @@ impl Loader {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -1165,8 +1185,8 @@ impl Loader {
             fence_timeout_ms: if setup.shared.is_some() { SHARED_FENCE_WAIT.as_millis() as u32 } else { crate::FENCE_WAIT_TIMEOUT.as_millis() as u32 },
             init_dispatchable: Some(init_dispatchable),
             // The application's queue, shared: every submit and queue wait on that side under its lock.
-            queue_lock: setup.shared.map(|_| crate::shared_queue::c_lock as nn::QueueLock),
-            queue_user: setup.shared.map_or(std::ptr::null_mut(), crate::shared_queue::SharedQueue::as_user),
+            queue_lock: setup.load_queue_lock().map(|_| crate::shared_queue::c_lock as nn::QueueLock),
+            queue_user: setup.load_queue_lock().map_or(std::ptr::null_mut(), crate::shared_queue::SharedQueue::as_user),
             buffer_device_address_ext: setup.bda_ext,
         };
         let t = Instant::now();
@@ -6148,6 +6168,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -6185,6 +6206,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -6233,6 +6255,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -6279,6 +6302,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
@@ -6465,6 +6489,7 @@ mod tests {
             properties2: crate::vram::Properties2::None,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };
