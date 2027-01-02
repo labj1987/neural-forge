@@ -37,7 +37,7 @@ pub struct Env {
 }
 
 impl Env {
-    fn real() -> Env {
+    pub(crate) fn real() -> Env {
         let home = std::env::var("HOME").unwrap_or_default();
         // SAFETY: getuid has no failure.
         let uid = unsafe { libc::getuid() };
@@ -134,7 +134,7 @@ fn deliver(step: &str, fifo: &Path) -> bool {
 
 /// The X authority Steam is reached with: the session's own (XAUTHORITY), else GNOME's Xwayland's newest, else
 /// ~/.Xauthority; none on a display that needs none.
-fn x_authority(env: &Env) -> Option<String> {
+pub(crate) fn x_authority(env: &Env) -> Option<String> {
     if let Some(own) = env.xauthority.clone().filter(|x| !x.is_empty()) {
         return Some(own);
     }

@@ -58,7 +58,7 @@ struct Slot {
 }
 
 /// One pool's acquire/finish state machine, free of Vulkan: the rules test without a GPU or an export.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Slots {
     slots: [Slot; IMAGES],
     /// The last finish's sequence: starts at 1, rises by exactly 1 per finish.
@@ -540,6 +540,21 @@ impl Pool {
         if self.retired || self.destroyed {
             return Ok(None);
         }
+        let (released, done) = self.availability()?;
+        Ok(self.slots.acquire(released, |i| done[i]))
+    }
+
+    /// A non-reserving lookahead gate: a viewer holding every output image should not cause
+    /// repeated host uploads. Reuse the exact acquire rules against a state snapshot.
+    pub(crate) fn has_available(&self) -> Result<bool, String> {
+        if self.retired || self.destroyed {
+            return Ok(false);
+        }
+        let (released, done) = self.availability()?;
+        Ok(self.slots.clone().acquire(released, |i| done[i]).is_some())
+    }
+
+    fn availability(&self) -> Result<(u64, [bool; IMAGES]), String> {
         #[cfg(test)]
         if self.fail_step == Some(4) {
             return Err("the released timeline could not be read (injected): the device may be lost".into());
@@ -551,7 +566,7 @@ impl Pool {
         for (i, d) in done.iter_mut().enumerate() {
             *d = self.fence_done(i)?;
         }
-        Ok(self.slots.acquire(released, |i| done[i]))
+        Ok((released, done))
     }
 
     /// Records the release of `index` from `layout` (the composition leaves the image in PRESENT_SRC_KHR,

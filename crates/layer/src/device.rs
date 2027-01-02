@@ -165,6 +165,7 @@ pub struct NeuralForgeDeviceInfo {
     /// of its own here. `None` where the layer has no queue of its own.
     #[cfg(target_arch = "x86_64")]
     gpu2_signal: Option<crate::gpu2_present::Signal>,
+    gpu2_copy: Option<crate::gpu2_copy::Queue>,
     /// One command buffer per image of the finished-frame sink's pool, which `gpu2_pool_finish` records into: the
     /// pool and its buffers are made once and reused by the presenter thread alone, and freed with the record (the
     /// buffers are submitted every frame, so they cannot be freed while a delivery is pending).
@@ -295,6 +296,10 @@ pub struct SurfaceQueries {
 #[derive(Default)]
 struct State {
     swapchains: HashMap<vk::SwapchainKHR, SwapchainState>,
+    /// A one-frame window's acquire or clear did not finish. Like stranded readbacks, these resources wait for
+    /// device teardown's idle/lost result; destroying their window is deferred with them.
+    #[cfg(target_arch = "x86_64")]
+    gpu2_window_frames: Vec<WindowFrame>,
     /// Swapchains whose first HDR metadata was logged (`set_hdr_metadata_ext`).
     hdr_metadata_seen: HashSet<vk::SwapchainKHR>,
     /// The last HDR verdict logged (`crate::hdr_verdict`): a recreated swapchain with the same one logs nothing.
@@ -845,6 +850,7 @@ static CLEANUP: std::sync::LazyLock<Mutex<HashMap<vk::Device, CleanupState>>> = 
 /// # Safety
 /// The caller must meet vkDestroyDevice's external synchronization requirements.
 pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
+    crate::gpu2_copy::forget(handle);
     // The second GPU's record and presenter, where it showed this device's frames: stopped and torn down first, its
     // device given back for the teardown below.
     // SAFETY: forwarded; inside vkDestroyDevice nothing of the game's presents any more.
@@ -890,12 +896,27 @@ pub(crate) unsafe fn destroy_private_resources(handle: vk::Device) {
             || !state.relay_semaphores.is_empty()
             || !state.present_tickets.is_empty()
             || state.series.has_stranded()
+            || {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    !state.gpu2_window_frames.is_empty()
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            }
             || hold.preupscale.has_res()
             || hold.preupscale.native.is_some()
         {
             match unsafe { device.device_wait_idle() } {
                 Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
                     // Idle: nothing uses the network any more.
+                    #[cfg(target_arch = "x86_64")]
+                    for frame in state.gpu2_window_frames.drain(..) {
+                        // SAFETY: the device is idle or lost, including the acquire/clear that timed out.
+                        unsafe { frame.destroy(&device) };
+                    }
                     hold.preupscale.close_native();
                     unsafe {
                         capture::destroy_pipeline(state.capture_pipeline.take(), &device);
@@ -1927,6 +1948,7 @@ impl NeuralForgeDeviceInfo {
         let inline = None;
         Self {
             _loader_data: loader_data,
+            gpu2_copy: unsafe { crate::gpu2_copy::take(&device) },
             #[cfg(target_arch = "x86_64")]
             gpu2_signal,
             #[cfg(target_arch = "x86_64")]
@@ -2437,6 +2459,241 @@ impl NeuralForgeDeviceInfo {
     }
 }
 
+/// vkCmdClearColorImage is supported by graphics/compute families, never a transfer-only family.
+#[cfg(target_arch = "x86_64")]
+fn window_clear_family(families: &[vk::QueueFamilyProperties], family: u32) -> bool {
+    families.get(family as usize).is_some_and(|p| p.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+}
+
+/// The one-frame window's resources. At most one fence can be pending: the acquire is waited before submitting
+/// the clear. Failed waits retain the original result and all handles, just as the series' stranded readbacks do.
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct WindowFrame {
+    swapchain: vk::SwapchainKHR,
+    acquire: vk::Fence,
+    submit: vk::Fence,
+    pool: vk::CommandPool,
+    pending: Option<vk::Fence>,
+    swapchains: Option<ash::khr::swapchain::Device>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl WindowFrame {
+    /// # Safety
+    /// The pending fence belongs to this live device and is not reset concurrently.
+    unsafe fn wait(&mut self, device: &ash::Device) -> Result<(), vk::Result> {
+        if let Some(fence) = self.pending {
+            // SAFETY: forwarded. Do not erase ERROR_DEVICE_LOST or treat a bounded wait as completion.
+            unsafe { device.wait_for_fences(&[fence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) }?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// All handles belong to device; submitted work is represented by pending.
+    unsafe fn finish(self, device: &ash::Device, stranded: &mut Vec<Self>) {
+        if self.pending.is_some() {
+            crate::log!("[present2] the window's one-frame work did not finish; its fences, pool and window stay until device teardown");
+            stranded.push(self);
+        } else {
+            // SAFETY: no operation can still use these resources.
+            unsafe { self.destroy(device) };
+        }
+    }
+
+    /// # Safety
+    /// No operation uses these resources, or device teardown waited idle/reported device loss.
+    unsafe fn destroy(self, device: &ash::Device) {
+        unsafe {
+            // Free the recording before its fences or (retired) swapchain images.
+            if self.pool != vk::CommandPool::null() {
+                device.destroy_command_pool(self.pool, None);
+            }
+            if self.submit != vk::Fence::null() {
+                device.destroy_fence(self.submit, None);
+            }
+            if self.acquire != vk::Fence::null() {
+                device.destroy_fence(self.acquire, None);
+            }
+            if let Some(fns) = self.swapchains {
+                fns.destroy_swapchain(self.swapchain, None);
+            }
+        }
+    }
+}
+
+/// Destroy a layer-owned game window, retaining it with a stalled acquire/clear until device teardown.
+/// # Safety
+/// The window belongs to device and no caller can start new work on it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn gpu2_destroy_window(device: &ash::Device, instance: &ash::Instance, window: vk::SwapchainKHR) {
+    if window == vk::SwapchainKHR::null() {
+        return;
+    }
+    let state = CLEANUP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&device.handle()).map(|(_, state, _)| state.clone());
+    if let Some(state) = state {
+        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(frame) = state.gpu2_window_frames.iter_mut().find(|f| f.swapchain == window) {
+            frame.swapchains = Some(ash::khr::swapchain::Device::new(instance, device));
+            return;
+        }
+    }
+    // SAFETY: no stalled operation names this window, and the caller excludes new work.
+    unsafe { ash::khr::swapchain::Device::new(instance, device).destroy_swapchain(window, None) };
+}
+
+#[cfg(test)]
+mod gpu2_window_tests {
+    use super::*;
+    use ash::vk::Handle;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static WAIT: Cell<vk::Result> = const { Cell::new(vk::Result::SUCCESS) };
+        static IDLE: Cell<vk::Result> = const { Cell::new(vk::Result::SUCCESS) };
+        static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe extern "system" fn wait(_: vk::Device, _: u32, _: *const vk::Fence, _: vk::Bool32, _: u64) -> vk::Result {
+        CALLS.with_borrow_mut(|calls| calls.push("wait"));
+        WAIT.get()
+    }
+    unsafe extern "system" fn idle(_: vk::Device) -> vk::Result {
+        CALLS.with_borrow_mut(|calls| calls.push("idle"));
+        IDLE.get()
+    }
+    unsafe extern "system" fn fence(_: vk::Device, f: vk::Fence, _: *const vk::AllocationCallbacks<'_>) {
+        CALLS.with_borrow_mut(|calls| calls.push(if f.as_raw() == 1 { "acquire" } else { "submit" }));
+    }
+    unsafe extern "system" fn pool(_: vk::Device, _: vk::CommandPool, _: *const vk::AllocationCallbacks<'_>) {
+        CALLS.with_borrow_mut(|calls| calls.push("pool"));
+    }
+    unsafe extern "system" fn swapchain(_: vk::Device, _: vk::SwapchainKHR, _: *const vk::AllocationCallbacks<'_>) {
+        CALLS.with_borrow_mut(|calls| calls.push("window"));
+    }
+    unsafe extern "system" fn gdpa(_: vk::Device, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+        if unsafe { CStr::from_ptr(name) } == c"vkDestroySwapchainKHR" {
+            Some(unsafe { std::mem::transmute::<vk::PFN_vkDestroySwapchainKHR, unsafe extern "system" fn()>(swapchain) })
+        } else {
+            None
+        }
+    }
+    fn dispatch() -> (ash::Device, ash::Instance) {
+        // Dispatch-only fault injection: no GPU command records stand-in handles. Teardown's restore registry
+        // reads the dispatch key, so the stand-in device must point to an actual key word.
+        static DEVICE_KEY: usize = 0xface001;
+        unsafe {
+            let device = ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkWaitForFences" => wait as *const () as _,
+                    b"vkDeviceWaitIdle" => idle as *const () as _,
+                    b"vkDestroyFence" => fence as *const () as _,
+                    b"vkDestroyCommandPool" => pool as *const () as _,
+                    _ => std::ptr::null(),
+                },
+                vk::Device::from_raw(std::ptr::from_ref(&DEVICE_KEY) as u64),
+            );
+            let instance = ash::Instance::load_with(
+                |name| if name == c"vkGetDeviceProcAddr" { gdpa as *const () as _ } else { std::ptr::null() },
+                vk::Instance::from_raw(0xface002),
+            );
+            (device, instance)
+        }
+    }
+    fn frame(submitted: bool) -> WindowFrame {
+        WindowFrame {
+            swapchain: vk::SwapchainKHR::from_raw(4),
+            acquire: vk::Fence::from_raw(1),
+            submit: if submitted { vk::Fence::from_raw(2) } else { vk::Fence::null() },
+            pool: if submitted { vk::CommandPool::from_raw(3) } else { vk::CommandPool::null() },
+            pending: Some(vk::Fence::from_raw(if submitted { 2 } else { 1 })),
+            ..WindowFrame::default()
+        }
+    }
+
+    #[test]
+    fn review_dcd2d1e_failed_window_waits_retain_fences_pool_and_window_until_idle_or_lost() {
+        let (device, instance) = dispatch();
+        for submitted in [false, true] {
+            for result in [vk::Result::TIMEOUT, vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_DEVICE_LOST] {
+                for idle_result in [vk::Result::SUCCESS, vk::Result::ERROR_DEVICE_LOST, vk::Result::ERROR_OUT_OF_HOST_MEMORY] {
+                    CALLS.with_borrow_mut(Vec::clear);
+                    WAIT.set(result);
+                    IDLE.set(idle_result);
+                    let mut frame = frame(submitted);
+                    assert_eq!(unsafe { frame.wait(&device) }, Err(result), "preserve the wait's exact error");
+                    let state = Arc::new(Mutex::new(State::default()));
+                    unsafe { frame.finish(&device, &mut state.lock().unwrap().gpu2_window_frames) };
+                    assert_eq!(CALLS.with_borrow(Clone::clone), ["wait"], "neither fence nor pending recording can be destroyed");
+                    assert_eq!(state.lock().unwrap().gpu2_window_frames.len(), 1);
+                    CLEANUP.lock().unwrap().insert(device.handle(), (Arc::new(device.clone()), state.clone(), Arc::default()));
+                    unsafe { gpu2_destroy_window(&device, &instance, vk::SwapchainKHR::from_raw(4)) };
+                    assert_eq!(CALLS.with_borrow(Clone::clone), ["wait"], "a retired window stays with its pending acquire/clear");
+                    unsafe { destroy_private_resources(device.handle()) };
+                    let expected = if idle_result == vk::Result::ERROR_OUT_OF_HOST_MEMORY {
+                        vec!["wait", "idle"]
+                    } else if submitted {
+                        vec!["wait", "idle", "pool", "submit", "acquire", "window"]
+                    } else {
+                        vec!["wait", "idle", "acquire", "window"]
+                    };
+                    assert_eq!(CALLS.with_borrow(Clone::clone), expected, "free only after idle/lost, recordings before their images");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_dcd2d1e_completed_and_unsubmitted_window_resources_are_freed_immediately() {
+        let (device, _) = dispatch();
+        for submitted in [false, true] {
+            for pending in [false, true] {
+                CALLS.with_borrow_mut(Vec::clear);
+                WAIT.set(vk::Result::SUCCESS);
+                let mut frame = frame(submitted);
+                if !pending {
+                    frame.pending = None;
+                }
+                unsafe { frame.wait(&device) }.unwrap();
+                let mut stranded = Vec::new();
+                unsafe { frame.finish(&device, &mut stranded) };
+                assert!(stranded.is_empty());
+                let mut expected = Vec::new();
+                if pending {
+                    expected.push("wait");
+                }
+                if submitted {
+                    expected.extend(["pool", "submit"]);
+                }
+                expected.push("acquire");
+                assert_eq!(CALLS.with_borrow(Clone::clone), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn review_dcd2d1e_window_clear_rejects_transfer_only_families() {
+        let families: Vec<_> = [
+            vk::QueueFlags::TRANSFER,
+            vk::QueueFlags::GRAPHICS,
+            vk::QueueFlags::COMPUTE,
+            vk::QueueFlags::GRAPHICS | vk::QueueFlags::TRANSFER,
+            vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+            vk::QueueFlags::empty(),
+        ]
+        .into_iter()
+        .map(|flags| vk::QueueFamilyProperties::default().queue_flags(flags).queue_count(1))
+        .collect();
+        assert!(!window_clear_family(&families, 0), "TRANSFER alone cannot run vkCmdClearColorImage");
+        for family in 1..5 {
+            assert!(window_clear_family(&families, family));
+        }
+        assert!(!window_clear_family(&families, 5));
+        assert!(!window_clear_family(&families, 6));
+    }
+}
+
 /// The second GPU's side per game device while it shows that device's frames (`crate::gpu2_present::Hosts`): its
 /// device, taken from `preupscale::offload` and given back at the end.
 #[cfg(target_arch = "x86_64")]
@@ -2874,7 +3131,8 @@ impl NeuralForgeDeviceInfo {
         }
         let hdr = off.hdr_metadata.then(|| ash::ext::hdr_metadata::Device::new(&instance, &off.device));
         let sink = crate::gpu2_sink::sink_path().is_some();
-        let second = Arc::new(crate::gpu2_present::Second::new(
+        let upload = info.gpu2_copy;
+        let mut second = crate::gpu2_present::Second::new(
             off.device.clone(),
             (*instance).clone(),
             off.physical,
@@ -2887,7 +3145,9 @@ impl NeuralForgeDeviceInfo {
             off.present_id,
             sink,
             header,
-        ));
+        );
+        second.upload = upload;
+        let second = Arc::new(second);
         crate::log!("[present2] {} is set up to show the game's frames itself (queue family {family}); the network runs there on the finished frame", off.name);
         crate::logging::flush();
         Ok((second, Gpu2Device(off)))
@@ -2904,12 +3164,9 @@ impl NeuralForgeDeviceInfo {
     /// # Safety
     /// `window` is this device's and nothing uses it any more.
     unsafe fn gpu2_destroy_window(&self, window: vk::SwapchainKHR) {
-        if window == vk::SwapchainKHR::null() {
-            return;
-        }
-        if let Some(destroy) = self.next_destroy_swapchain_khr {
-            // SAFETY: as the contract.
-            unsafe { destroy(self.device.handle(), window, std::ptr::null()) };
+        if let Some(instance) = &self.instance {
+            // SAFETY: forwarded; stalled work on this window is retained by the device record.
+            unsafe { gpu2_destroy_window(&self.device, instance, window) };
         }
     }
 
@@ -2956,124 +3213,107 @@ impl NeuralForgeDeviceInfo {
     ///
     /// # Safety
     /// `sc` is a live window swapchain on this device; `queue` is externally synchronized and belongs to `family`.
-    pub(crate) unsafe fn gpu2_show_window(&self, sc: vk::SwapchainKHR, surface_handle: vk::SurfaceKHR, queue: vk::Queue, family: u32) -> Result<(), String> {
-        let instance = self.instance.as_ref().ok_or("the game's instance is unknown")?;
-        let gipa = self.gipa.ok_or("the game's instance's entry is unknown")?;
+    pub(crate) unsafe fn gpu2_show_window(
+        &self,
+        sc: vk::SwapchainKHR,
+        surface_handle: vk::SurfaceKHR,
+        queue: vk::Queue,
+        family: u32,
+    ) -> Result<bool, crate::gpu2_present::WindowError> {
+        use crate::gpu2_present::WindowError::Unsupported;
+        let instance = self.instance.as_ref().ok_or(Unsupported("the game's instance is unknown"))?;
+        let gipa = self.gipa.ok_or(Unsupported("the game's instance's entry is unknown"))?;
         // SAFETY: stored next-layer entry of this live instance.
-        let surface = unsafe { crate::gpu2_present::SurfaceFns::load(gipa, instance.handle()) }.ok_or("the instance has no surface queries")?;
+        let surface = unsafe { crate::gpu2_present::SurfaceFns::load(gipa, instance.handle()) }.ok_or(Unsupported("the instance has no surface queries"))?;
         let mut supported = vk::FALSE;
-        if unsafe { (surface.support)(self.physical_device, family, surface_handle, &mut supported) } != vk::Result::SUCCESS || supported == vk::FALSE {
-            return Err("the game's present queue does not present to its surface".into());
+        unsafe { (surface.support)(self.physical_device, family, surface_handle, &mut supported) }.result()?;
+        if supported == vk::FALSE {
+            return Err(Unsupported("the game's present queue does not present to its surface"));
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(self.physical_device) };
-        if !families
-            .get(family as usize)
-            .is_some_and(|p| p.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER))
-        {
-            return Err("the game's present queue cannot clear the window image".into());
+        if !window_clear_family(&families, family) {
+            return Err(Unsupported("the game's present queue cannot clear the window image (graphics or compute is required)"));
         }
         let fns = ash::khr::swapchain::Device::new(instance, &self.device);
         // SAFETY: the swapchain just made, on the game's device; every object below is this call's.
-        let shown = (|| -> Result<(), vk::Result> {
+        let mut frame = WindowFrame { swapchain: sc, ..WindowFrame::default() };
+        let shown = (|| -> Result<bool, vk::Result> {
             // SAFETY: the game's live device.
-            let afence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
-            let mut sfence = vk::Fence::null();
-            let mut pool = vk::CommandPool::null();
-            let r = (|afence: vk::Fence| -> Result<(), vk::Result> {
-                // Before the acquire: older validation layers (1.3.275) know no image to acquire until they are asked for.
-                let images = fns.get_swapchain_images(sc)?;
-                let (index, _) = fns.acquire_next_image(sc, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64, vk::Semaphore::null(), afence)?;
-                // SAFETY: the acquire signalled `afence`, which is this call's.
-                if unsafe { self.device.wait_for_fences(&[afence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) }.is_err() {
-                    return Err(vk::Result::TIMEOUT);
-                }
-                // SAFETY: `family` presents to this surface, so it is a family of this device.
-                pool = unsafe {
-                    self.device.create_command_pool(
-                        &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                        None,
-                    )
-                }?;
-                let cmds = crate::loader_data::allocate_commands(
-                    &self.device,
-                    &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
-                )?;
-                let cmd = cmds[0];
-                // SAFETY: `cmd` is from `pool` of this device's family.
-                let image = images[index as usize];
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .base_mip_level(0)
-                    .level_count(1)
-                    .base_array_layer(0)
-                    .layer_count(1);
-                let barrier = |old: vk::ImageLayout, new: vk::ImageLayout, read: vk::AccessFlags, write: vk::AccessFlags| {
-                    vk::ImageMemoryBarrier::default()
-                        .old_layout(old)
-                        .new_layout(new)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(range)
-                        .src_access_mask(read)
-                        .dst_access_mask(write)
-                };
-                unsafe {
-                    self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
-                    self.device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)],
-                    );
-                    let black = vk::ClearColorValue { float32: [0.0f32; 4] };
-                    self.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &black, &[range]);
-                    self.device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        // The clear is a transfer write (vkCmdClearColorImage), not an attachment write: the source
-                        // access is what the transfer stage supports.
-                        &[barrier(vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
-                    );
-                    self.device.end_command_buffer(cmd)?;
-                    // SAFETY: the game's live device.
-                    sfence = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                    self.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], sfence)?;
-                    // The present is ordered after the clear: the clear's fence is waited for first.
-                    if self.device.wait_for_fences(&[sfence], true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64).is_err() {
-                        return Err(vk::Result::TIMEOUT);
-                    }
-                    let presented = fns.queue_present(queue, &vk::PresentInfoKHR::default().swapchains(&[sc]).image_indices(&[index]));
-                    // The clear ran (its fence waited for), so the pool and its buffer go with it.
-                    self.device.destroy_command_pool(pool, None);
-                    pool = vk::CommandPool::null();
-                    presented?;
-                    Ok(())
-                }
-            })(afence);
-            // SAFETY: both fences are this call's; a null one was never made, and a pool that ran was freed above.
+            frame.acquire = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+            // Before the acquire: older validation layers (1.3.275) know no image to acquire until they are asked for.
+            let images = fns.get_swapchain_images(sc)?;
+            let (index, suboptimal) = fns.acquire_next_image(sc, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64, vk::Semaphore::null(), frame.acquire)?;
+            frame.pending = Some(frame.acquire);
+            // SAFETY: this call owns the acquire fence; a failed wait leaves it pending.
+            unsafe { frame.wait(&self.device) }?;
+            // SAFETY: `family` presents to this surface, so it is a family of this device.
+            frame.pool = unsafe {
+                self.device
+                    .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None)
+            }?;
+            let cmds = crate::loader_data::allocate_commands(
+                &self.device,
+                &vk::CommandBufferAllocateInfo::default().command_pool(frame.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )?;
+            let cmd = cmds[0];
+            // SAFETY: `cmd` is from `pool` of this device's family.
+            let image = images[index as usize];
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1);
+            let barrier = |old: vk::ImageLayout, new: vk::ImageLayout, read: vk::AccessFlags, write: vk::AccessFlags| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range)
+                    .src_access_mask(read)
+                    .dst_access_mask(write)
+            };
             unsafe {
-                self.device.destroy_fence(afence, None);
-                if sfence != vk::Fence::null() {
-                    self.device.destroy_fence(sfence, None);
-                }
-                if pool != vk::CommandPool::null() {
-                    self.device.destroy_command_pool(pool, None);
-                }
+                self.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)],
+                );
+                let black = vk::ClearColorValue { float32: [0.0f32; 4] };
+                self.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &black, &[range]);
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    // The clear is a transfer write (vkCmdClearColorImage), not an attachment write: the source
+                    // access is what the transfer stage supports.
+                    &[barrier(vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
+                );
+                self.device.end_command_buffer(cmd)?;
+                // SAFETY: the game's live device.
+                frame.submit = self.device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                self.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], frame.submit)?;
+                frame.pending = Some(frame.submit);
+                // The present is ordered after the clear: the clear's fence is waited for first.
+                frame.wait(&self.device)?;
+                let presented = fns.queue_present(queue, &vk::PresentInfoKHR::default().swapchains(&[sc]).image_indices(&[index]))?;
+                Ok(suboptimal || presented)
             }
-            r
         })();
-        if let Err(e) = shown {
-            return Err(format!("the window's one frame was not shown ({e:?})"));
-        }
-        Ok(())
+        // SAFETY: finish frees only unsubmitted/completed resources. A failed wait transfers the entire frame to
+        // teardown, including the window if it is destroyed before completion. No device/queue idle wait here.
+        unsafe { frame.finish(&self.device, &mut self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).gpu2_window_frames) };
+        shown.map_err(Into::into)
     }
 
     /// The game's `vkCreateSwapchainKHR` when the second GPU may show the swapchain: `Some` with the layer's own
@@ -3103,6 +3343,7 @@ impl NeuralForgeDeviceInfo {
                     instance: self.instance.as_deref().expect("checked by gpu2_wanted"),
                     physical: self.physical_device,
                     signal: self.gpu2_signal.clone().expect("checked by gpu2_wanted"),
+                    copy: self.gpu2_copy,
                     import: self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).external_memory_host,
                 };
                 // A swapchain of the layer's still on this surface that the game did not name as the old one.

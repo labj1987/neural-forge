@@ -197,11 +197,11 @@ Native tools must already be fetched per AGENTS.md; if a required dependency/too
 
 ## Performance, open risks and verification limits
 
-Overlapping upload of N+1 with the network on N is sensible **later performance work**. Today `present_loop`
-uses one command buffer/fence and waits for upload before `HostShower::present` (gpu2_present.rs:1670–1717).
-Overlap needs another in-flight upload context and explicit staging/output ownership across queues, with GPU
-measurements before/after; it is independent of substituting the output target and would enlarge these slices.
-Preserve present-number association and newest-frame policy when revisiting it; no claimed speedup here.
+The bridge now reserves spare transfer-only queues and uses a replaceable one-frame upload lookahead.
+The design and failure/ownership boundaries are in [SECOND_GPU_PRESENT_DESIGN.md](SECOND_GPU_PRESENT_DESIGN.md#upload-overlap),
+and the before/after experiment is in [BRIDGE_MEASUREMENTS.md](BRIDGE_MEASUREMENTS.md). The v1 wire, output pool's
+external ownership protocol, generation budget and consumer release rules are unchanged. Upload lookahead owns
+private local buffers, never a consumer-held output image. Only the presenter delivers frames, in source order.
 
 One GPU can test CPU wire/lifecycle, two logical devices/processes, validation, real exported pixels, IDs,
 slow/crashed consumer, resize and absent surface support. Same-card NVIDIA offload tests use the existing
@@ -209,9 +209,8 @@ slow/crashed consumer, resize and absent surface support. Same-card NVIDIA offlo
 Open risks: counter-only external ownership synchronization on NVIDIA, enlarged image usage, imported-memory
 lifetime after either process dies, generation/VRAM limits, Proton socket visibility and internal-handle cleanup.
 Require reporter two-card recordings/contact sheets and game/output rates, p50/p95 frame age, GPU times and VRAM;
-keep the desktop mode unchanged. HDR/stereo presentation remains viewer work. I read the requested code and
-local design/architecture guidance; did not run builds, GPU tests, a game, the viewer or the reported prototype,
-inspect its source, fetch dependencies or use the network. This edit changes only this document; no commits.
+keep the desktop mode unchanged. HDR/stereo presentation remains viewer work. The original design study did not run the prototype; current
+bridge test evidence and limitations are recorded in the measurement document linked above.
 
 ## Viewer route and Rust backend limits
 

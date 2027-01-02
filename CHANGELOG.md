@@ -2,7 +2,12 @@
 
 ## Test build
 
+- When a second GPU shows the frames, a spare transfer queue carries the game card's host-memory copy,
+  and the next frame can upload while the model works. Games that use every transfer queue keep the existing copy path.
+  The viewer still receives the newest finished frames with their original game frame numbers (#63).
+
 - With the second-GPU viewer, the game's black window receives input on GPUs whose compute queues cannot present.
+  Resizing the window retries second-GPU presentation; stalled window work stays alive until safe teardown.
   Swapchain failures and concurrent image acquisition also recover without leaving the game waiting on unused fences.
 
 - The finished frame can go to a viewer program on the second GPU instead of a screen (#63). Set

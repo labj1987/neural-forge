@@ -629,6 +629,10 @@ impl Offload {
             Some((f, _)) => queue.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1])),
             None => {}
         }
+        // A separate DMA queue for the presenter's one-frame upload lookahead. No graphics queue
+        // is added beside the existing present queue; the local bridge buffers are CONCURRENT.
+        let upload = present.and_then(|_| crate::transfer_queues(&families, &queue));
+        let queue_infos = upload.as_ref().map_or(queue.as_slice(), |q| q.infos.as_slice());
         let host = offers(crate::EXTERNAL_MEMORY_HOST_EXTENSION);
         // Sync-fd semaphores, where the GPU can export them (asked of the driver) and the GPU wait is chosen
         // (`NEURAL_FORGE_OFFLOAD_PACING=gpu`): each frame's submission is exported for the game's present to wait on
@@ -675,7 +679,7 @@ impl Offload {
         };
         // Our feature is chained in front: `device_extend` copies the chain it is given into the one it returns, and
         // where the network does not run the create info goes as it is.
-        let mut base = vk::DeviceCreateInfo::default().queue_create_infos(&queue).enabled_extension_names(&names);
+        let mut base = vk::DeviceCreateInfo::default().queue_create_infos(queue_infos).enabled_extension_names(&names);
         if let Some((_, feats)) = &mut sink_features {
             feats.p_next = if present_id { std::ptr::from_ref(&present_id_features).cast::<std::ffi::c_void>().cast_mut() } else { std::ptr::null_mut() };
             base.p_next = std::ptr::from_ref(feats).cast::<std::ffi::c_void>();
@@ -694,11 +698,23 @@ impl Offload {
         let mut next_gdpa: Option<vk::PFN_vkGetDeviceProcAddr> = None;
         MAKING.with(|m| m.set(true));
         // SAFETY: the loader's callback for this instance, with a valid request; this layer's gipa as the caller.
-        let made = unsafe { (callbacks.create)(game.instance, physical, info, std::ptr::null(), &mut device, layer_gipa, &mut next_gdpa) };
+        let mut made = unsafe { (callbacks.create)(game.instance, physical, info, std::ptr::null(), &mut device, layer_gipa, &mut next_gdpa) };
+        let mut upload_used = upload.is_some();
+        if made != vk::Result::SUCCESS && upload_used {
+            crate::log!("[offload] upload queue addition refused ({made:?}); retrying with serial uploads");
+            let mut serial = *info;
+            serial.queue_create_info_count = queue.len() as u32;
+            serial.p_queue_create_infos = queue.as_ptr();
+            made = unsafe { (callbacks.create)(game.instance, physical, &serial, std::ptr::null(), &mut device, layer_gipa, &mut next_gdpa) };
+            upload_used = false;
+        }
         MAKING.with(|m| m.set(false));
         drop(extension);
         if made != vk::Result::SUCCESS {
             return Err(format!("making the device on {} failed ({made:?})", described[k].name));
+        }
+        if let Some(upload) = upload.filter(|_| upload_used) {
+            crate::gpu2_copy::note(device, upload.family, upload.index);
         }
         let Some(gdpa) = next_gdpa else {
             // Destroyed again through the loader, with the vkDestroyDevice the next layer's instance gives for it.
@@ -767,6 +783,7 @@ impl Offload {
     /// # Safety
     /// Nothing of the device's is pending or alive.
     pub(crate) unsafe fn destroy(self) {
+        crate::gpu2_copy::forget(self.device.handle());
         let destroy_device = self.device.fp_v1_0().destroy_device;
         // SAFETY: as the contract; the loader's callback with the device's own vkDestroyDevice.
         unsafe { (self.destroy)(self.device.handle(), std::ptr::null(), destroy_device) };

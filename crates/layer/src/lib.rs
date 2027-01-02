@@ -27,6 +27,7 @@ mod composition;
 mod device;
 mod dump;
 mod entry_points;
+mod gpu2_copy;
 #[cfg(target_arch = "x86_64")]
 mod gpu2_present;
 mod gpu2_sink;
@@ -652,8 +653,20 @@ fn extra_queues_in<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Devi
         .iter()
         .find(|q| families.get(q.queue_family_index as usize).is_some_and(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)))?
         .queue_family_index;
+    extra_queues_matching(families, infos, n, app_family, |flags| {
+        flags.contains(vk::QueueFlags::COMPUTE) && (graphics || !flags.contains(vk::QueueFlags::GRAPHICS))
+    })
+}
+
+fn extra_queues_matching<'a>(
+    families: &[vk::QueueFamilyProperties],
+    infos: &[vk::DeviceQueueCreateInfo<'a>],
+    n: u32,
+    app_family: u32,
+    accepts: impl Fn(vk::QueueFlags) -> bool,
+) -> Option<ExtraQueues<'a>> {
     for (family, props) in families.iter().enumerate() {
-        if !props.queue_flags.contains(vk::QueueFlags::COMPUTE) || (!graphics && props.queue_flags.contains(vk::QueueFlags::GRAPHICS)) {
+        if !accepts(props.queue_flags) {
             continue;
         }
         let family = family as u32;
@@ -661,7 +674,11 @@ fn extra_queues_in<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Devi
         let (priorities, index) = match infos.iter().position(|q| q.queue_family_index == family) {
             Some(at) => {
                 let q = infos[at];
-                if !q.flags.is_empty() || q.queue_count + n > props.queue_count || q.p_queue_priorities.is_null() {
+                if !q.flags.is_empty()
+                    || q.queue_count + n > props.queue_count
+                    || q.p_queue_priorities.is_null()
+                    || infos.iter().filter(|q| q.queue_family_index == family).count() != 1
+                {
                     continue;
                 }
                 // SAFETY: `pQueuePriorities` holds `queueCount` floats.
@@ -690,6 +707,13 @@ fn extra_queues_in<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::Devi
         return Some(ExtraQueues { app_family, family, index, post_index: index + 1, shared: None, infos: extended, _priorities: priorities });
     }
     None
+}
+
+/// Never borrow an application's transfer queue or add a graphics-context queue (see ExtraQueues).
+fn transfer_queues<'a>(families: &[vk::QueueFamilyProperties], infos: &[vk::DeviceQueueCreateInfo<'a>]) -> Option<ExtraQueues<'a>> {
+    extra_queues_matching(families, infos, 1, infos.first()?.queue_family_index, |flags| {
+        flags.contains(vk::QueueFlags::TRANSFER) && !flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+    })
 }
 
 /// Where [`extra_queues`] found no room: one of the application's own compute-only queues, shared
@@ -1068,6 +1092,22 @@ impl NeuralForgeInstanceHooks {
         // SAFETY: `vkCreateDevice` for this call's physical device, with the request each attempt
         // passes and the framework's out-parameter.
         let next_create_device = |info: &vk::DeviceCreateInfo, p_device: &mut std::mem::MaybeUninit<vk::Device>| unsafe {
+            let (queues, families) = queue_requests(&instance.instance, physical_device, info);
+            let copy = (preupscale::offload::Choice::current() != preupscale::offload::Choice::Off && requests_extension(info, c"VK_KHR_swapchain"))
+                .then(|| transfer_queues(&families, queues))
+                .flatten();
+            if let Some(copy) = copy {
+                let mut extended = *info;
+                extended.queue_create_info_count = copy.infos.len() as u32;
+                extended.p_queue_create_infos = copy.infos.as_ptr();
+                let result = call_next_create_device(next_create_device, link, physical_device, &extended, allocator_ptr, p_device);
+                if result == vk::Result::SUCCESS {
+                    gpu2_copy::note(p_device.assume_init(), copy.family, copy.index);
+                    log!("[present2] reserved transfer-only queue {} of family {} for the host copy", copy.index, copy.family);
+                    return result;
+                }
+                log!("[present2] transfer queue addition refused ({result:?}); retaining the present-queue copy");
+            }
             call_next_create_device(next_create_device, link, physical_device, info, allocator_ptr, p_device)
         };
         // SAFETY: `physical_device` belongs to this instance.
@@ -2026,6 +2066,29 @@ mod extra_queue_tests {
     const GRAPHICS: vk::QueueFlags =
         vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
     const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
+
+    #[test]
+    fn bridge_dma_reserves_only_unused_transfer_only_queues() {
+        let p = [0.25, 0.75];
+        let families = [family(GRAPHICS, 16), family(vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING, 2), family(COMPUTE, 8)];
+        let graphics = vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&p[..1]);
+        let app = [graphics];
+        let added = transfer_queues(&families, &app).unwrap();
+        assert_eq!((added.family, added.index), (1, 0));
+        let separate = [family(vk::QueueFlags::GRAPHICS, 1), families[1], family(COMPUTE, 2)];
+        assert!(transfer_queues(&separate, &app).is_some(), "DMA reservation does not need a combined graphics/compute family");
+        assert_eq!(added.infos[0].queue_count, 1, "no extra graphics context");
+        assert_eq!(added.infos[1].queue_count, 1);
+        let one = [graphics, vk::DeviceQueueCreateInfo::default().queue_family_index(1).queue_priorities(&p[..1])];
+        let added = transfer_queues(&families, &one).unwrap();
+        assert_eq!((added.family, added.index), (1, 1));
+        assert_eq!(unsafe { std::slice::from_raw_parts(added.infos[1].p_queue_priorities, 2) }, &[0.25, 1.0]);
+        let all = [graphics, vk::DeviceQueueCreateInfo::default().queue_family_index(1).queue_priorities(&p)];
+        assert!(transfer_queues(&families, &all).is_none(), "never share the game's DMA queues");
+        let protected = [graphics, one[1].flags(vk::DeviceQueueCreateFlags::PROTECTED)];
+        assert!(transfer_queues(&families, &protected).is_none());
+        assert!(transfer_queues(&[family(GRAPHICS, 16), family(COMPUTE, 8)], &app).is_none(), "no compute/graphics fallback");
+    }
 
     /// Binary import and AMD can reserve or share combined queues, including a single
     /// presenting queue. The CUDA backend keeps its dedicated-compute policy.

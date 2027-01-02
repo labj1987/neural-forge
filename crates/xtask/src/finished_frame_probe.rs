@@ -15,6 +15,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
 
+#[path = "finished_frame_probe/bridge_bench.rs"]
+mod bridge_bench;
 /// The picture the `pan` example draws.
 #[path = "../../layer/examples/pan/picture.rs"]
 mod picture;
@@ -49,7 +51,7 @@ fn uuid(bytes: &[u8]) -> String {
 }
 fn usage() {
     println!(
-        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]\n      [--stall-ms N] [--pan [--expect-model]]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\n    --stall-ms: holds one frame that long every second. --pan: the frames are the layer's `pan` example's (its\n    default picture); each is compared with the picture pan drew, and those with the model's edit and those\n    without are counted apart. --expect-model (with --frames): fails when none of them carries an edit.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
+        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]\n      [--stall-ms N] [--pan [--expect-model]]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\n    --stall-ms: holds one frame that long every second. --pan: the frames are the layer's `pan` example's (its\n    default picture); each is compared with the picture pan drew, and those with the model's edit and those\n    without are counted apart. --expect-model (with --frames): fails when none of them carries an edit.\n--metrics CSV records source_present, copy-complete UNIX ns and viewer copy ms.\n  --bridge-tests [--card] [--review]: validated layer tests (card: bridge cases only); --review also runs checks or the card measurement matrix.\n  --bridge-bench BIN_DIR PAN OUTPUT.tsv: four same-card model/resolution runs with pan and this viewer.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
     );
 }
 pub fn main(args: &[String]) -> ExitCode {
@@ -75,6 +77,12 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 fn run(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("--bridge-tests") {
+        return bridge_bench::tests(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--bridge-bench") {
+        return bridge_bench::run(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("--sink") {
         let (path, opts) = parse_sink_args(args)?;
         return run_sink(&path, &opts);
@@ -1131,6 +1139,7 @@ struct SinkOptions {
     expect_model: bool,
     /// The self-test's consumer: no Vulkan at all, the descriptors are kept instead of imported.
     cpu: bool,
+    metrics: Option<std::path::PathBuf>,
 }
 
 fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
@@ -1146,6 +1155,7 @@ fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
         match args[i].as_str() {
             "--sink" => path = Some(value("--sink", &mut i)?),
             "--gpu" => opts.selector = Some(value("--gpu", &mut i)?),
+            "--metrics" => opts.metrics = Some(value("--metrics", &mut i)?.into()),
             "--frames" => opts.frames = value("--frames", &mut i)?.parse()?,
             "--delay-ms" => opts.delay = Duration::from_millis(value("--delay-ms", &mut i)?.parse()?),
             "--die-holding" => opts.die_holding = value("--die-holding", &mut i)?.parse()?,
@@ -1175,6 +1185,7 @@ struct Sample {
 }
 
 struct Stats {
+    metrics: Option<std::fs::File>,
     total: Sample,
     second: Sample,
     window: Instant,
@@ -1265,6 +1276,7 @@ fn stamped_frame(bytes: &[u8], width: u32, height: u32) -> Option<u64> {
 impl Default for Stats {
     fn default() -> Self {
         Self {
+            metrics: None,
             total: Sample::default(),
             second: Sample::default(),
             window: Instant::now(),
@@ -1346,7 +1358,8 @@ impl GpuSlot {
 
 fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
     let listener = listen_consumer(path)?;
-    let mut stats = Stats { edits: opts.pan.then(Edits::new), ..Stats::default() };
+    let metrics = opts.metrics.as_ref().map(std::fs::File::create).transpose()?;
+    let mut stats = Stats { metrics, edits: opts.pan.then(Edits::new), ..Stats::default() };
     let mut slot = GpuSlot::Cpu;
     loop {
         let socket = match accept_consumer(&listener) {
@@ -1480,6 +1493,11 @@ fn session(
                     }
                     None => 0.0,
                 };
+                if let Some(file) = &mut stats.metrics {
+                    use std::io::Write;
+                    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+                    writeln!(file, "{},{ns},{latency}", f.source_present)?;
+                }
                 stats.note(f.source_present, latency);
                 if opts.frames != 0 && stats.total.received >= opts.frames {
                     let ids = hand.ids();
@@ -1974,6 +1992,7 @@ fn self_test() -> Result<()> {
     pan_edits()?;
     sink_png()?;
     sink_round_trip()?;
+    bridge_bench::self_test()?;
     println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles, skipped source numbers, PNG channel order, pan's picture with and without an edit, a full v1 session with a resize against the production handshake");
     Ok(())
 }

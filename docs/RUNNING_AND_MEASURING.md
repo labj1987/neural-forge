@@ -687,3 +687,15 @@ The task needs access to `/dev/uinput`; it creates a controller only with `serve
 `cargo xtask pad --self-test` records commands and checks a private scratch FIFO
 without creating an input device, starting a game, or sleeping for command holds.
 The evdev crate owns uinput setup and event synchronization.
+
+## Bridge upload measurements
+
+`cargo xtask finished-frame-probe --bridge-bench BIN_DIR PAN OUTPUT.tsv` compares a built layer with the
+same instrumented `pan` and v1 viewer at 720p and 1440p, full and small networks, on one card through
+`NEURAL_FORGE_OFFLOAD_GPU=same`. It uses the runner's X display or an available local :0 session, otherwise private Xvfb,
+and scratch HOME/XDG state. It never changes the display mode. Keep the
+baseline library before changing it. `pan --present-times CSV` and probe `--metrics CSV` pair source
+present numbers with completion times; the viewer's normal copy-only latency is not bridge latency.
+See [BRIDGE_MEASUREMENTS.md](BRIDGE_MEASUREMENTS.md) for the method, results and two-card limits.
+`cargo xtask finished-frame-probe --bridge-tests` runs the layer suite on lavapipe with core and
+synchronization validation and fails on any validation warning or error.

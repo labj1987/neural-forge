@@ -22,8 +22,13 @@ the second device, and the game has to get something else to render into.
    space, extent, present mode, composite alpha and transform (so HDR10/scRGB, VRR and tearing behave as the game
    asked), after `vkGetPhysicalDeviceSurfaceSupportKHR` and the surface's formats and modes were asked of the second
    GPU.
-3. **Present is a hand-off.** The game's `vkQueuePresentKHR` submits one copy on the game's queue (image to a
-   host-memory staging buffer, after the present's wait semaphores) and returns. Five staging slots hold one frame
+3. **Present is a hand-off.** With offload configured, device creation reserves one unused transfer-only queue
+   when available (never a graphics or compute queue, never one the game requested). The game's present queue
+   consumes its binary waits, copies the image into a device-local buffer, restores the image's layout and signals
+   a semaphore. The transfer queue waits that semaphore and copies the local bytes into host staging. This keeps
+   PCIe writes off the graphics queue. The local buffers use CONCURRENT sharing across the two families; the
+   game's images retain their original sharing and ownership, and all image layout changes stay on its queue.
+   If the queue request or local allocation fails, the original image-to-host copy stays on the present queue. Five staging slots hold one frame
    being shown and four queued render/copies (the CPU three frames ahead). A frame that finds no free slot replaces
    the oldest waiting frame whose copy finished, or is dropped; both count as skipped. Compared with three slots,
    this costs another 63.3 MiB at 3840x2160 and 4 bytes per pixel in shared host memory, or 126.6 MiB with a staging
@@ -53,7 +58,7 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
   under another lock). One window per game is what the mode supports.
 - **Present result**: `VK_SUCCESS`, or what the real swapchain last said (`SUBOPTIMAL`, `OUT_OF_DATE`,
   `SURFACE_LOST`), which stays until the game recreates the swapchain. The present's wait semaphores are always
-  consumed; present fences (`VK_EXT_swapchain_maintenance1`) are signalled by the copy's submit.
+  consumed; present fences (`VK_EXT_swapchain_maintenance1`) are signalled behind consumption of the game's waits and its image read.
 - **Recreate**: the old swapchain's presenter is stopped and drained, the new real swapchain is created with the
   old one as `oldSwapchain`, the old one is destroyed. The second device's record and the network stay.
 - **Present modes**: the real swapchain has the game's mode (or FIFO where the second GPU has not got it). The game
@@ -65,6 +70,27 @@ Rejected: a headless shadow swapchain for the game (NVIDIA's driver has no `VK_E
   `vkWaitForPresent2KHR`, `vkReleaseSwapchainImagesKHR`) are wrapped through `vkGetDeviceProcAddr`: vkd3d-proton asks
   the present timing of every swapchain, and NVIDIA's driver hung on the layer's handle (the first game run). A
   command that names a swapchain and is in neither list would reach the driver with a handle it does not know.
+
+## Upload overlap
+
+A separate transfer-only queue on the second device uploads into two device-local buffers, shared CONCURRENT
+with its existing present family. The present family copies the chosen local buffer into the acquired output image,
+using the upload's binary semaphore, then restores the output layout. No image ownership or layout transition is
+recorded on the transfer-only queue. Without that spare queue or buffers, uploads remain serial.
+
+One buffer belongs to the current frame; the other is a replaceable candidate. While the synchronous finished-frame
+network call runs, the upload worker takes the newest completed game copy. A newer completed source replaces the
+candidate, rather than waiting in a FIFO. A demand takes a ready candidate immediately when no newer source copy has finished; otherwise it
+requests one refresh, or waits for the current upload. It does not keep chasing sources arriving during that wait.
+This bounds lookahead by one upload rather than one network evaluation. Frame identities travel
+with their bytes; only the presenter calls the network or delivers v1 FRAME packets. Readiness/retirement is still
+driven by the presenter; the upload worker does not touch a viewer's generation or output images.
+
+The cost is five local frame buffers on the game card and two on the second card, in addition to existing staging.
+At 8-bit 720p that is 17.6 + 7.0 MiB; at 1440p, 70.3 + 28.1 MiB, before allocation alignment. Each direction adds
+one local VRAM copy. Queue calls are locked individually; no queue lock spans a fence or network wait. Source,
+transfer and image-read fences are tracked separately, including partial-submit failure. Workers are joined and
+recordings reset/freed before buffers are destroyed. See [BRIDGE_MEASUREMENTS.md](BRIDGE_MEASUREMENTS.md).
 
 ## Fallback
 

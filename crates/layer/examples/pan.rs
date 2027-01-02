@@ -56,13 +56,17 @@ struct Args {
     /// Request a layer frame series of `capture_frames` frames right before presenting this frame.
     capture_at: Option<u64>,
     capture_frames: u32,
+    present_times: Option<std::path::PathBuf>,
+    frame_ms: u64,
+    repeat_frame: bool,
+    seconds: u64,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: pan [--width W] [--height H] [--px-per-frame F] [--grain 0..1] [--contrast C] \
          [--frames N (0 = forever)] [--present-mode fifo|immediate|mailbox] [--save DIR] \
-         [--capture-at FRAME [--capture-frames N (> 1, default 120)]]"
+         [--capture-at FRAME [--capture-frames N (> 1, default 120)]] [--present-times CSV] [--frame-ms N] [--repeat-frame 0|1] [--seconds N]"
     );
     std::process::exit(2);
 }
@@ -79,6 +83,10 @@ fn parse_args() -> Args {
         save: None,
         capture_at: None,
         capture_frames: 120,
+        present_times: None,
+        frame_ms: 0,
+        repeat_frame: false,
+        seconds: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -91,6 +99,16 @@ fn parse_args() -> Args {
             usage()
         };
         match flag.as_str() {
+            "--repeat-frame" => {
+                a.repeat_frame = match value.as_str() {
+                    "0" => false,
+                    "1" => true,
+                    _ => bad(),
+                }
+            }
+            "--seconds" => a.seconds = value.parse().unwrap_or_else(|_| bad()),
+            "--present-times" => a.present_times = Some(value.into()),
+            "--frame-ms" => a.frame_ms = value.parse().unwrap_or_else(|_| bad()),
             "--width" => a.width = value.parse().unwrap_or_else(|_| bad()),
             "--height" => a.height = value.parse().unwrap_or_else(|_| bad()),
             "--px-per-frame" => a.px_per_frame = value.parse().unwrap_or_else(|_| bad()),
@@ -638,7 +656,9 @@ impl Gpu {
 }
 
 fn main() {
+    use std::io::Write;
     let args = parse_args();
+    let mut present_times = args.present_times.as_ref().map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("present-times file")));
     let xcb = Xcb::open(args.width, args.height, "Neural Forge pan").unwrap_or_else(|e| {
         eprintln!("pan: {e}");
         std::process::exit(1)
@@ -675,7 +695,9 @@ fn main() {
     // The layer's shared memory, opened only for `--capture-at`; `Some` while the request
     // is outstanding.
     let mut capture: Option<(neural_forge_protocol::mapping::Mapping, u32)> = None;
-    while args.frames == 0 || frame < args.frames {
+    let began = std::time::Instant::now();
+    let mut drawn = [false; FRAMES_IN_FLIGHT];
+    while (args.frames == 0 || frame < args.frames) && (args.seconds == 0 || began.elapsed().as_secs() < args.seconds) {
         if xcb.quit_requested() {
             break;
         }
@@ -695,6 +717,7 @@ fn main() {
                 staging_bytes = bytes;
                 staging = (0..FRAMES_IN_FLIGHT).map(|_| gpu.create_staging(staging_bytes)).collect();
             }
+            drawn.fill(false);
             recreate = false;
         }
         let s = &staging[slot];
@@ -713,7 +736,10 @@ fn main() {
         let (w, h) = (swapchain.extent.width as usize, swapchain.extent.height as usize);
         // SAFETY: the staging memory is mapped, `w*h*4` bytes, and not read by the GPU (fence).
         let pixels = unsafe { std::slice::from_raw_parts_mut(s.ptr, w * h) };
-        render_frame(pixels, &tex, w, h, frame, args.px_per_frame, args.grain);
+        if !args.repeat_frame || !drawn[slot] {
+            render_frame(pixels, &tex, w, h, if args.repeat_frame { 0 } else { frame }, args.px_per_frame, args.grain);
+            drawn[slot] = true;
+        }
         if let Some(dir) = &args.save {
             save_png(&dir.join(format!("{frame:06}.png")), pixels, w, h, gpu.bgr());
         }
@@ -744,6 +770,15 @@ fn main() {
             .wait_semaphores(std::slice::from_ref(&copied))
             .swapchains(std::slice::from_ref(&swapchain.handle))
             .image_indices(std::slice::from_ref(&image_index));
+        if args.frame_ms != 0 {
+            let deadline = began + std::time::Duration::from_millis(frame * args.frame_ms);
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+        if let Some(times) = &mut present_times {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            writeln!(times, "{},{ns}", frame + 1).unwrap();
+            times.flush().unwrap();
+        }
         let presented = unsafe { gpu.swapchain_fn.queue_present(gpu.queue, &present) };
         if capture.as_ref().is_some_and(|(m, id)| neural_forge_protocol::capture::pending(m.header()).is_none_or(|r| r.id != *id)) {
             eprintln!("pan: the layer took the capture request on frame {frame}: the series is frames {frame}..{}", frame + u64::from(args.capture_frames) - 1);
