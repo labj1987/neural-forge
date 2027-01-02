@@ -4215,13 +4215,22 @@ mod tests {
             let cmd = cmds[0];
             unsafe {
                 d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
-                // The pool's image is left in GENERAL for the consumer (`Pool::finish`'s barrier ends there).
-                let (src, dst) = (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-                let a = [layout_barrier(image, dst, src, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_READ)];
-                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &a);
-                d.cmd_copy_image_to_buffer(cmd, image, src, *buffer, &[whole(vk::Extent2D { width: 1, height: 1 })]);
-                let b = [layout_barrier(image, src, dst, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty())];
-                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b);
+                // The consumer's half of `Pool::finish`'s handover (the same layouts and families), the read, and the
+                // image back as that release left it: a frame may be read twice, and the pool may take it back.
+                let (present, general) = (vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::GENERAL);
+                let (family, external) = (self.second.family, vk::QUEUE_FAMILY_EXTERNAL);
+                let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                let acquire = layout_barrier(image, present, general, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(external)
+                    .dst_queue_family_index(family);
+                d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
+                d.cmd_copy_image_to_buffer(cmd, image, general, *buffer, &[whole(vk::Extent2D { width: 1, height: 1 })]);
+                let back = layout_barrier(image, general, present, vk::AccessFlags::empty(), vk::AccessFlags::empty());
+                d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[back]);
+                let release = layout_barrier(image, present, general, vk::AccessFlags::empty(), vk::AccessFlags::empty())
+                    .src_queue_family_index(family)
+                    .dst_queue_family_index(external);
+                d.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[release]);
                 d.end_command_buffer(cmd).unwrap();
                 let cmds = [cmd];
                 d.queue_submit(self.second.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null()).unwrap();

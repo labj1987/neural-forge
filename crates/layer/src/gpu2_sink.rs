@@ -762,6 +762,23 @@ mod tests {
     pub(super) const EXTENT: vk::Extent2D = vk::Extent2D { width: 64, height: 48 };
     pub(super) const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
+    /// What a composition does before its finish: the image goes to `layout`, where its release starts.
+    fn composed(device: &ash::Device, pool: &Pool, command: vk::CommandBuffer, index: usize, layout: vk::ImageLayout) {
+        let barrier = reacquire_barrier(pool.images()[index]).new_layout(layout);
+        // SAFETY: the command buffer is recording and the image is acquired: nothing else uses it.
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+    }
+
     fn new_pool(device: &ash::Device, instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, budget: u64) -> Pool {
         // SAFETY: `family` is a family of the device's.
         let queue = unsafe { device.get_device_queue(family, 0) };
@@ -999,16 +1016,19 @@ mod tests {
         };
         assert_eq!(pool.acquire().unwrap(), Some(0));
         let command = begin_next(&device);
+        composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
         let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &[], 42).unwrap();
         assert_eq!(info, FrameInfo { index: 0, source_present: 42, sequence: 1, ready_value: 1, release_value: 1 });
         // The other two are still free; their finishes raise the sequence by exactly one each. The second
         // frame releases from PRESENT_SRC_KHR, the layout the composition leaves the image in.
         assert_eq!(pool.acquire().unwrap(), Some(1));
         let command = begin_next(&device);
+        composed(&device, &pool, command, 1, vk::ImageLayout::PRESENT_SRC_KHR);
         let info1 = pool.finish(1, vk::ImageLayout::PRESENT_SRC_KHR, command, &[], 42).unwrap();
         assert_eq!((info1.index, info1.sequence, info1.release_value), (1, 2, 2));
         assert_eq!(pool.acquire().unwrap(), Some(2));
         let command = begin_next(&device);
+        composed(&device, &pool, command, 2, vk::ImageLayout::GENERAL);
         let info2 = pool.finish(2, vk::ImageLayout::GENERAL, command, &[], 42).unwrap();
         assert_eq!((info2.index, info2.sequence, info2.release_value), (2, 3, 3));
         // All three out and the consumer has released nothing: acquire is none, never a wait.
@@ -1022,6 +1042,7 @@ mod tests {
         // Image 0's second frame finishes (the sequence rises on), and the last release (value 4)
         // frees the rest; with every submitted fence done the pool is freed.
         let command = begin_next(&device);
+        composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
         let info3 = pool.finish(0, vk::ImageLayout::GENERAL, command, &[], 44).unwrap();
         assert_eq!((info3.sequence, info3.release_value), (4, 4));
         release_as_consumer(4, begin_next(&device));
@@ -1102,6 +1123,7 @@ mod tests {
         // pending. The released timeline is waited on, not signalled by the pool: the pool signals its own ready
         // timeline with the frame's sequence, and a jumped-to value there would make that signal go backwards.
         let released = pool.released();
+        composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
         let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &[(released, 999)], 1).unwrap();
         assert_eq!(info.sequence, 1);
         pool.retire();
@@ -1148,6 +1170,7 @@ mod tests {
             // SAFETY: fresh buffer, valid begin info.
             unsafe { device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap() };
             pool.fail_step = Some(step);
+            composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
             let err = pool.finish(0, vk::ImageLayout::GENERAL, command, &[], 9).unwrap_err();
             assert!(err.contains("injected"), "{err}");
             pool.fail_step = None;
@@ -1157,6 +1180,7 @@ mod tests {
         let command = commands[3];
         // SAFETY: fresh buffer, valid begin info.
         unsafe { device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap() };
+        composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
         let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &[], 10).unwrap();
         assert_eq!(info.sequence, 1, "the failed finishes did not advance the sequence");
         // The consumer's side of one release: an empty submission signalling `released` to 1.
@@ -1218,6 +1242,7 @@ mod tests {
         // The writer of the frame has not signed `released` past 5 yet, so the frame must not be ready.
         let released = pool.released();
         let waits = [(released, 5u64)];
+        composed(&device, &pool, command, 0, vk::ImageLayout::GENERAL);
         let info = pool.finish(0, vk::ImageLayout::GENERAL, command, &waits, 1).expect("the frame is delivered");
         assert_eq!(info.sequence, 1);
         let t = Instant::now();
