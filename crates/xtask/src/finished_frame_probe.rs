@@ -51,7 +51,7 @@ fn uuid(bytes: &[u8]) -> String {
 }
 fn usage() {
     println!(
-        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR]\n      [--stall-ms N] [--pan [--expect-model]]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\n    --stall-ms: holds one frame that long every second. --pan: the frames are the layer's `pan` example's (its\n    default picture); each is compared with the picture pan drew, and those with the model's edit and those\n    without are counted apart. --expect-model (with --frames): fails when none of them carries an edit.\n--metrics CSV records source_present, copy-complete UNIX ns and viewer copy ms.\n  --bridge-tests [--card] [--review]: validated layer tests (card: bridge cases only); --review also runs checks or the card measurement matrix.\n  --bridge-bench BIN_DIR PAN OUTPUT.tsv: four same-card model/resolution runs with pan and this viewer.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
+        "cargo xtask finished-frame-probe [--gpu INDEX|NAME [--sync timeline|binary]]\n  --self-test: CPU-only socket/FD, pattern and slot tests\n  --sink SOCKET [--gpu N] [--frames N] [--once] [--delay-ms N] [--die-holding N] [--save DIR]\n      [--stall-ms N] [--pan [--expect-model]]: the headless\n    consumer of the finished-frame sink (NEURAL_FORGE_SECOND_GPU_SINK); copies every frame to a\n    host buffer, signals its release from the same submit, answers RETIRE and writes PNGs with --save.\n    --once: exit after the producer's END (default: accept another producer).\n    --stall-ms: holds one frame that long every second. --pan: the frames are the layer's `pan` example's (its\n    default picture); each is compared with the picture pan drew, and those with the model's edit and those\n    without are counted apart. --expect-model (with --frames): fails when none of them carries an edit.\n--metrics CSV records source_present, copy-complete UNIX ns and viewer copy ms.\n  --bridge-tests [--card] [--review]: validated layer tests (card: bridge cases only); --review also runs checks or the card measurement matrix.\n  --bridge-bench BIN_DIR PAN OUTPUT.tsv: four same-card model/resolution runs with pan and this viewer.\nEach supported format/handle/sync tuple: 300 frames, 3 images, consumer-kill test.\nImages: optimal tiling, exclusive, TRANSFER_SRC|TRANSFER_DST, 64x48, dedicated allocations.\nDMA_BUF results concern this exact Vulkan tuple, not DRM-modifier/EGL interoperability."
     );
 }
 pub fn main(args: &[String]) -> ExitCode {
@@ -1125,8 +1125,10 @@ const SINK_TICK: Duration = Duration::from_millis(100);
 struct SinkOptions {
     /// `--gpu`: only this device may take the producer's frames.
     selector: Option<String>,
-    /// `--frames`: END after this many frames (0 waits for the producer's END).
+    /// `--frames`: END after this many frames (0 imposes no frame budget).
     frames: u64,
+    /// `--once`: finish the run when this producer sends END, rather than accepting another.
+    once: bool,
     delay: Duration,
     /// `--die-holding`: exit without cleanup while holding this frame's sequence.
     die_holding: u64,
@@ -1161,6 +1163,10 @@ fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
             "--die-holding" => opts.die_holding = value("--die-holding", &mut i)?.parse()?,
             "--save" => opts.save = Some(std::path::PathBuf::from(value("--save", &mut i)?)),
             "--stall-ms" => opts.stall = Duration::from_millis(value("--stall-ms", &mut i)?.parse()?),
+            "--once" => {
+                opts.once = true;
+                i += 1;
+            }
             "--pan" => {
                 opts.pan = true;
                 i += 1;
@@ -1173,7 +1179,12 @@ fn parse_sink_args(args: &[String]) -> Result<(String, SinkOptions)> {
         }
     }
     require(!opts.expect_model || (opts.pan && opts.frames != 0), "--expect-model needs --pan and --frames")?;
-    Ok((path.ok_or("usage: --sink SOCKET [--gpu N] [--frames N] [--delay-ms N] [--die-holding N] [--save DIR] [--stall-ms N] [--pan [--expect-model]]")?, opts))
+    Ok((
+        path.ok_or(
+            "usage: --sink SOCKET [--gpu N] [--frames N] [--once] [--delay-ms N] [--die-holding N] [--save DIR] [--stall-ms N] [--pan [--expect-model]]",
+        )?,
+        opts,
+    ))
 }
 
 /// One second of frames, for the line and for the summary.
@@ -1385,7 +1396,7 @@ fn run_sink(path: &str, opts: &SinkOptions) -> Result<()> {
 }
 
 /// One producer connection: HELLO, then the generation's setup, its frames and its RETIRE. `true`
-/// ends the run (the producer's END or our frame budget); `false` waits for the next producer.
+/// ends the run (the producer's END with --once, or our frame budget); `false` waits for the next producer.
 fn serve(socket: &OwnedFd, slot: &mut GpuSlot, opts: &SinkOptions, stats: &mut Stats) -> Result<bool> {
     let mut hand = Handshake::new(Side::Consumer);
     // Our HELLO, first: the GPU we will take the frames on and the formats v1 carries. The producer
@@ -1517,11 +1528,11 @@ fn session(
                 wire_send(socket, &retired, &[])?;
             }
             Packet::End(e) => {
-                println!("sink: the producer ended the session ({}); waiting for the next one", e.reason);
+                println!("sink: the producer ended the session ({}); {}", e.reason, if opts.once { "ending this run" } else { "waiting for the next one" });
                 if let Some(mut l) = load.take() {
                     finish(slot.gpu(), &mut l);
                 }
-                return Ok(false);
+                return Ok(opts.once);
             }
             Packet::Error(e) => {
                 if let Some(mut l) = load.take() {
@@ -1784,7 +1795,7 @@ fn recv_blocking(socket: &OwnedFd) -> std::io::Result<(Packet, Vec<OwnedFd>)> {
 /// The consumer against the production handshake and packets, in one process and without Vulkan: a
 /// full session with a resize whose RETIRE is answered only after the newer generation is up, and a
 /// source number the producer skipped.
-fn sink_round_trip() -> Result<()> {
+fn sink_round_trip(once: bool) -> Result<()> {
     let dir = private_dir("round-trip")?;
     let path = dir.join("viewer.sock");
     let consumer_path = path.to_str().unwrap().to_string();
@@ -1881,7 +1892,7 @@ fn sink_round_trip() -> Result<()> {
     };
     let mut stats = Stats::default();
     let mut slot = GpuSlot::Cpu;
-    let opts = SinkOptions { cpu: true, ..Default::default() };
+    let opts = SinkOptions { cpu: true, once, ..Default::default() };
     let end = match serve(&socket, &mut slot, &opts, &mut stats) {
         Ok(end) => end,
         Err(e) => {
@@ -1889,7 +1900,7 @@ fn sink_round_trip() -> Result<()> {
             return Err(format!("{e}; the producer stopped after {kinds:?}: {said}").into());
         }
     };
-    require(!end, "the producer's END ends the session")?;
+    require(end == once, "only --once ends the run at the producer's END")?;
     drop(socket);
     let (kinds, failure) = producer.join().expect("the producer thread panicked");
     require(failure.is_empty(), &format!("the producer stopped: {failure}"))?;
@@ -1991,7 +2002,10 @@ fn self_test() -> Result<()> {
     require(next_release(2, 2).is_err() && next_release(2, 1).is_err(), "a release value must rise")?;
     pan_edits()?;
     sink_png()?;
-    sink_round_trip()?;
+    let (_, opts) = parse_sink_args(&["--sink".into(), "socket".into(), "--once".into()])?;
+    require(opts.once, "--once was not parsed")?;
+    sink_round_trip(false)?;
+    sink_round_trip(true)?;
     bridge_bench::self_test()?;
     println!("PASS finished-frame-probe self-test: SCM_RIGHTS/CLOEXEC, no-FD sentinel, bounded receive, quarantine/stale release, all format patterns, RTT percentiles, skipped source numbers, PNG channel order, pan's picture with and without an edit, a full v1 session with a resize against the production handshake");
     Ok(())

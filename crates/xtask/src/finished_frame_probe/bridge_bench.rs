@@ -78,6 +78,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let root = std::fs::canonicalize(scratch.path())?;
     let mut output = std::fs::File::create(&args[2])?;
     writeln!(output, "model\twidth\theight\tframes\tgame_fps\tsent_fps\tdelay_p50_ms\tdelay_p99_ms\tnetwork_frames")?;
+    let mut invalid_model = false;
     for (network, name) in [(0, "full"), (1, "small")] {
         for (width, height) in [(1280, 720), (2560, 1440)] {
             let run = root.join(format!("{name}-{width}"));
@@ -99,6 +100,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 Command::new(std::env::current_exe()?)
                     .args(["finished-frame-probe", "--sink"])
                     .arg(&socket)
+                    .arg("--once")
                     .arg("--metrics")
                     .arg(run.join("received.csv"))
                     .env_remove("NEURAL_FORGE_ENABLE")
@@ -195,17 +197,34 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     require(code.success(), "viewer failed")?;
                     break;
                 }
-                require(Instant::now() < deadline, "viewer END timed out")?;
+                if Instant::now() >= deadline {
+                    let mut why = String::from("viewer END timed out");
+                    for file in ["pan.log", "viewer.log", "layer.log"] {
+                        let log = std::fs::read_to_string(run.join(file)).unwrap_or_default();
+                        let mut lines: Vec<_> = log.lines().rev().take(20).collect();
+                        lines.reverse();
+                        why += &format!("\n{file} (last 20 lines):\n{}", lines.join("\n"));
+                    }
+                    return Err(why.into());
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             let mapping = neural_forge_protocol::mapping::open_path(run.join("neural-forge-shm.bin").to_str().unwrap())?;
             let evaluations = neural_forge_protocol::load64(&mapping.header().server_frames_lo, &mapping.header().server_frames_hi);
             let log = std::fs::read_to_string(run.join("layer.log"))?;
             require(!log.contains("no longer shows the frames"), "bridge failed during the measurement")?;
-            require(evaluations > 50 && log.contains(&format!("{name} network")), &format!("{name} did not run ({evaluations} evaluations): {log}"))?;
+            if evaluations <= 50 || !log.contains(&format!("{name} network")) {
+                eprintln!("{name} {width}x{height} did not run ({evaluations} evaluations): {log}");
+                invalid_model = true;
+                continue; // Other model/resolution cases still produce their valid result rows.
+            }
             let Summary { frames: n, game_fps, sent_fps: fps, p50, p99 } =
                 summary(&std::fs::read_to_string(run.join("present.csv"))?, &std::fs::read_to_string(run.join("received.csv"))?)?;
-            require(evaluations >= n as u64, "too few actual evaluations for the measured frame count")?;
+            if evaluations < n as u64 {
+                eprintln!("{name} {width}x{height}: {evaluations} actual evaluations for {n} measured frames; result rejected");
+                invalid_model = true;
+                continue;
+            }
             writeln!(output, "{name}\t{width}\t{height}\t{n}\t{game_fps:.2}\t{fps:.2}\t{p50:.3}\t{p99:.3}\t{evaluations}")?;
             output.flush()?;
             println!(
@@ -214,7 +233,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
     }
     drop(scratch);
-    Ok(())
+    require(!invalid_model, "one or more bridge model/resolution cases had insufficient actual model evaluations")
 }
 
 pub(super) fn self_test() -> Result<()> {
@@ -253,7 +272,20 @@ pub(super) fn tests(args: &[String]) -> Result<()> {
     if card && review {
         cargo(&["fmt", "--all"], &[])?;
     }
-    let cases = if card { vec![("bridge_", false), ("bridge_dma_does_not_hold", true), ("a_viewer_process", true)] } else { vec![("", false)] };
+    // Repeat each new upload regression in a fresh process too. With both ICDs visible,
+    // later instances in the broad process can expose only lavapipe; that is not card proof.
+    let cases = if card {
+        vec![
+            ("bridge_", false),
+            ("bridge_failed_upload_closes", false),
+            ("bridge_refresh_returns", false),
+            ("bridge_upload_destroys_resources", false),
+            ("bridge_dma_does_not_hold", true),
+            ("a_viewer_process", true),
+        ]
+    } else {
+        vec![("", false)]
+    };
     let mut clean = true;
     for (filter, ignored) in cases {
         let mut command = Command::new("cargo");
@@ -405,8 +437,12 @@ fn review_card() -> Result<()> {
         &[],
     )?;
     let pan = "target/bridge-after/release/examples/pan";
-    run(&["target/bridge-baseline".into(), pan.into(), "docs/bridge-before.tsv".into()])?;
-    run(&["target/bridge-after/release".into(), pan.into(), "docs/bridge-after.tsv".into()])?;
+    let before = run(&["target/bridge-baseline".into(), pan.into(), "docs/bridge-before.tsv".into()])
+        .inspect_err(|e| eprintln!("baseline bridge measurement failed: {e}"));
+    let after = run(&["target/bridge-after/release".into(), pan.into(), "docs/bridge-after.tsv".into()])
+        .inspect_err(|e| eprintln!("repaired bridge measurement failed: {e}"));
+    // A failed baseline must not prevent the repaired-code measurement or the required checks.
     // Recheck the final fixture/tool edits on lavapipe too, using its explicit ICD.
-    tests(&["--review".into()])
+    let checks = tests(&["--review".into()]);
+    before.and(after).and(checks)
 }

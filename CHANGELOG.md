@@ -2,6 +2,9 @@
 
 ## Test build
 
+- The second-GPU viewer stays responsive when a newer frame disappears before upload. A stalled GPU upload
+  stops that presenter safely, and device loss releases the bridge resources.
+
 - When a second GPU shows the frames, a spare transfer queue carries the game card's host-memory copy,
   and the next frame can upload while the model works. Games that use every transfer queue keep the existing copy path.
   The viewer still receives the newest finished frames with their original game frame numbers (#63).

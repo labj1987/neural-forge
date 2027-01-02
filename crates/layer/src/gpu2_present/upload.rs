@@ -77,14 +77,28 @@ impl Drop for Resources {
         unsafe {
             let mut pending: Vec<_> = self.fences.iter().enumerate().filter(|(i, _)| self.submitted[*i].load(Ordering::Acquire)).map(|(_, f)| *f).collect();
             pending.extend(self.readers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied());
-            if !pending.is_empty() && self.device.wait_for_fences(&pending, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64).is_err() {
-                crate::log!("[present2] upload still pending: its resources remain until device destruction");
-                return;
-            }
-            if self.reader_cmd != vk::CommandBuffer::null() && self.device.reset_command_buffer(self.reader_cmd, vk::CommandBufferResetFlags::empty()).is_err()
-            {
-                crate::log!("[present2] upload reader recording could not reset: resources remain until device destruction");
-                return;
+            let lost = if pending.is_empty() {
+                false
+            } else {
+                match self.device.wait_for_fences(&pending, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64) {
+                    Ok(()) => false,
+                    Err(vk::Result::ERROR_DEVICE_LOST) => true,
+                    Err(_) => {
+                        crate::log!("[present2] upload still pending: its resources remain until device destruction");
+                        return;
+                    }
+                }
+            };
+            // Device loss terminates the reader too. Its pool is freed by SecondSide immediately
+            // after this worker; resetting a command buffer on a lost device is unnecessary.
+            if !lost && self.reader_cmd != vk::CommandBuffer::null() {
+                match self.device.reset_command_buffer(self.reader_cmd, vk::CommandBufferResetFlags::empty()) {
+                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {}
+                    Err(_) => {
+                        crate::log!("[present2] upload reader recording could not reset: resources remain until device destruction");
+                        return;
+                    }
+                }
             }
             self.device.destroy_command_pool(self.pool, None);
             for semaphore in &self.ready {
@@ -163,6 +177,7 @@ impl Worker {
         let mut state = self.control.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // At most one upload after demand: do not chase a continuously arriving producer.
         let mut accept_current = state.waiting || state.ready.is_none() || state.refresh;
+        let deadline = Instant::now() + Duration::from_millis(10);
         loop {
             if let Some(e) = state.error {
                 return Err(e);
@@ -204,11 +219,14 @@ impl Worker {
                 }
             }
             state.waiting = true;
-            let (next, timeout) = self.control.wake.wait_timeout(state, Duration::from_millis(10)).unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = next;
-            if timeout.timed_out() && state.ready.is_none() {
+            // A newer Ready source can be reclaimed by the game before run() selects it.
+            // Keep pumping the session even if that replacement never arrives. Use a deadline
+            // so notifications cannot extend the presenter's wait indefinitely either.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(None);
             }
+            state = self.control.wake.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
     }
 
@@ -371,6 +389,12 @@ unsafe fn run(
             })()
         };
         if let Err(e) = uploaded {
+            // A timed-out upload may still read the host stage. Stop producer claims BEFORE
+            // releasing its Showing slot, rather than waiting for take() to report the error.
+            // Publish the error first: take() must report failure, not mistake this close for
+            // ordinary retirement and leave the game on an apparently healthy swapchain.
+            c.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error = Some(e);
+            ring.close();
             ring.done(k, false);
             return Err(e);
         }
@@ -386,5 +410,202 @@ unsafe fn run(
             state.free.push(id);
         }
         c.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Rig;
+    use super::*;
+
+    #[test]
+    fn bridge_refresh_returns_when_the_newer_source_is_abandoned() {
+        let Some(rig) = Rig::build(false, false, true) else { return };
+        let second = &rig.second;
+        let queue = Queue { family: second.family, queue: second.queue, lock: crate::shared_queue::SharedQueue::new(second.family, 0) };
+        let ring = Arc::new(Ring::new(0));
+        let k = ring.claim(|_| true).unwrap();
+        ring.filled(k, 1);
+        let Take::Frame(frame) = ring.take(Duration::ZERO, |_| Ok(true)).unwrap() else { panic!("finished frame") };
+        let newer = ring.claim(|_| true).unwrap();
+        ring.filled(newer, 2);
+        unsafe {
+            let fence = second.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).unwrap();
+            let resources = Arc::new(Resources::new(second, queue, 4096, vk::CommandBuffer::null()).unwrap());
+            let control = Arc::new(Control {
+                state: Mutex::new(State {
+                    free: vec![1],
+                    ready: Some(Loaded { frame, id: 0, buffer: resources.buffers[0].buffer, ready: resources.ready[0] }),
+                    waiting: false,
+                    refresh: false,
+                    stopped: false,
+                    enabled: true,
+                    error: None,
+                }),
+                wake: Condvar::new(),
+            });
+            // No upload thread: rendezvous immediately after take requests its replacement,
+            // then perform exactly the producer's claim/abandon before any ring.take can run.
+            let worker =
+                Worker { control: control.clone(), resources, ring: ring.clone(), thread: None, game: second.device.clone(), fences: vec![fence; SLOTS] };
+            let (done, returned) = std::sync::mpsc::channel();
+            let closed = std::thread::scope(|scope| {
+                let watchdog = scope.spawn(move || {
+                    let mut state = control.state.lock().unwrap();
+                    while !state.refresh {
+                        state = control.wake.wait(state).unwrap();
+                    }
+                    assert_eq!(ring.claim(|slot| slot == newer), Some(newer));
+                    ring.abandon(newer);
+                    drop(state);
+                    if returned.recv_timeout(Duration::from_secs(5)).is_err() {
+                        ring.close(); // Bound a regression's hang, then allow normal teardown.
+                        true
+                    } else {
+                        false
+                    }
+                });
+                assert!(worker.take().unwrap().is_none());
+                let _ = done.send(());
+                watchdog.join().unwrap()
+            });
+            let retained = worker.control.state.lock().unwrap().ready.is_some();
+            drop(worker);
+            second.device.destroy_fence(fence, None);
+            assert!(!closed, "take must yield to the session pump without another finished frame");
+            assert!(retained, "the current candidate remains owned until replacement or shutdown");
+        }
+    }
+
+    #[test]
+    fn bridge_failed_upload_closes_the_source_ring_before_releasing_its_slot() {
+        unsafe extern "system" fn wait(_: vk::Device, _: u32, _: *const vk::Fence, _: vk::Bool32, _: u64) -> vk::Result {
+            vk::Result::TIMEOUT
+        }
+        let Some(rig) = Rig::build(false, false, true) else { return };
+        let second = &rig.second;
+        let queue = Queue { family: second.family, queue: second.queue, lock: crate::shared_queue::SharedQueue::new(second.family, 0) };
+        let ring = Ring::new(0);
+        let k = ring.claim(|_| true).unwrap();
+        ring.filled(k, 1);
+        let control = Control {
+            state: Mutex::new(State { free: vec![1, 0], ready: None, waiting: false, refresh: false, stopped: false, enabled: true, error: None }),
+            wake: Condvar::new(),
+        };
+        unsafe {
+            let stage = Stage::new(&second.device, &second.instance, second.physical, 4096, vk::BufferUsageFlags::TRANSFER_SRC, false).unwrap();
+            std::ptr::write_bytes(stage.ptr, 57, 4096);
+            let fence = second.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).unwrap();
+            let sources = vec![(stage.ptr as usize, fence); SLOTS];
+            let stages = vec![(stage.buffer, stage.ptr as usize); SLOTS];
+            let mut r = Resources::new(second, queue, 4096, vk::CommandBuffer::null()).unwrap();
+            r.device = ash::Device::load_with(
+                |name| {
+                    if name == c"vkWaitForFences" {
+                        wait as *const () as _
+                    } else {
+                        second.instance.get_device_proc_addr(second.device.handle(), name.as_ptr()).map_or(std::ptr::null(), |f| f as *const () as _)
+                    }
+                },
+                second.device.handle(),
+            );
+            let result = run(&r, &control, &ring, &Shared::new(), &second.device, &sources, &stages, 4096);
+            let reusable = ring.claim(|slot| slot == k);
+            // Drain the actual short upload before destroying its real source and resources.
+            second.device.queue_wait_idle(second.queue).unwrap();
+            r.device = second.device.clone();
+            drop(r);
+            stage.destroy(&second.device);
+            second.device.destroy_fence(fence, None);
+            assert_eq!(result, Err(vk::Result::TIMEOUT));
+            assert_eq!(control.state.lock().unwrap().error, Some(vk::Result::TIMEOUT), "failure published before closing the ring");
+            assert_eq!(reusable, None, "a timed-out upload's host source cannot be rewritten");
+        }
+    }
+
+    #[test]
+    fn bridge_upload_destroys_resources_after_device_loss() {
+        thread_local! {
+            static FNS: std::cell::RefCell<Option<ash::DeviceFnV1_0>> = const { std::cell::RefCell::new(None) };
+            static DESTROYED: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
+            static LOST_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static RESETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn count(i: usize) {
+            DESTROYED.with(|n| {
+                let mut v = n.get();
+                v[i] += 1;
+                n.set(v);
+            });
+        }
+        unsafe extern "system" fn wait(_: vk::Device, _: u32, _: *const vk::Fence, _: vk::Bool32, _: u64) -> vk::Result {
+            if LOST_WAIT.get() {
+                vk::Result::ERROR_DEVICE_LOST
+            } else {
+                vk::Result::SUCCESS
+            }
+        }
+        unsafe extern "system" fn reset(_: vk::CommandBuffer, _: vk::CommandBufferResetFlags) -> vk::Result {
+            RESETS.set(RESETS.get() + 1);
+            vk::Result::ERROR_DEVICE_LOST
+        }
+        unsafe extern "system" fn pool(d: vk::Device, h: vk::CommandPool, a: *const vk::AllocationCallbacks) {
+            count(0);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().destroy_command_pool)(d, h, a) };
+        }
+        unsafe extern "system" fn semaphore(d: vk::Device, h: vk::Semaphore, a: *const vk::AllocationCallbacks) {
+            count(1);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().destroy_semaphore)(d, h, a) };
+        }
+        unsafe extern "system" fn fence(d: vk::Device, h: vk::Fence, a: *const vk::AllocationCallbacks) {
+            count(2);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().destroy_fence)(d, h, a) };
+        }
+        unsafe extern "system" fn buffer(d: vk::Device, h: vk::Buffer, a: *const vk::AllocationCallbacks) {
+            count(3);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().destroy_buffer)(d, h, a) };
+        }
+        unsafe extern "system" fn memory(d: vk::Device, h: vk::DeviceMemory, a: *const vk::AllocationCallbacks) {
+            count(4);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().free_memory)(d, h, a) };
+        }
+        let Some(rig) = Rig::build(false, false, true) else { return };
+        let second = &rig.second;
+        FNS.set(Some(second.device.fp_v1_0().clone()));
+        let queue = Queue { family: second.family, queue: second.queue, lock: crate::shared_queue::SharedQueue::new(second.family, 0) };
+        unsafe {
+            let overrides = [
+                (c"vkWaitForFences", wait as *const () as *const std::ffi::c_void),
+                (c"vkResetCommandBuffer", reset as *const () as _),
+                (c"vkDestroyCommandPool", pool as *const () as _),
+                (c"vkDestroySemaphore", semaphore as *const () as _),
+                (c"vkDestroyFence", fence as *const () as _),
+                (c"vkDestroyBuffer", buffer as *const () as _),
+                (c"vkFreeMemory", memory as *const () as _),
+            ];
+            let device = ash::Device::load_with(
+                |name| {
+                    overrides.iter().find(|(n, _)| *n == name).map_or_else(
+                        || second.instance.get_device_proc_addr(second.device.handle(), name.as_ptr()).map_or(std::ptr::null(), |f| f as *const () as _),
+                        |(_, f)| *f,
+                    )
+                },
+                second.device.handle(),
+            );
+            for lost_wait in [true, false] {
+                let mut r = Resources::new(second, queue, 4096, vk::CommandBuffer::null()).unwrap();
+                // A real idle device: injecting loss does not leave actual pending driver work.
+                r.submitted[0].store(true, Ordering::Release);
+                r.reader_cmd = r.cmds[0];
+                r.device = device.clone();
+                DESTROYED.set([0; 5]);
+                RESETS.set(0);
+                LOST_WAIT.set(lost_wait);
+                drop(r);
+                let counts = DESTROYED.get();
+                assert_eq!(counts, [1, 2, 2, 2, 2], "all owned Vulkan allocations freed (wait loss={lost_wait})");
+                assert_eq!(RESETS.get(), usize::from(!lost_wait), "skip reset once loss is known");
+            }
+        }
     }
 }

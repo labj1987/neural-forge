@@ -1188,6 +1188,9 @@ pub(crate) struct Shared {
     /// A test's time of the game's next present.
     #[cfg(test)]
     now: Mutex<Option<Instant>>,
+    /// Test rendezvous after all notifications of the preceding frame have finished.
+    #[cfg(test)]
+    passes: AtomicU64,
 }
 
 /// The size of the game's window when it was last asked for, and as first seen.
@@ -1217,6 +1220,8 @@ impl Shared {
             steady: AtomicBool::new(false),
             #[cfg(test)]
             now: Mutex::new(None),
+            #[cfg(test)]
+            passes: AtomicU64::new(0),
         }
     }
 
@@ -1987,7 +1992,19 @@ impl Virtual {
         let number = self.ring.count();
         let status = self.shared.status();
         let seqs = inner.slot_seq;
-        let slot = if pool_ok { self.ring.claim(|k| inner.acquire_waits[k] == 0 && (seqs[k] == 0 || self.fence_done(k))) } else { None };
+        let slot = if pool_ok {
+            self.ring.claim(|k| {
+                inner.acquire_waits[k] == 0
+                    && (seqs[k] == 0 || self.fence_done(k))
+                    // The transfer semaphore does not order the source fence's host signal.
+                    // Both submissions must finish before either recording/fence is reused.
+                    && inner.copy.as_ref().is_none_or(|copy| {
+                        !copy.slots[k].submitted || unsafe { d.get_fence_status(copy.slots[k].source) }.unwrap_or(false)
+                    })
+            })
+        } else {
+            None
+        };
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
         let mut result = vk::Result::SUCCESS;
         let mut consumed = false;
@@ -2192,14 +2209,17 @@ impl Virtual {
         }
         // SAFETY: as the contract; the fences are this swapchain's own.
         unsafe {
-            if !pending.is_empty()
-                && crate::note_fence_wait(d.handle(), d.wait_for_fences(&pending, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64), "present2 teardown")
-                    .is_err()
-            {
-                crate::log!("[present2] the copies of a destroyed swapchain did not finish: its staging is left to the device's end");
-                // The pages too: the GPU may still write them.
-                std::mem::forget(std::mem::take(&mut *self.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
-                return;
+            if !pending.is_empty() {
+                match crate::note_fence_wait(d.handle(), d.wait_for_fences(&pending, true, crate::FENCE_WAIT_TIMEOUT.as_nanos() as u64), "present2 teardown") {
+                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {}
+                    Err(_) => {
+                        crate::log!("[present2] the copies of a destroyed swapchain did not finish: its staging is left to the device's end");
+                        // The pages too: the GPU may still write them. Device loss, unlike a timeout,
+                        // terminates those accesses and permits the ordinary cleanup below.
+                        std::mem::forget(std::mem::take(&mut *self.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+                        return;
+                    }
+                }
             }
             if let Some((_, pool, _)) = inner.pool.take() {
                 d.destroy_command_pool(pool, None);
@@ -2292,6 +2312,8 @@ unsafe fn present_loop(
         }
     };
     loop {
+        #[cfg(test)]
+        shared.passes.fetch_add(1, Ordering::Release);
         // The sink's connection, driven here and never blocking: a consumer that is not there costs the game nothing.
         if second.sink_session().is_some() {
             let session = second.sink_session().expect("just checked");
@@ -2518,7 +2540,9 @@ unsafe fn present_loop(
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, side.stages[k].ptr, bytes as usize) };
         }
         // SAFETY: the real swapchain and the presenter's own objects, on this thread only.
-        let acquired = std::cell::Cell::new(false);
+        // A sink image was already acquired from its pool above. A post-submit timeout
+        // must retire this reader, including its fence/recording and quarantined upload credit.
+        let acquired = std::cell::Cell::new(side.sink.is_some());
         let shown = unsafe {
             (|| -> Result<bool, vk::Result> {
                 // A real swapchain's next image comes with the acquire's semaphore the upload waits on; the pool's
@@ -2655,7 +2679,11 @@ unsafe fn present_loop(
                 match frame_verdict(e, acquired.get()) {
                     Verdict::Stale(r) => shared.note(r),
                     Verdict::Busy => {}
-                    _ => shared.fail(second, format!("showing a frame failed ({e:?})")),
+                    _ => {
+                        shared.fail(second, format!("showing a frame failed ({e:?})"));
+                        ring.close();
+                        break;
+                    }
                 }
             }
         }
@@ -3813,7 +3841,7 @@ mod tests {
         }
     }
 
-    struct Rig {
+    pub(super) struct Rig {
         /// One rig's test at a time: they share statics. Given back after everything else of the rig.
         _turn: crate::gpu2_sink::Turn,
         _entry: ash::Entry,
@@ -3824,7 +3852,7 @@ mod tests {
         pool: vk::CommandPool,
         cmd: vk::CommandBuffer,
         semaphores: [vk::Semaphore; 2],
-        second: Arc<Second>,
+        pub(super) second: Arc<Second>,
         surface: vk::SurfaceKHR,
         seen: Arc<Mutex<Vec<[u8; 4]>>>,
         ids: Arc<Mutex<Vec<u64>>>,
@@ -3857,7 +3885,7 @@ mod tests {
 
         /// `windowless`: a null surface will do where the driver has no headless one (NVIDIA), for the sink, which
         /// presents to no window. A rig that cannot be made says SKIP: a test that did not run is not a pass.
-        fn build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
+        pub(super) fn build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
             let rig = Self::try_build(import, present_id, windowless);
             if rig.is_none() {
                 println!("SKIP: no rig on this driver (a headless surface, swapchains, or the extension asked for is missing)");
@@ -3892,7 +3920,14 @@ mod tests {
                     "instance",
                 )?;
                 INSTANCE.store(instance.handle().as_raw(), Ordering::Release);
-                let physical = *checked(instance.enumerate_physical_devices(), "physical devices")?.first()?;
+                let physicals = checked(instance.enumerate_physical_devices(), "physical devices")?;
+                // Loader ordering can change between instances when both hardware and lavapipe
+                // are visible. Card runs must exercise the card; an explicit lavapipe ICD still
+                // exposes only its CPU device and takes the fallback below.
+                let physical = *physicals
+                    .iter()
+                    .find(|&&p| instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
+                    .or_else(|| physicals.first())?;
                 let props = instance.get_physical_device_properties(physical);
                 println!("rig GPU: {}", std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy());
                 let surface = match headless {
@@ -4293,6 +4328,18 @@ mod tests {
             }
         }
 
+        fn wait_notified(&self, v: &Virtual, frames: u64) {
+            self.wait_for(v, frames);
+            // Accounting precedes the session's FRAME notification. Forced disconnect/READY
+            // transitions in tests must wait until that iteration has entirely finished.
+            let t = Instant::now();
+            let pass = v.shared.passes.load(Ordering::Acquire);
+            while !v.ring.lock().closed && v.shared.passes.load(Ordering::Acquire) == pass {
+                assert!(t.elapsed() < Duration::from_secs(20), "the presenter did not finish its frame notification");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
         /// Why the presenter stopped, once it says so: it counts the frame (`wait_for`) a moment before.
         fn stopped(&self) -> String {
             let t = Instant::now();
@@ -4653,21 +4700,21 @@ mod tests {
             }
             rig.second.sink_session().unwrap().lock().unwrap().force_closed();
             assert_eq!(rig.frame(&v, 15), vk::Result::SUCCESS);
-            rig.wait_for(&v, 1);
+            rig.wait_notified(&v, 1);
             assert_eq!(v.ring.counts(), (0, 1), "no upload/delivery before READY");
             Rig::ready_sink(&rig);
             assert_eq!(rig.frame(&v, 85), vk::Result::SUCCESS);
-            rig.wait_for(&v, 2);
+            rig.wait_notified(&v, 2);
             let pool = rig.sink();
             let frame = pool.lock().unwrap().last().unwrap();
             assert_eq!(frame.source_present, u64::from(generation) * 4 + 2);
             assert_eq!(rig.texel(&pool, frame.index as usize)[2], 85);
             rig.second.sink_session().unwrap().lock().unwrap().force_closed();
             assert_eq!(rig.frame(&v, 95), vk::Result::SUCCESS);
-            rig.wait_for(&v, 3);
+            rig.wait_notified(&v, 3);
             Rig::ready_sink(&rig);
             assert_eq!(rig.frame(&v, 105), vk::Result::SUCCESS);
-            rig.wait_for(&v, 4);
+            rig.wait_notified(&v, 4);
             let last = pool.lock().unwrap().last().unwrap();
             assert_eq!(last.source_present, u64::from(generation) * 4 + 4);
             assert_eq!(rig.texel(&pool, last.index as usize)[2], 105);
@@ -4676,7 +4723,7 @@ mod tests {
         let v = old.unwrap();
         rig.second.fail_upload.store(true, Ordering::Release);
         assert_eq!(rig.frame(&v, 150), vk::Result::SUCCESS);
-        rig.wait_for(&v, 5);
+        rig.wait_notified(&v, 5);
         assert!(rig.stopped().contains("showing a frame failed"));
         assert!(unsafe { destroy(Rig::handle(&v)) });
         rig.second.shutdown();
@@ -4731,6 +4778,142 @@ mod tests {
         }
         assert_eq!(WAITED.with_borrow(Clone::clone), vec![source], "teardown never waits the reset but unsubmitted host fence");
         rig.second.shutdown();
+    }
+
+    #[test]
+    fn bridge_reuse_waits_for_the_source_fence_too() {
+        thread_local! {
+            static FNS: std::cell::RefCell<Option<ash::DeviceFnV1_0>> = const { std::cell::RefCell::new(None) };
+            static SOURCE: std::cell::Cell<vk::Fence> = const { std::cell::Cell::new(vk::Fence::null()) };
+        }
+        unsafe extern "system" fn status(d: vk::Device, fence: vk::Fence) -> vk::Result {
+            if fence == SOURCE.get() {
+                return vk::Result::NOT_READY;
+            }
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().get_fence_status)(d, fence) }
+        }
+        let Some(rig) = Rig::with_sink() else { return };
+        FNS.set(Some(rig.game.fp_v1_0().clone()));
+        let mut v = rig.unstarted(&[(c"vkGetFenceStatus", status as *const () as _)]);
+        v.copy_queue = Some(crate::gpu2_copy::Queue { family: 0, queue: rig.queue, lock: crate::shared_queue::SharedQueue::new(0, 0) });
+        assert_eq!(rig.frame(&v, 57), vk::Result::SUCCESS);
+        let (k, seq, source) = {
+            let inner = v.lock();
+            let k = inner.slot_seq.iter().position(|&s| s != 0).unwrap();
+            (k, inner.slot_seq[k], inner.copy.as_ref().unwrap().slots[k].source)
+        };
+        assert!(v.fence_done(k), "transfer completed");
+        v.ring.done(k, true);
+        for _ in 1..SLOTS {
+            v.ring.claim(|slot| slot != k).unwrap();
+        }
+        // Simulate the permitted host observation: transfer done, source fence not yet signaled.
+        SOURCE.set(source);
+        assert_eq!(rig.frame(&v, 68), vk::Result::SUCCESS);
+        let after = v.lock().slot_seq[k];
+        SOURCE.set(vk::Fence::null());
+        v.release_second();
+        unsafe {
+            v.free_game();
+        }
+        rig.second.shutdown();
+        assert_eq!(after, seq, "a pending source fence prevents slot reuse even after transfer completion");
+    }
+
+    #[test]
+    fn bridge_game_resources_are_destroyed_after_device_loss() {
+        thread_local! {
+            static FNS: std::cell::RefCell<Option<ash::DeviceFnV1_0>> = const { std::cell::RefCell::new(None) };
+            static POOLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn wait(_: vk::Device, _: u32, _: *const vk::Fence, _: vk::Bool32, _: u64) -> vk::Result {
+            vk::Result::ERROR_DEVICE_LOST
+        }
+        unsafe extern "system" fn pool(d: vk::Device, p: vk::CommandPool, a: *const vk::AllocationCallbacks) {
+            POOLS.set(POOLS.get() + 1);
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().destroy_command_pool)(d, p, a) };
+        }
+        let Some(rig) = Rig::with_sink() else { return };
+        FNS.set(Some(rig.game.fp_v1_0().clone()));
+        let mut v = rig.unstarted(&[(c"vkWaitForFences", wait as *const () as _), (c"vkDestroyCommandPool", pool as *const () as _)]);
+        v.copy_queue = Some(crate::gpu2_copy::Queue { family: 0, queue: rig.queue, lock: crate::shared_queue::SharedQueue::new(0, 0) });
+        assert_eq!(rig.frame(&v, 57), vk::Result::SUCCESS);
+        // The real submissions are idle; only the teardown's result is injected.
+        v.release_second();
+        POOLS.set(0);
+        // This injected result must not latch unrelated tests' process-wide loss state.
+        crate::note_secondary_device(rig.game.handle(), true);
+        unsafe {
+            v.free_game();
+        }
+        crate::note_secondary_device(rig.game.handle(), false);
+        let freed = POOLS.get();
+        if freed == 0 {
+            // Clean up a deliberately failed regression without repeating the injected loss.
+            v.game = rig.game.clone();
+            unsafe {
+                v.free_game();
+            }
+        }
+        rig.second.shutdown();
+        assert_eq!(freed, 2, "both the source and DMA command pools are freed on device loss");
+    }
+
+    #[test]
+    fn bridge_sink_upload_timeout_stops_before_reusing_the_reader() {
+        static FNS: Mutex<Option<ash::DeviceFnV1_0>> = Mutex::new(None);
+        static TARGET: AtomicU64 = AtomicU64::new(0);
+        static INJECTED: AtomicBool = AtomicBool::new(false);
+        static RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        unsafe extern "system" fn submit(q: vk::Queue, n: u32, infos: *const vk::SubmitInfo, fence: vk::Fence) -> vk::Result {
+            if n > 0 {
+                let info = unsafe { &*infos };
+                if info.command_buffer_count > 0 && info.signal_semaphore_count == 0 {
+                    TARGET.store(fence.as_raw(), Ordering::Release);
+                }
+            }
+            let f = FNS.lock().unwrap().as_ref().unwrap().queue_submit;
+            unsafe { f(q, n, infos, fence) }
+        }
+        unsafe extern "system" fn wait(d: vk::Device, n: u32, fences: *const vk::Fence, all: vk::Bool32, timeout: u64) -> vk::Result {
+            let f = FNS.lock().unwrap().as_ref().unwrap().wait_for_fences;
+            let result = unsafe { f(d, n, fences, all, timeout) };
+            if result == vk::Result::SUCCESS
+                && n == 1
+                && unsafe { (*fences).as_raw() } == TARGET.load(Ordering::Acquire)
+                && !INJECTED.swap(true, Ordering::AcqRel)
+            {
+                return vk::Result::from_raw(RESULT.load(Ordering::Acquire));
+            }
+            result
+        }
+        for error in [vk::Result::TIMEOUT, vk::Result::NOT_READY] {
+            let Some(mut rig) = Rig::with_sink_options("/nowhere/nf-timeout.sock", true) else { return };
+            *FNS.lock().unwrap() = Some(rig.second.device.fp_v1_0().clone());
+            TARGET.store(0, Ordering::Release);
+            INJECTED.store(false, Ordering::Release);
+            RESULT.store(error.as_raw(), Ordering::Release);
+            unsafe {
+                let overrides = [(c"vkQueueSubmit", submit as *const () as *const std::ffi::c_void), (c"vkWaitForFences", wait as *const () as _)];
+                let device = ash::Device::load_with(
+                    |name| overrides.iter().find(|(n, _)| *n == name).map_or_else(|| raw_gdpa(rig.other.0.handle(), name.as_ptr()), |(_, f)| *f),
+                    rig.other.0.handle(),
+                );
+                Arc::get_mut(&mut rig.second).unwrap().device = device;
+            }
+            let v = rig.create(&rig.info(vk::SwapchainKHR::null()), None).unwrap();
+            Rig::ready_sink(&rig);
+            assert_eq!(rig.frame(&v, 57), vk::Result::SUCCESS);
+            rig.wait_for(&v, 1);
+            // Closing here also bounds the old implementation, which would keep presenting.
+            v.ring.close();
+            v.release_second();
+            let failed = rig.second.failed();
+            assert!(unsafe { destroy(Rig::handle(&v)) });
+            rig.second.shutdown();
+            assert!(INJECTED.load(Ordering::Acquire), "post-submit fault exercised");
+            assert!(failed.is_some_and(|s| s.contains("showing a frame failed")), "post-submit {error:?} must retire the presenter");
+        }
     }
 
     /// A blocked DMA engine cannot block the game's graphics queue. Both fences and real

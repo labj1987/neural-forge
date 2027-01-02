@@ -1,7 +1,7 @@
 # Bridge queue and upload experiment — 1 January 2027
 
-Worktree `gpu2-sink`, issue #63 / PR #107. Independently implemented from architectural ideas in
-`.ref/spatialhub-bridge.md`; no SpatialHub source was reused. No new dependency or network fetch.
+Worktree `gpu2-sink`, issue #63 / PR #107. The ideas came from the-cave-dweller's report in #63; the code
+is our own. No new dependency.
 
 The implementation keeps image transitions on the existing present queues, with device-local buffer
 copies on those queues and host transfers on private transfer-only queues. Concurrent local buffers
@@ -40,7 +40,10 @@ builds/pan in `target/bridge-after/release`; no full layer suite is run on NVIDI
 
 ## Results
 
-Pending the external build and card queues. No speedup is claimed before measurements finish.
+No speed figures yet. On one RTX 5070 the program checks pass (copy on the transfer queue, upload beside the model,
+resize, viewer restart, consumer killed while holding a frame), but every timed case was rejected: both logical devices
+share one card, and far fewer frames were edited than delivered, with the code before this change as well. The gain has
+to be measured on two cards.
 
 ## Scope
 
