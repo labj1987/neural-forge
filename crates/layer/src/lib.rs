@@ -1133,6 +1133,7 @@ impl NeuralForgeInstanceHooks {
                                     properties2: instance.properties2,
                                     flow: None,
                                     shared,
+                                    post_lock: None,
                                     bda_ext: false,
                                     amd: true,
                                 };
@@ -1259,6 +1260,7 @@ impl NeuralForgeInstanceHooks {
                                         properties2: instance.properties2,
                                         flow,
                                         shared,
+                                        post_lock: None,
                                         bda_ext: requests_extension(info, c"VK_EXT_buffer_device_address"),
                                         amd: false,
                                     };

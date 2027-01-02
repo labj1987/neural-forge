@@ -730,6 +730,7 @@ impl Offload {
             properties2: game.properties2,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: false,
         };

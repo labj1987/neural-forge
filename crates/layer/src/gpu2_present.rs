@@ -1288,6 +1288,8 @@ struct Inner {
     pool: Option<(u32, vk::CommandPool, Vec<vk::CommandBuffer>)>,
     /// Per slot: the frame its last submitted copy carries (0: none submitted yet).
     slot_seq: [u64; SLOTS],
+    /// Acquire waits reserve fences against reuse, as Ring::wait_copies does for the presenter.
+    acquire_waits: [u32; SLOTS],
     presenter: Option<std::thread::JoinHandle<SecondSide>>,
     /// The second device's side once the presenter was joined ([`Virtual::retire`]).
     second_side: Option<SecondSide>,
@@ -1298,9 +1300,7 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Signal {
     pub queue: vk::Queue,
-    /// The family of `queue` on the game's device: the game's window's command pool is made there.
-    pub family: u32,
-    pub lock: Arc<Mutex<()>>,
+    pub lock: &'static crate::shared_queue::SharedQueue,
 }
 
 /// The swapchain the game gets: images on its device, and the hand-off to the second.
@@ -1319,7 +1319,9 @@ pub(crate) struct Virtual {
     second: Arc<Second>,
     signal: Signal,
     /// The game's own window: a real swapchain of the game's device for this surface, with one frame shown in it.
-    window: Mutex<Option<vk::SwapchainKHR>>,
+    window: Mutex<Option<(vk::SwapchainKHR, bool)>>,
+    /// Resource lease: acquire may drop `inner` while waiting, but teardown cannot free its fences or images.
+    game_use: RwLock<()>,
     inner: Mutex<Inner>,
 }
 
@@ -1707,6 +1709,7 @@ impl Virtual {
                     cursor: 0,
                     pool: None,
                     slot_seq: [0; SLOTS],
+                    acquire_waits: [0; SLOTS],
                     presenter: None,
                     second_side: Some(side),
                     retired: false,
@@ -1720,6 +1723,7 @@ impl Virtual {
                 second: second.clone(),
                 signal: game.signal.clone(),
                 window: Mutex::new(None),
+                game_use: RwLock::new(()),
             })
         }
     }
@@ -1730,8 +1734,8 @@ impl Virtual {
     /// # Safety
     /// `sc` is a real swapchain of the game's device for this surface and nothing of it is in use.
     pub(crate) unsafe fn set_window(&self, sc: vk::SwapchainKHR) {
-        let old = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(sc);
-        if let Some(old) = old {
+        let old = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace((sc, false));
+        if let Some((old, _)) = old {
             // SAFETY: as the contract; the game's device is live until it is destroyed.
             unsafe { ash::khr::swapchain::Device::new(&self.second.instance, &self.game).destroy_swapchain(old, None) };
         }
@@ -1740,7 +1744,19 @@ impl Virtual {
     /// The window swapchain, taken (null without one): the game recreated its swapchain, and this one is destroyed
     /// once its successor -- made with it as `oldSwapchain` -- is.
     pub(crate) fn take_window(&self) -> vk::SwapchainKHR {
-        self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_else(vk::SwapchainKHR::null)
+        self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().map_or(vk::SwapchainKHR::null(), |(sc, _)| sc)
+    }
+
+    /// The window gets its one frame from the game's first present, whose queue the game synchronizes.
+    /// Taking/replacing the window waits for this call, so it cannot be destroyed while being shown.
+    pub(crate) fn show_window(&self, show: impl FnOnce(vk::SwapchainKHR) -> Result<(), String>) {
+        let mut window = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((sc, shown)) = window.as_mut().filter(|(_, shown)| !*shown) {
+            *shown = true;
+            if let Err(why) = show(*sc) {
+                self.shared.fail(&self.second, format!("the game's window could not show its one frame: {why}"));
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1788,39 +1804,50 @@ impl Virtual {
 
     /// `vkAcquireNextImageKHR`: the next image the game may render into, its semaphore and fence signalled.
     pub(crate) fn acquire(&self, timeout: u64, semaphore: vk::Semaphore, fence: vk::Fence) -> ash::prelude::VkResult<u32> {
+        let _lease = self.game_use.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner = self.lock();
-        if inner.retired {
-            return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
-        }
-        match verdict(self.shared.status()) {
-            Verdict::Stale(r) => return Err(r),
-            Verdict::Failed => return Err(vk::Result::ERROR_OUT_OF_DATE_KHR),
-            _ => {}
-        }
         let started = Instant::now();
+        let limit = Duration::from_nanos(timeout).min(crate::FENCE_WAIT_TIMEOUT);
         let index = loop {
+            if inner.retired {
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+            }
+            match verdict(self.shared.status()) {
+                Verdict::Stale(r) => return Err(r),
+                Verdict::Failed => return Err(vk::Result::ERROR_OUT_OF_DATE_KHR),
+                _ => {}
+            }
             let seqs = inner.slot_seq;
             let picked = pick_image(&inner.images, inner.cursor, |slot, seq| seqs[slot] != seq || self.fence_done(slot));
             if let Some(i) = picked {
                 break i;
             }
-            let pending: Vec<vk::Fence> =
-                inner.images.iter().filter_map(|s| if let ImageState::Copying { slot, .. } = s { Some(self.stages[*slot].fence) } else { None }).collect();
-            if pending.is_empty() || timeout == 0 {
+            let slots: Vec<usize> = inner.images.iter().filter_map(|s| if let ImageState::Copying { slot, .. } = s { Some(*slot) } else { None }).collect();
+            let left = limit.saturating_sub(started.elapsed());
+            if slots.is_empty() || left.is_zero() {
                 return Err(if timeout == 0 { vk::Result::NOT_READY } else { vk::Result::TIMEOUT });
             }
-            let left = Duration::from_nanos(timeout).saturating_sub(started.elapsed()).min(crate::FENCE_WAIT_TIMEOUT);
-            // SAFETY: the slots' fences on the live game device.
-            match unsafe { self.game.wait_for_fences(&pending, false, left.as_nanos() as u64) } {
-                Ok(()) => {}
-                Err(vk::Result::TIMEOUT) => return Err(vk::Result::TIMEOUT),
+            for &k in &slots {
+                inner.acquire_waits[k] += 1;
+            }
+            let pending: Vec<vk::Fence> = slots.iter().map(|&k| self.stages[k].fence).collect();
+            drop(inner);
+            // The resource lease prevents free, and the reservations prevent reset. Short waits also notice
+            // release, retirement and status changes that do not signal any of these fences.
+            let waited = unsafe { self.game.wait_for_fences(&pending, false, left.min(Duration::from_millis(10)).as_nanos() as u64) };
+            inner = self.lock();
+            for k in slots {
+                inner.acquire_waits[k] -= 1;
+            }
+            match waited {
+                Ok(()) | Err(vk::Result::TIMEOUT) => {}
                 Err(e) => return Err(e),
             }
         };
         if semaphore != vk::Semaphore::null() || fence != vk::Fence::null() {
             let signals = [semaphore];
             let submit = [vk::SubmitInfo::default().signal_semaphores(if semaphore == vk::Semaphore::null() { &[] } else { &signals })];
-            let _queue = self.signal.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _queue = self.signal.lock.guard();
             // SAFETY: the layer's own queue, under its lock; the game's semaphore and fence are unsignalled, as its
             // acquire requires.
             unsafe { self.game.queue_submit(self.signal.queue, if semaphore == vk::Semaphore::null() { &[] } else { &submit }, fence) }?;
@@ -1871,6 +1898,7 @@ impl Virtual {
     /// # Safety
     /// `queue` is the game's, externally synchronized by its present; `waits` are its present's semaphores.
     pub(crate) unsafe fn present(&self, queue: vk::Queue, family: Option<u32>, index: u32, waits: &[vk::Semaphore], present_fence: vk::Fence) -> vk::Result {
+        let _lease = self.game_use.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.shared.game_present();
         let mut inner = self.lock();
         let d = &self.game;
@@ -1889,17 +1917,20 @@ impl Virtual {
         let number = self.ring.count();
         let status = self.shared.status();
         let seqs = inner.slot_seq;
-        let slot = if pool_ok { self.ring.claim(|k| seqs[k] == 0 || self.fence_done(k)) } else { None };
+        let slot = if pool_ok { self.ring.claim(|k| inner.acquire_waits[k] == 0 && (seqs[k] == 0 || self.fence_done(k))) } else { None };
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
         let mut result = vk::Result::SUCCESS;
+        let mut consumed = false;
         match slot {
             Some(k) => {
+                // Its previous copy finished before claim. Once reset, the fence no longer describes that copy;
+                // only a successful submit may publish a new sequence for teardown/acquire to wait on.
+                inner.slot_seq[k] = 0;
                 let cmd = inner.pool.as_ref().map(|(_, _, cmds)| cmds[k]).unwrap_or_default();
                 let fence = self.stages[k].fence;
                 // SAFETY: slot `k` is idle (its last copy finished), so its buffer and fence may be used again.
                 let submitted = unsafe {
                     (|| -> ash::prelude::VkResult<()> {
-                        d.reset_fences(&[fence])?;
                         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
                         let (present, src) = (vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                         let to_src = [layout_barrier(image, present, src, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_READ)];
@@ -1926,11 +1957,13 @@ impl Virtual {
                         d.end_command_buffer(cmd)?;
                         let cmds = [cmd];
                         let submit = [vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&cmds)];
+                        d.reset_fences(&[fence])?;
                         d.queue_submit(queue, &submit, fence)
                     })()
                 };
                 match submitted {
                     Ok(()) => {
+                        consumed = true;
                         let seq = self.ring.filled(k, number);
                         inner.slot_seq[k] = seq;
                         inner.images[index as usize] = ImageState::Copying { slot: k, seq };
@@ -1938,19 +1971,20 @@ impl Virtual {
                     Err(e) => {
                         self.ring.abandon(k);
                         inner.images[index as usize] = ImageState::Free;
+                        self.shared.fail(&self.second, format!("copying the game's frame failed ({e:?})"));
                         result = e;
                     }
                 }
             }
-            None => {
-                if !waits.is_empty() {
-                    let submit = [vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages)];
-                    // SAFETY: the game's queue, synchronized by its present: its semaphores are consumed as a present does.
-                    if let Err(e) = unsafe { d.queue_submit(queue, &submit, vk::Fence::null()) } {
-                        result = e;
-                    }
-                }
-                inner.images[index as usize] = ImageState::Free;
+            None => inner.images[index as usize] = ImageState::Free,
+        }
+        // Failed recordings/submits never consumed the binary present waits. Drain them just as a skipped frame
+        // does, so the game's next signal/reuse is legal. On device loss even this submit may fail.
+        if !consumed && !waits.is_empty() {
+            let submit = [vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages)];
+            // SAFETY: the game's queue, synchronized by its present: its semaphores are consumed as a present does.
+            if let Err(e) = unsafe { d.queue_submit(queue, &submit, vk::Fence::null()) } {
+                result = e;
             }
         }
         if present_fence != vk::Fence::null() {
@@ -2048,6 +2082,7 @@ impl Virtual {
     /// # Safety
     /// The game destroys the swapchain: nothing of its still uses the images.
     unsafe fn free_game(&self) {
+        let _lease = self.game_use.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let d = &self.game;
         let mut inner = self.lock();
         // Drain before free: the copies still running read the images and write the buffers.
@@ -2066,7 +2101,7 @@ impl Virtual {
             if let Some((_, pool, _)) = inner.pool.take() {
                 d.destroy_command_pool(pool, None);
             }
-            if let Some(window) = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            if let Some((window, _)) = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                 ash::khr::swapchain::Device::new(&self.second.instance, d).destroy_swapchain(window, None);
             }
             for s in &self.stages {
@@ -3798,10 +3833,30 @@ mod tests {
                 instance: &self.instance,
                 physical: self.physical,
                 // The test's one queue, used by one thread: the game's and the layer's own.
-                signal: Signal { queue: self.queue, family: 0, lock: Arc::default() },
+                signal: Signal { queue: self.queue, lock: crate::shared_queue::SharedQueue::new(0, 0) },
                 import: self.import,
             };
             unsafe { Virtual::create(&game, &self.second, info, old) }.map(|h| lookup(h).expect("registered"))
+        }
+
+        /// A real, unregistered swapchain whose presenter has not started: deterministic driver-fault tests.
+        fn unstarted(&self, overrides: &[(&std::ffi::CStr, *const std::ffi::c_void)]) -> Virtual {
+            unsafe {
+                let game = ash::Device::load_with(
+                    |name| overrides.iter().find(|(n, _)| *n == name).map_or_else(|| raw_gdpa(self.game.handle(), name.as_ptr()), |(_, f)| *f),
+                    self.game.handle(),
+                );
+                let info = self.info(vk::SwapchainKHR::null());
+                let (sc, images, _) = self.second.create_swapchain(&info, vk::SwapchainKHR::null()).unwrap();
+                let gd = GameDevice {
+                    device: &game,
+                    instance: &self.instance,
+                    physical: self.physical,
+                    signal: Signal { queue: self.queue, lock: crate::shared_queue::SharedQueue::new(0, 0) },
+                    import: self.import,
+                };
+                Virtual::build(&gd, &self.second, &info, u64::from(EXTENT.width * EXTENT.height * 4), sc, images, 0).unwrap()
+            }
         }
 
         fn handle(v: &Arc<Virtual>) -> vk::SwapchainKHR {
@@ -3815,6 +3870,10 @@ mod tests {
 
         /// [`Self::frame`], presented as on a queue of `family` (as the layer knows it).
         fn frame_on(&self, v: &Virtual, shade: u8, family: Option<u32>) -> vk::Result {
+            self.frame_with(v, shade, |index, waits| unsafe { v.present(self.queue, family, index, waits, vk::Fence::null()) })
+        }
+
+        fn frame_with(&self, v: &Virtual, shade: u8, present: impl FnOnce(u32, &[vk::Semaphore]) -> vk::Result) -> vk::Result {
             unsafe {
                 let d = &self.game;
                 let index = match v.acquire(5_000_000_000, self.semaphores[0], vk::Fence::null()) {
@@ -3851,7 +3910,7 @@ mod tests {
                 let submit =
                     [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
                 d.queue_submit(self.queue, &submit, vk::Fence::null()).unwrap();
-                let r = v.present(self.queue, family, index, &[self.semaphores[1]], vk::Fence::null());
+                let r = present(index, &[self.semaphores[1]]);
                 // The test's one command buffer is recorded again for the next frame.
                 d.queue_wait_idle(self.queue).unwrap();
                 r
@@ -4592,18 +4651,207 @@ mod tests {
         assert!(pool.lock().unwrap().reclaim(true).is_ok(), "nothing was offered, so the pool is given back");
     }
 
-    /// The game's window under the sink: made on the game's device with the headless surface, recreated twice with
-    /// the predecessor named as `oldSwapchain` and destroyed after each, all under validation. The layer's own queue
-    /// needs the offload's choice, which these tests do not set, so the record is given the rig's as that.
+    /// Fail each fallible driver call of a reused copy slot. The present waits must still be consumed, the
+    /// maintenance fence must signal, and teardown must never wait on a reset fence with no submission.
+    #[test]
+    fn a_failed_reused_copy_drains_the_game_waits_and_has_no_pending_fence() {
+        thread_local! {
+            static FAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+            static DRAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static FNS: std::cell::RefCell<Option<ash::DeviceFnV1_0>> = const { std::cell::RefCell::new(None) };
+        }
+        fn fails(k: u8) -> bool {
+            FAIL.with(|f| {
+                if f.get() == k {
+                    f.set(0);
+                    true
+                } else {
+                    false
+                }
+            })
+        }
+        unsafe extern "system" fn begin(cmd: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo) -> vk::Result {
+            if fails(1) {
+                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().begin_command_buffer)(cmd, info) }
+        }
+        unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
+            if fails(2) {
+                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().end_command_buffer)(cmd) }
+        }
+        unsafe extern "system" fn reset(d: vk::Device, n: u32, fences: *const vk::Fence) -> vk::Result {
+            if fails(3) {
+                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().reset_fences)(d, n, fences) }
+        }
+        unsafe extern "system" fn submit(q: vk::Queue, n: u32, infos: *const vk::SubmitInfo, fence: vk::Fence) -> vk::Result {
+            if n > 0 {
+                let info = unsafe { &*infos };
+                if info.command_buffer_count > 0 && fails(4) {
+                    return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+                if info.command_buffer_count == 0 && info.wait_semaphore_count > 0 {
+                    DRAINS.with(|n| n.set(n.get() + 1));
+                }
+            }
+            unsafe { FNS.with_borrow(|f| f.as_ref().unwrap().queue_submit)(q, n, infos, fence) }
+        }
+        let Some(rig) = Rig::new() else { return };
+        FNS.set(Some(rig.game.fp_v1_0().clone()));
+        for step in 1..=4 {
+            let v = rig.unstarted(&[
+                (c"vkBeginCommandBuffer", begin as *const () as _),
+                (c"vkEndCommandBuffer", end as *const () as _),
+                (c"vkResetFences", reset as *const () as _),
+                (c"vkQueueSubmit", submit as *const () as _),
+            ]);
+            assert_eq!(rig.frame(&v, 50), vk::Result::SUCCESS);
+            let slot = v.lock().slot_seq.iter().position(|&s| s != 0).unwrap();
+            v.ring.done(slot, true);
+            let fence = unsafe { rig.game.create_fence(&Default::default(), None) }.unwrap();
+            let before = DRAINS.get();
+            FAIL.set(step);
+            assert_eq!(rig.frame_with(&v, 60, |i, waits| unsafe { v.present(rig.queue, Some(0), i, waits, fence) }), vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            assert_eq!(FAIL.get(), 0, "the driver fault at step {step} was exercised");
+            assert_eq!(v.lock().slot_seq[slot], 0, "step {step}: no submitted copy owns the fence");
+            assert_eq!(DRAINS.get(), before + 1, "step {step}: the failed present consumed its waits");
+            assert!(unsafe { rig.game.get_fence_status(fence) }.unwrap(), "the maintenance fence signals after the waits");
+            assert_eq!(v.acquire(0, vk::Semaphore::null(), vk::Fence::null()), Err(vk::Result::ERROR_OUT_OF_DATE_KHR));
+            // The game can signal that same binary semaphore again. The next stale present consumes it too.
+            unsafe {
+                rig.game.queue_submit(rig.queue, &[vk::SubmitInfo::default().signal_semaphores(&[rig.semaphores[1]])], vk::Fence::null()).unwrap();
+                assert_eq!(v.present(rig.queue, Some(0), 0, &[rig.semaphores[1]], vk::Fence::null()), vk::Result::ERROR_OUT_OF_DATE_KHR);
+                rig.game.queue_wait_idle(rig.queue).unwrap();
+                rig.game.destroy_fence(fence, None);
+            }
+            assert_eq!(DRAINS.get(), before + 2, "the next present consumes the game's next signal");
+            v.release_second();
+            unsafe { v.free_game() };
+        }
+    }
+
+    /// Suspend a real-fence wait at a deterministic rendezvous. Present/release/retire must get `inner`, a completed
+    /// reserved fence must not be reset, and teardown must wait for the acquire's resource lease.
+    #[test]
+    fn acquire_wait_leaves_state_unlocked_reserves_fences_and_keeps_resources_alive() {
+        struct Gate {
+            state: Mutex<(bool, bool)>,
+            wake: Condvar,
+        }
+        struct OpenOnDrop(Arc<Gate>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = true;
+                self.0.wake.notify_all();
+            }
+        }
+        static GATE: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
+        unsafe extern "system" fn wait(_: vk::Device, _: u32, _: *const vk::Fence, _: vk::Bool32, timeout: u64) -> vk::Result {
+            let gate = GATE.lock().unwrap().as_ref().unwrap().clone();
+            let mut state = gate.state.lock().unwrap();
+            state.0 = true;
+            gate.wake.notify_all();
+            while !state.1 {
+                state = gate.wake.wait(state).unwrap();
+            }
+            // A simulated timeout, with the actual fences left live for the other host operations.
+            if timeout <= 10_000_000 {
+                vk::Result::TIMEOUT
+            } else {
+                vk::Result::ERROR_UNKNOWN
+            }
+        }
+        let Some(rig) = Rig::new() else { return };
+        let v = rig.unstarted(&[(c"vkWaitForFences", wait as *const () as _)]);
+        assert_eq!(rig.frame(&v, 50), vk::Result::SUCCESS);
+        let (slot, seq) = v.lock().slot_seq.iter().copied().enumerate().find(|(_, seq)| *seq != 0).unwrap();
+        v.ring.done(slot, true);
+        unsafe { rig.game.reset_fences(&[v.stages[slot].fence]) }.unwrap();
+        {
+            let mut inner = v.lock();
+            inner.images.fill(ImageState::Copying { slot, seq });
+        }
+        let gate = Arc::new(Gate { state: Mutex::new((false, false)), wake: Condvar::new() });
+        *GATE.lock().unwrap() = Some(gate.clone());
+        let mut unlocked = false;
+        std::thread::scope(|scope| {
+            let acquired = scope.spawn(|| v.acquire(u64::MAX, vk::Semaphore::null(), vk::Fence::null()));
+            let _open_on_panic = OpenOnDrop(gate.clone());
+            let mut state = gate.state.lock().unwrap();
+            while !state.0 {
+                let (next, timeout) = gate.wake.wait_timeout(state, Duration::from_secs(10)).unwrap();
+                state = next;
+                assert!(!timeout.timed_out(), "the acquire never reached its fence wait");
+            }
+            drop(state);
+            // Signal the reserved copy fence while acquire is inside the wait. A present must still not reset it.
+            unsafe { rig.game.queue_submit(rig.queue, &[], v.stages[slot].fence) }.unwrap();
+            unsafe { rig.game.queue_wait_idle(rig.queue) }.unwrap();
+            if let Ok(inner) = v.inner.try_lock() {
+                unlocked = true;
+                assert!(inner.acquire_waits[slot] > 0);
+                drop(inner);
+                assert!(v.game_use.try_write().is_err(), "the acquire holds a resource lease");
+                // Every other slot is held by a slow presenter; the reserved one is the only idle candidate.
+                v.ring.lock().slots.fill(SlotState::Showing);
+                v.ring.lock().slots[slot] = SlotState::Free;
+                assert_eq!(unsafe { v.present(rig.queue, Some(0), 0, &[], vk::Fence::null()) }, vk::Result::SUCCESS);
+                assert_eq!(v.lock().slot_seq[slot], seq, "present skipped the reserved fence even after it signalled");
+                v.release(&[1]);
+                assert_eq!(v.lock().images[1], ImageState::Free);
+                v.release_second();
+                assert!(v.lock().retired);
+            }
+            let mut state = gate.state.lock().unwrap();
+            state.1 = true;
+            gate.wake.notify_all();
+            drop(state);
+            let result = acquired.join().unwrap();
+            if unlocked {
+                assert_eq!(result, Err(vk::Result::ERROR_OUT_OF_DATE_KHR), "retirement is rechecked after the wait");
+            }
+        });
+        *GATE.lock().unwrap() = None;
+        // Restore the real entry for teardown (the injected wait is only the acquire rendezvous).
+        let mut v = v;
+        v.game = rig.game.clone();
+        v.release_second();
+        unsafe { v.free_game() };
+        assert!(unlocked, "present, release and retire could not take the state lock during acquire's wait");
+    }
+
+    /// Only the graphics/present family supports the game's surface (the NVIDIA topology); the acquire-signalling
+    /// queue's compute family does not. Creation must still succeed, and the first game present must prime exactly
+    /// one window frame, including after recreation. Real lavapipe images, clears and presents run under validation.
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn the_game_window_is_made_resized_and_destroyed() {
-        let Some(rig) = Rig::new() else { return };
+    fn the_game_window_uses_the_first_game_present_not_the_compute_signal_queue() {
+        use vulkan_layer::{DeviceHooks, LayerResult};
+        unsafe extern "system" fn support(physical: vk::PhysicalDevice, family: u32, surface: vk::SurfaceKHR, supported: *mut vk::Bool32) -> vk::Result {
+            if family != 0 {
+                unsafe { *supported = vk::FALSE };
+                return vk::Result::SUCCESS;
+            }
+            unsafe { counting_surface_support(physical, family, surface, supported.cast()) }
+        }
+        unsafe extern "system" fn gipa(instance: vk::Instance, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+            if unsafe { std::ffi::CStr::from_ptr(name) } == c"vkGetPhysicalDeviceSurfaceSupportKHR" {
+                Some(unsafe { std::mem::transmute::<vk::PFN_vkGetPhysicalDeviceSurfaceSupportKHR, unsafe extern "system" fn()>(support) })
+            } else {
+                unsafe { rig_gipa()(instance, name) }
+            }
+        }
+        let Some(rig) = Rig::with_sink() else { return };
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
         let exts = [ash::khr::swapchain::NAME.as_ptr()];
         let create = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
-        // The record's maker stores the instance's gipa from the noted setup: `gpu2_window`'s surface queries.
-        crate::note_native(rig.game.handle(), crate::preupscale::native::Setup::for_test(&rig._entry, &rig.instance, rig.physical, 0));
+        let mut setup = crate::preupscale::native::Setup::for_test(&rig._entry, &rig.instance, rig.physical, 0);
+        setup.gipa = gipa;
+        crate::note_native(rig.game.handle(), setup);
         let mut record = crate::device::NeuralForgeDeviceInfo::new(
             Some(Arc::new(rig.instance.clone())),
             crate::device::SurfaceQueries { caps: None, formats: None },
@@ -4613,26 +4861,57 @@ mod tests {
             &create,
             false,
         );
-        // SAFETY: the one queue the rig's game device was made with.
-        let queue = unsafe { rig.game.get_device_queue(0, 0) };
-        assert_ne!(queue, vk::Queue::null());
-        record.set_gpu2_signal(Signal { queue, family: 0, lock: Arc::new(Mutex::new(())) });
-        let fns = ash::khr::swapchain::Device::new(&rig.instance, &rig.game);
-        let mut prev = vk::SwapchainKHR::null();
+        // The handle is real, but its family is deliberately marked as the non-presenting compute family.
+        // No command may use it for the window (no invalid family ever reaches the driver).
+        record.set_gpu2_signal(Signal { queue: rig.queue, lock: crate::shared_queue::SharedQueue::new(2, 0) });
+        let _ = record.get_device_queue(0, 0);
+        let mut prev: Option<Arc<Virtual>> = None;
         for _ in 0..3 {
-            // SAFETY: the rig's game device and surface are live; `prev` is the window swapchain this call's
-            // predecessor made (null for the first), and the record's next pointers are the driver's own.
-            let sc = unsafe { record.gpu2_window(&rig.info(prev), prev) }.expect("the window's swapchain is made");
-            // SAFETY: `prev` is a real swapchain of the game's device, superseded by `sc`, which named it as its old
-            // one (null for the first round).
-            unsafe {
-                if prev != vk::SwapchainKHR::null() {
-                    fns.destroy_swapchain(prev, None);
+            let old = prev.as_ref().map_or(vk::SwapchainKHR::null(), Rig::handle);
+            let v = rig.create(&rig.info(old), prev.as_ref()).unwrap();
+            let old_window = prev.as_ref().map_or(vk::SwapchainKHR::null(), |v| v.take_window());
+            let before = driver_counts()[5];
+            let window = match unsafe { record.gpu2_window(&rig.info(old_window), old_window) } {
+                Ok(window) => window,
+                Err(why) => {
+                    assert!(unsafe { destroy(Rig::handle(&v)) });
+                    if let Some(prev) = prev.take() {
+                        assert!(unsafe { destroy(Rig::handle(&prev)) });
+                    }
+                    rig.second.shutdown();
+                    panic!("creation must not need the compute family to present: {why}");
                 }
+            };
+            assert_eq!(driver_counts()[5], before, "no surface support query until the game's present");
+            unsafe { v.set_window(window) };
+            if old_window != vk::SwapchainKHR::null() {
+                unsafe { ash::khr::swapchain::Device::new(&rig.instance, &rig.game).destroy_swapchain(old_window, None) };
             }
-            prev = sc;
+            for _ in 0..2 {
+                assert_eq!(
+                    rig.frame_with(&v, 50, |i, waits| {
+                        let handles = [Rig::handle(&v)];
+                        let indices = [i];
+                        match record
+                            .queue_present_khr(rig.queue, &vk::PresentInfoKHR::default().swapchains(&handles).image_indices(&indices).wait_semaphores(waits))
+                        {
+                            LayerResult::Handled(Ok(())) => vk::Result::SUCCESS,
+                            _ => panic!("the virtual present was not handled successfully"),
+                        }
+                    }),
+                    vk::Result::SUCCESS
+                );
+                assert!(v.window.lock().unwrap().unwrap().1, "the present hook primed the window");
+            }
+            assert_eq!(driver_counts()[5], before + 1, "only the first present shows the window");
+            assert!(v.second.failed().is_none());
+            unsafe { rig.game.queue_wait_idle(rig.queue) }.unwrap();
+            if let Some(prev) = prev.take() {
+                assert!(unsafe { destroy(Rig::handle(&prev)) });
+            }
+            prev = Some(v);
         }
-        // SAFETY: `prev` is the last window swapchain, and nothing of it is in use.
-        unsafe { fns.destroy_swapchain(prev, None) };
+        assert!(unsafe { destroy(Rig::handle(&prev.unwrap())) });
+        rig.second.shutdown();
     }
 }

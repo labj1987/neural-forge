@@ -98,6 +98,7 @@ fn amd_finished_card_proof() -> Result<(), String> {
             properties2: crate::vram::Properties2::Core,
             flow: None,
             shared: None,
+            post_lock: None,
             bda_ext: false,
             amd: true,
         };

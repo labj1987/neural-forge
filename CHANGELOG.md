@@ -2,6 +2,9 @@
 
 ## Test build
 
+- With the second-GPU viewer, the game's black window receives input on GPUs whose compute queues cannot present.
+  Swapchain failures and concurrent image acquisition also recover without leaving the game waiting on unused fences.
+
 - The finished frame can go to a viewer program on the second GPU instead of a screen (#63). Set
   `NEURAL_FORGE_SECOND_GPU_SINK=/path/to/viewer.sock` together with the second GPU showing the frame itself; the viewer
   listens on that socket and reads each frame straight from the second GPU's memory, with the game's frame number. It

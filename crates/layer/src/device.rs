@@ -1862,7 +1862,7 @@ impl NeuralForgeDeviceInfo {
         #[cfg(target_arch = "x86_64")]
         let mut gpu2_signal = None;
         #[cfg(target_arch = "x86_64")]
-        if let Some(setup) = native_setup {
+        if let Some(mut setup) = native_setup {
             gipa = Some(setup.gipa);
             // The layer's own second queue, for a swapchain the second GPU shows (never on that GPU's own record).
             if !setup.amd
@@ -1873,7 +1873,7 @@ impl NeuralForgeDeviceInfo {
                 // SAFETY: a queue this device's creation asked for; the loader's dispatch is set on it.
                 let queue = unsafe { device.get_device_queue(setup.family, setup.post_index) };
                 if queue != vk::Queue::null() && unsafe { crate::loader_data::initialize_queue(handle, queue) }.is_ok() {
-                    gpu2_signal = Some(crate::gpu2_present::Signal { queue, family: setup.family, lock: Arc::new(Mutex::new(())) });
+                    gpu2_signal = Some(crate::gpu2_present::Signal { queue, lock: setup.share_post_queue() });
                 }
             }
             // The application's queue the network shares: the same handle the application gets for it.
@@ -2914,8 +2914,8 @@ impl NeuralForgeDeviceInfo {
     }
 
     /// The game's own window: a real swapchain of the game's device on the game's surface, with one black frame shown
-    /// in it. The finished-frame sink takes every present to its consumer, so the window would never get a buffer of
-    /// its own -- and a Wayland window without one has no keyboard and no mouse. One frame, then nothing more.
+    /// in it at the first present. The sink takes every present to its consumer, so the window would never get a
+    /// buffer of its own -- and a Wayland window without one has no keyboard and no mouse. One frame, then nothing more.
     ///
     /// # Safety
     /// `info` is the game's valid create info for this device. `old_window` is the window swapchain the predecessor
@@ -2925,23 +2925,7 @@ impl NeuralForgeDeviceInfo {
         let Some(next) = self.next_create_swapchain_khr else {
             return Err("the game's device has no swapchain creation below the layer".into());
         };
-        let instance = self.instance.clone().ok_or("the game's instance is unknown")?;
         let device = self.device.handle();
-        // The game's instance's own entry, stored when its record was made: no loader is loaded here.
-        let gipa = self.gipa.ok_or("the game's instance's entry is unknown")?;
-        // SAFETY: the stored next-layer gipa serves the game's live instance.
-        let surface = unsafe { crate::gpu2_present::SurfaceFns::load(gipa, instance.handle()) }.ok_or("the game's instance has no VK_KHR_surface queries")?;
-        let presents = |family: u32| {
-            let mut supported = vk::FALSE;
-            // SAFETY: `info.surface` is the game's surface and the fns came from the game's instance.
-            matches!(unsafe { (surface.support)(self.physical_device, family, info.surface, &mut supported) }, vk::Result::SUCCESS) && supported != vk::FALSE
-        };
-        // The layer's own queue on this device, under its lock: the game's queues are the game's to synchronize.
-        let Some(signal) = self.gpu2_signal.as_ref().filter(|s| presents(s.family)) else {
-            return Err("the layer's queue on the game's GPU does not present to its surface".into());
-        };
-        let (queue, family) = (signal.queue, signal.family);
-        let _queue = signal.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let ci = vk::SwapchainCreateInfoKHR::default()
             .surface(info.surface)
             .min_image_count(info.min_image_count.max(2))
@@ -2963,8 +2947,32 @@ impl NeuralForgeDeviceInfo {
         if r != vk::Result::SUCCESS {
             return Err(format!("the window's swapchain could not be made ({r:?})"));
         }
-        let sc = made;
-        let fns = ash::khr::swapchain::Device::new(&instance, &self.device);
+        Ok(made)
+    }
+
+    /// Show the window's single frame on the application's present queue, inside its externally synchronized
+    /// vkQueuePresentKHR call. No extra graphics queue runs beside DLSS; the compute-only acquire queue is never
+    /// asked to present. The clear and present use the same family, so no queue-family ownership transfer is needed.
+    ///
+    /// # Safety
+    /// `sc` is a live window swapchain on this device; `queue` is externally synchronized and belongs to `family`.
+    pub(crate) unsafe fn gpu2_show_window(&self, sc: vk::SwapchainKHR, surface_handle: vk::SurfaceKHR, queue: vk::Queue, family: u32) -> Result<(), String> {
+        let instance = self.instance.as_ref().ok_or("the game's instance is unknown")?;
+        let gipa = self.gipa.ok_or("the game's instance's entry is unknown")?;
+        // SAFETY: stored next-layer entry of this live instance.
+        let surface = unsafe { crate::gpu2_present::SurfaceFns::load(gipa, instance.handle()) }.ok_or("the instance has no surface queries")?;
+        let mut supported = vk::FALSE;
+        if unsafe { (surface.support)(self.physical_device, family, surface_handle, &mut supported) } != vk::Result::SUCCESS || supported == vk::FALSE {
+            return Err("the game's present queue does not present to its surface".into());
+        }
+        let families = unsafe { instance.get_physical_device_queue_family_properties(self.physical_device) };
+        if !families
+            .get(family as usize)
+            .is_some_and(|p| p.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER))
+        {
+            return Err("the game's present queue cannot clear the window image".into());
+        }
+        let fns = ash::khr::swapchain::Device::new(instance, &self.device);
         // SAFETY: the swapchain just made, on the game's device; every object below is this call's.
         let shown = (|| -> Result<(), vk::Result> {
             // SAFETY: the game's live device.
@@ -3063,11 +3071,9 @@ impl NeuralForgeDeviceInfo {
             r
         })();
         if let Err(e) = shown {
-            // SAFETY: the swapchain just made on the game's device; its frame failed, so nothing of it is in use.
-            unsafe { fns.destroy_swapchain(sc, None) };
             return Err(format!("the window's one frame was not shown ({e:?})"));
         }
-        Ok(sc)
+        Ok(())
     }
 
     /// The game's `vkCreateSwapchainKHR` when the second GPU may show the swapchain: `Some` with the layer's own
@@ -3234,6 +3240,12 @@ impl NeuralForgeDeviceInfo {
             if let Some(query) = self.surface_caps {
                 // SAFETY: the next layer's query for the device the surface is used with.
                 unsafe { v.check_window(query, self.physical_device) };
+            }
+            if let Some(family) = family {
+                v.show_window(|window| {
+                    // SAFETY: inside the application's externally synchronized present, on its own queue.
+                    unsafe { self.gpu2_show_window(window, v.surface, queue, family) }
+                });
             }
             // SAFETY: the game's present queue, synchronized by the game for this call; its waits go with the first copy.
             let r = unsafe { v.present(queue, family, index, if k == 0 { waits } else { &[] }, fences.get(k).copied().unwrap_or_default()) };
