@@ -2304,7 +2304,7 @@ unsafe fn present_loop(
     // carries the game's count on, so it does not start at 0.
     let mut prev_ring = ring.tally();
     EDITED.store(0, Ordering::Relaxed);
-    let uploader = match unsafe { upload::Worker::new(second, ring, shared, sources, &side.stages, bytes, game, side.cmd) } {
+    let mut uploader = match unsafe { upload::Worker::new(second, ring, shared, sources, &side.stages, bytes, game, side.cmd) } {
         Ok(worker) => worker,
         Err(why) => {
             crate::log!("[present2] {why}; using serial uploads");
@@ -2688,10 +2688,20 @@ unsafe fn present_loop(
             }
         }
     }
+    // Every exit joins the upload worker before interpreting its close. In particular,
+    // take() may have observed close before the thread's final error publication, or
+    // uploads may have been disabled and the presenter was taking directly from the ring.
+    finish_upload(&mut uploader, shared, second);
     drop(uploader);
     let (shown, skipped) = ring.counts();
     crate::log!("[present2] the swapchain's presenter ended: {shown} frames shown, {skipped} skipped");
     side
+}
+
+fn finish_upload(uploader: &mut Option<upload::Worker>, shared: &Shared, second: &Second) {
+    if let Some(e) = uploader.as_mut().and_then(upload::Worker::finish) {
+        shared.fail(second, format!("uploading the next frame failed ({e:?})"));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3886,7 +3896,16 @@ mod tests {
         /// `windowless`: a null surface will do where the driver has no headless one (NVIDIA), for the sink, which
         /// presents to no window. A rig that cannot be made says SKIP: a test that did not run is not a pass.
         pub(super) fn build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
-            let rig = Self::try_build(import, present_id, windowless);
+            Self::build_features(import, present_id, windowless, false, false)
+        }
+
+        fn build_features(import: bool, present_id: bool, windowless: bool, sink: bool, export: bool) -> Option<Self> {
+            let mut missing_semaphore_fd = false;
+            let rig = Self::try_build(import, present_id, windowless, sink, export, &mut missing_semaphore_fd);
+            if missing_semaphore_fd {
+                println!("SKIP: rig missing VK_KHR_external_semaphore_fd (cross-device semaphore export)");
+                return None;
+            }
             if rig.is_none() {
                 println!("SKIP: no rig on this driver (a headless surface, swapchains, or the extension asked for is missing)");
                 assert_ne!(neural_forge_protocol::env::var("NEURAL_FORGE_REQUIRE_VULKAN").as_deref(), Some("1"), "the required Vulkan rig could not start");
@@ -3894,7 +3913,7 @@ mod tests {
             rig
         }
 
-        fn try_build(import: bool, present_id: bool, windowless: bool) -> Option<Self> {
+        fn try_build(import: bool, present_id: bool, windowless: bool, sink: bool, export: bool, missing_semaphore_fd: &mut bool) -> Option<Self> {
             fn checked<T, E: std::fmt::Debug>(result: Result<T, E>, step: &str) -> Option<T> {
                 result.inspect_err(|e| println!("rig {step}: {e:?}")).ok()
             }
@@ -3955,18 +3974,22 @@ mod tests {
                 // the chain where it is off, so the driver never sees it without the feature on.
                 let mut present_id_features = vk::PhysicalDevicePresentIdFeaturesKHR::default();
                 let feature = crate::preupscale::offload::present_id_feature(&instance, physical, &mut present_id_features);
-                // The finished-frame sink's pool: the timelines and the FD handles its images and semaphores need. Only a
-                // sink's rig needs them: the others run on a driver without them too.
-                // Timeline semaphores are core in the rig's Vulkan 1.3; the legacy extension
-                // name need not be advertised. FD extensions are still explicit requirements.
-                let sink = [ash::khr::external_memory_fd::NAME, ash::khr::external_semaphore_fd::NAME];
+                // Local pools export image memory but use local timelines. Only an actual
+                // cross-device consumer needs semaphore FDs. Windowless says nothing about either.
+                let mut required = vec![ash::khr::swapchain::NAME];
+                if sink {
+                    required.push(ash::khr::external_memory_fd::NAME);
+                }
+                if export {
+                    required.push(ash::khr::external_semaphore_fd::NAME);
+                }
                 let listed = checked(instance.enumerate_device_extension_properties(physical), "device extensions")?;
-                let sinks = sink.iter().all(|n| listed.iter().any(|e| e.extension_name_as_c_str() == Ok(n)));
-                if windowless && !sinks {
-                    println!(
-                        "rig missing FD extension: {:?}",
-                        sink.iter().filter(|n| !listed.iter().any(|e| e.extension_name_as_c_str() == Ok(**n))).collect::<Vec<_>>()
-                    );
+                let missing: Vec<_> = required.iter().copied().filter(|n| !crate::gpu2_sink::test_has_extension(&listed, n)).collect();
+                if !missing.is_empty() {
+                    *missing_semaphore_fd = missing == [ash::khr::external_semaphore_fd::NAME];
+                    println!("rig missing extension: {missing:?}");
+                    ash::khr::surface::Instance::new(&entry, &instance).destroy_surface(surface, None);
+                    instance.destroy_instance(None);
                     return None;
                 }
                 let mut timelines = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
@@ -3975,10 +3998,7 @@ mod tests {
                 let transfer = crate::transfer_queues(&families, &base);
                 let mut make = |id: bool| {
                     let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
-                    let mut exts = vec![ash::khr::swapchain::NAME.as_ptr()];
-                    if sinks {
-                        exts.extend(sink.iter().map(|n| n.as_ptr()));
-                    }
+                    let mut exts: Vec<_> = required.iter().map(|n| n.as_ptr()).collect();
                     if import {
                         exts.push(crate::EXTERNAL_MEMORY_HOST_EXTENSION.as_ptr());
                     }
@@ -3987,7 +4007,7 @@ mod tests {
                     }
                     let qs = transfer.as_ref().map_or(queues.as_slice(), |q| q.infos.as_slice());
                     let mut info = vk::DeviceCreateInfo::default().queue_create_infos(qs).enabled_extension_names(&exts);
-                    if sinks {
+                    if sink {
                         info = info.push_next(&mut timelines);
                     }
                     if id {
@@ -4103,8 +4123,12 @@ mod tests {
 
         /// Buffer-only sink tests need no surface; the one-frame window test needs a real headless surface.
         fn build_sink(path: &'static str, upload: bool, windowless: bool) -> Option<Self> {
+            Self::build_sink_export(path, upload, windowless, false)
+        }
+
+        fn build_sink_export(path: &'static str, upload: bool, windowless: bool, export: bool) -> Option<Self> {
             unsafe {
-                let mut rig = Self::build(false, false, windowless)?;
+                let mut rig = Self::build_features(false, false, windowless, true, export)?;
                 let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
                 let exts = [ash::khr::swapchain::NAME.as_ptr()];
                 let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&exts);
@@ -4141,8 +4165,8 @@ mod tests {
                     true,
                     Some(channel),
                 );
-                // Lavapipe answers the timeline query with export=false, so the test's pool does not need it.
-                second.sink_no_export = true;
+                // Local consumers use local timelines even on a card capable of exporting.
+                second.sink_no_export = !export;
                 second.upload = upload;
                 // The rig's sink has a path (the session needs one) and no consumer.
                 crate::gpu2_sink::set_sink_path(Some(path));
@@ -5130,7 +5154,10 @@ mod tests {
                     .expect("the viewer starts"),
             )
         };
-        let mut rig = Rig::with_sink_at(path).expect("a GPU");
+        let Some(mut rig) = Rig::build_sink_export(path, false, true, true) else {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        };
         if let Some(copy) = rig.dma {
             Arc::get_mut(&mut rig.second).unwrap().upload = Some(crate::gpu2_copy::Queue {
                 family: copy.family,

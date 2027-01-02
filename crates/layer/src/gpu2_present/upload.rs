@@ -152,6 +152,9 @@ impl Worker {
                 let mut state = c.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Err(e) = result {
                     state.error = Some(e);
+                    // Includes source-fence queries/waits, not just the upload submit/wait.
+                    // Publish under the same lock take() uses before waking a closed-ring reader.
+                    ring_worker.close();
                 }
                 state.stopped = true;
                 c.wake.notify_all();
@@ -255,10 +258,10 @@ impl Worker {
         state.free.push(id);
         self.control.wake.notify_all();
     }
-}
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+    /// Join before deciding whether a closed ring means retirement. The presenter may have
+    /// disabled uploads and be reading the ring directly when the last upload fails.
+    pub fn finish(&mut self) -> Option<vk::Result> {
         self.control.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stopped = true;
         self.control.wake.notify_all();
         self.ring.wake.notify_all();
@@ -268,6 +271,13 @@ impl Drop for Worker {
         if let Some(loaded) = self.control.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ready.take() {
             self.ring.done(loaded.frame.slot, false);
         }
+        self.control.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.finish();
         // resources drop after the thread has ended and every current graphics copy was waited for.
     }
 }
@@ -417,6 +427,73 @@ unsafe fn run(
 mod tests {
     use super::super::tests::Rig;
     use super::*;
+
+    // Reproduce the close/publication interleaving deterministically. The presenter's
+    // selected take path sees a closed ring while the worker has not yet stored its
+    // final result. Joining at the common loop exit must still report that result.
+    fn closed_upload(enabled: bool, error: Option<vk::Result>) {
+        let Some(rig) = Rig::build(false, false, true) else { return };
+        let second = &rig.second;
+        let queue = Queue { family: second.family, queue: second.queue, lock: crate::shared_queue::SharedQueue::new(second.family, 0) };
+        let ring = Arc::new(Ring::new(0));
+        let shared = Shared::new();
+        let control = Arc::new(Control {
+            state: Mutex::new(State { free: vec![1, 0], ready: None, waiting: false, refresh: false, stopped: false, enabled, error: None }),
+            wake: Condvar::new(),
+        });
+        let resources = Arc::new(unsafe { Resources::new(second, queue, 4096, vk::CommandBuffer::null()) }.unwrap());
+        let (closed, observed) = std::sync::mpsc::channel();
+        let (publish, proceed) = std::sync::mpsc::channel();
+        let (worker_ring, worker_control) = (ring.clone(), control.clone());
+        let thread = std::thread::spawn(move || {
+            worker_ring.close();
+            closed.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut state = worker_control.state.lock().unwrap();
+            state.error = error;
+            state.stopped = true;
+            worker_control.wake.notify_all();
+        });
+        let mut uploader = Some(Worker { control, resources, ring: ring.clone(), thread: Some(thread), game: second.device.clone(), fences: Vec::new() });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        // These are the two closed-ring exits in present_loop, before final publication.
+        if enabled {
+            assert!(uploader.as_ref().unwrap().take().unwrap().is_none());
+            assert!(ring.lock().closed);
+        } else {
+            assert_eq!(ring.take(Duration::ZERO, |_| panic!("closed ring queries no fences")), Ok(Take::Closed));
+        }
+        publish.send(()).unwrap();
+        super::super::finish_upload(&mut uploader, &shared, second);
+        drop(uploader);
+        match error {
+            Some(e) => {
+                assert_eq!(second.failed().as_deref(), Some(format!("uploading the next frame failed ({e:?})").as_str()));
+                assert_eq!(shared.status(), vk::Result::ERROR_OUT_OF_DATE_KHR, "the game must recreate its virtual swapchain");
+            }
+            None => {
+                assert!(second.failed().is_none(), "ordinary retirement must not latch a failure");
+                assert_eq!(shared.status(), vk::Result::SUCCESS);
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_closed_upload_reports_failure_with_worker_enabled() {
+        closed_upload(true, Some(vk::Result::ERROR_DEVICE_LOST));
+    }
+
+    #[test]
+    fn bridge_closed_upload_reports_failure_with_worker_disabled() {
+        closed_upload(false, Some(vk::Result::TIMEOUT));
+    }
+
+    #[test]
+    fn bridge_closed_upload_normal_retire_reports_no_failure() {
+        for enabled in [false, true] {
+            closed_upload(enabled, None);
+        }
+    }
 
     #[test]
     fn bridge_refresh_returns_when_the_newer_source_is_abandoned() {

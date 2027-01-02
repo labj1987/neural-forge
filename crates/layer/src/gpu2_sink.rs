@@ -13,6 +13,16 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Test-only simulation of Ubuntu's driver without semaphore FD support. Never changes
+/// production admission, and never hides any other extension or a Vulkan setup failure.
+#[cfg(test)]
+pub(crate) fn test_has_extension(listed: &[ash::vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
+    if name == ash::khr::external_semaphore_fd::NAME && neural_forge_protocol::env::var("NEURAL_FORGE_TEST_HIDE_SEMAPHORE_FD").as_deref() == Some("1") {
+        return false;
+    }
+    listed.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
+}
+
 /// The images of a pool: CONFIG's `image_count` and the three IMAGE packets.
 pub const IMAGES: usize = 3;
 /// The design's tuple usage (CONFIG's `usage`, queried and created exactly).
@@ -262,9 +272,8 @@ impl Pool {
         Self::with_export(device, instance, physical, family, queue, extent, format, generation, budget, true)
     }
 
-    /// The same pool where the GPU cannot export timelines: for the lavapipe test runs (their GPU answers
-    /// the OPAQUE_FD timeline query with export=false), and for the presenter's sink target while the sink's
-    /// consumer is in the same process as the pool.
+    /// The same pool with local timelines, even on a GPU capable of exporting them: for
+    /// the presenter's sink tests whose consumer uses the pool in the same process.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_without_export(
@@ -281,7 +290,7 @@ impl Pool {
         Self::with_export(device, instance, physical, family, queue, extent, format, generation, budget, false)
     }
 
-    /// [`Self::new`], with the timeline-export requirement the caller chooses.
+    /// [`Self::new`], with exported or local timelines as the caller chooses.
     #[allow(clippy::too_many_arguments)]
     pub fn with_export(
         device: &ash::Device,
@@ -334,7 +343,8 @@ impl Pool {
         let mut ext_props = vk::ExternalSemaphoreProperties::default();
         // SAFETY: `physical` is of `instance`; `ext_query` chains `kind`.
         unsafe { instance.get_physical_device_external_semaphore_properties(physical, &ext_query, &mut ext_props) };
-        let timeline_export = ext_props.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+        let timeline_export = require_export
+            && ext_props.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
             && ext_props.compatible_handle_types.contains(SEM_HANDLE);
         if require_export && !timeline_export {
             return Err("the GPU cannot export timeline semaphores as OPAQUE_FD (SYNC carries their FDs)".into());
@@ -755,32 +765,50 @@ mod tests {
     fn new_pool(device: &ash::Device, instance: &ash::Instance, physical: vk::PhysicalDevice, family: u32, budget: u64) -> Pool {
         // SAFETY: `family` is a family of the device's.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        Pool::new_without_export(device, instance, physical, family, queue, EXTENT, FORMAT, 7, budget).expect("the pool builds on this GPU")
+        let pool = Pool::new_without_export(device, instance, physical, family, queue, EXTENT, FORMAT, 7, budget).expect("the pool builds on this GPU");
+        assert!(!pool.timeline_export, "local pool tests must not implicitly require semaphore FD support");
+        pool
     }
 
-    /// A device with the timeline feature and the three export extensions the pool's objects need
-    /// (`test_device` enables neither). `None` where the GPU lacks them, so the test skips.
+    /// A local pool needs image-memory FDs and core timeline semaphores, but no semaphore FDs.
     pub(super) fn sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
-        let made = try_sink_device();
+        sink_device_with_export(false)
+    }
+
+    fn sink_device_with_export(export: bool) -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
+        let mut missing_semaphore_fd = false;
+        let made = try_sink_device(export, &mut missing_semaphore_fd);
+        if missing_semaphore_fd {
+            println!("SKIP: sink device missing VK_KHR_external_semaphore_fd (semaphore FD export/import)");
+            return None;
+        }
         if made.is_none() {
             println!("SKIP: no device with timeline semaphores and the memory and semaphore file descriptors");
+            assert_ne!(neural_forge_protocol::env::var("NEURAL_FORGE_REQUIRE_VULKAN").as_deref(), Some("1"), "the required Vulkan sink device could not start");
         }
         made
     }
 
-    fn try_sink_device() -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
+    fn try_sink_device(export: bool, missing_semaphore_fd: &mut bool) -> Option<(ash::Entry, ash::Instance, vk::PhysicalDevice, ash::Device, u32)> {
         // SAFETY: the loaded entry; the instance and device handles are created here. The entry is returned so its
         // library handle outlives them.
         let made = unsafe {
             let entry = ash::Entry::load().ok()?;
             let (instance, _surface) = crate::composition::gpu::test_instance(&entry)?;
             let physical = *instance.enumerate_physical_devices().ok()?.first()?;
-            let names = [
-                ash::khr::external_memory_fd::NAME.as_ptr(),
-                ash::khr::external_semaphore_fd::NAME.as_ptr(),
-                ash::khr::timeline_semaphore::NAME.as_ptr(),
-                ash::khr::swapchain::NAME.as_ptr(),
-            ];
+            let mut required = vec![ash::khr::external_memory_fd::NAME, ash::khr::swapchain::NAME];
+            if export {
+                required.push(ash::khr::external_semaphore_fd::NAME);
+            }
+            let listed = instance.enumerate_device_extension_properties(physical).ok()?;
+            let missing: Vec<_> = required.iter().copied().filter(|n| !test_has_extension(&listed, n)).collect();
+            if !missing.is_empty() {
+                *missing_semaphore_fd = missing == [ash::khr::external_semaphore_fd::NAME];
+                println!("sink device missing extension: {missing:?}");
+                instance.destroy_instance(None);
+                return None;
+            }
+            let names: Vec<_> = required.iter().map(|n| n.as_ptr()).collect();
             let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
             let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
@@ -1058,12 +1086,7 @@ mod tests {
         // SAFETY: the instance is live, the family is its own, and the timeline feature and the exports are enabled.
         let device = unsafe {
             let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-            let names = [
-                ash::khr::external_memory_fd::NAME.as_ptr(),
-                ash::khr::external_semaphore_fd::NAME.as_ptr(),
-                ash::khr::timeline_semaphore::NAME.as_ptr(),
-                ash::khr::swapchain::NAME.as_ptr(),
-            ];
+            let names = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
             let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
             instance.create_device(physical, &info, None).expect("the two-queue device builds")
@@ -1200,12 +1223,7 @@ mod tests {
         }
         // Its own device of the same family with two queues: `sink_device`'s asks for one.
         let (device, consumer_queue) = unsafe {
-            let names = [
-                ash::khr::external_memory_fd::NAME.as_ptr(),
-                ash::khr::external_semaphore_fd::NAME.as_ptr(),
-                ash::khr::timeline_semaphore::NAME.as_ptr(),
-                ash::khr::swapchain::NAME.as_ptr(),
-            ];
+            let names = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
             let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
             let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
@@ -1318,7 +1336,7 @@ mod tests {
     /// test constructor builds the same pool anyway (lavapipe).
     #[test]
     fn production_new_refuses_a_gpu_without_timeline_export() {
-        let Some((_e, instance, physical, device, family)) = sink_device() else { return };
+        let Some((_e, instance, physical, device, family)) = sink_device_with_export(true) else { return };
         // SAFETY: `family` is a family of the device's.
         let queue = unsafe { device.get_device_queue(family, 0) };
         let made = Pool::new(&device, &instance, physical, family, queue, EXTENT, FORMAT, 7, u64::MAX);
@@ -1326,9 +1344,18 @@ mod tests {
             Err(why) => assert!(why.contains("timeline"), "the reason names it: {why}"),
             Ok(pool) => assert!(pool.timeline_export, "where it builds, export is on"),
         }
-        // The test constructor builds on lavapipe (export=false there), so the pool the other tests use exists.
+        // The local constructor builds regardless of export capability. Production success
+        // must still agree with the actual query, including on a card that can export.
         let pool = new_pool(&device, &instance, physical, family, u64::MAX);
         assert!(!pool.timeline_export || made.is_ok());
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let query = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(SEM_HANDLE).push_next(&mut kind);
+        let mut properties = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: physical belongs to the live instance; query chains the timeline kind.
+        unsafe { instance.get_physical_device_external_semaphore_properties(physical, &query, &mut properties) };
+        let exportable = properties.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+            && properties.compatible_handle_types.contains(SEM_HANDLE);
+        assert_eq!(made.is_ok(), exportable, "production pool admission follows the timeline export query");
     }
 
     /// A pool retired after one frame: only image 0's fence was submitted, and only that fence may hold
@@ -1404,7 +1431,7 @@ mod tests {
     /// the reason). The manager runs it under the Khronos validation layer.
     #[test]
     fn two_frames_cross_to_a_second_device_with_real_export() {
-        let Some((_entry, instance, physical, device, family)) = sink_device() else { return };
+        let Some((_entry, instance, physical, device, family)) = sink_device_with_export(true) else { return };
         // SAFETY: `family` is a family of the device's.
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mut pool = match Pool::new(&device, &instance, physical, family, queue, EXTENT, FORMAT, 7, 64 << 20) {
