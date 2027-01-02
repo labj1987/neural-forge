@@ -1080,17 +1080,7 @@ mod tests {
     /// pool goes.
     #[test]
     fn a_pending_submit_holds_the_pool_until_it_is_done() {
-        let Some((_e, instance, physical, _first, family)) = sink_device() else { return };
-        // A device with two queues of the family: the pending submit sits on the first, and the second signals the
-        // timeline it waits for -- a signal queued behind the wait on the same queue would never run.
-        // SAFETY: the instance is live, the family is its own, and the timeline feature and the exports are enabled.
-        let device = unsafe {
-            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-            let names = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
-            let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
-            instance.create_device(physical, &info, None).expect("the two-queue device builds")
-        };
+        let Some((_e, instance, physical, device, family)) = sink_device() else { return };
         let mut pool = new_pool(&device, &instance, physical, family, 64 << 20);
         let cp = unsafe {
             device
@@ -1119,16 +1109,9 @@ mod tests {
         let err = pool.reclaim(true).unwrap_err();
         assert!(err.contains("pending"), "{err}");
         // The released timeline arrives at the awaited value: the submit is done, and the pool goes.
-        let signals = [999u64];
-        let semaphores = [released];
-        let mut signal = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
-        let submit = [vk::SubmitInfo::default().signal_semaphores(&semaphores).push_next(&mut signal)];
+        // The host signals it, so a driver with a single queue can run this too.
         // SAFETY: the timeline is live on this device, and this test is the consumer.
-        let other = unsafe { device.get_device_queue(family, 1) };
-        unsafe {
-            device.queue_submit(other, &submit, vk::Fence::null()).unwrap();
-            device.queue_wait_idle(other).unwrap();
-        }
+        unsafe { device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(released).value(999)) }.unwrap();
         assert!(pool.wait_submitted(Duration::from_secs(5)), "the submit is done");
         assert_eq!(pool.reclaim(true), Ok(()));
         // SAFETY: nothing of the test is in use.
@@ -1209,30 +1192,11 @@ mod tests {
 
     /// The frame is ready for the consumer only once the waits its delivery was given have gone by: the pool's
     /// submit carries them, so nothing of the frame is visible before them. The waits are named on a timeline the
-    /// consumer signals on another queue of the same family, so the pool's submit really has to wait for it.
+    /// consumer signals from the host, so the pool's submit really has to wait for it.
     #[test]
     fn the_finished_frame_is_ready_only_after_the_waits_it_was_given() {
-        let Some((_e, instance, physical, _device, family)) = sink_device() else { return };
-        // The consumer's own queue, beside the pool's: a wait on a value only a later submit signals would
-        // otherwise wait for itself.
-        let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let count = queues.get(family as usize).map_or(0, |q| q.queue_count);
-        if count < 2 {
-            eprintln!("SKIP the waits test: family {family} offers {count} queue(s)");
-            return;
-        }
-        // Its own device of the same family with two queues: `sink_device`'s asks for one.
-        let (device, consumer_queue) = unsafe {
-            let names = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
-            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0, 1.0])];
-            let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut timeline);
-            let device = instance.create_device(physical, &info, None).expect("a device with two queues");
-            let queue = device.get_device_queue(family, 1);
-            (device, queue)
-        };
-        let mut pool =
-            Pool::new_without_export(&device, &instance, physical, family, unsafe { device.get_device_queue(family, 0) }, EXTENT, FORMAT, 7, 64 << 20).unwrap();
+        let Some((_e, instance, physical, device, family)) = sink_device() else { return };
+        let mut pool = new_pool(&device, &instance, physical, family, 64 << 20);
         let cp = unsafe {
             device
                 .create_command_pool(
@@ -1243,7 +1207,7 @@ mod tests {
         };
         let commands = unsafe {
             device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2),
+                &vk::CommandBufferAllocateInfo::default().command_pool(cp).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
             )
         }
         .unwrap();
@@ -1264,34 +1228,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(!pool.fence_done(0).unwrap(), "the frame is ready before its waits went by");
-        // The consumer signals the timeline the frame waits on, on its own queue: now the frame is ready.
-        let consumer_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
-        let command = commands[1];
-        // SAFETY: fresh buffer; the release is waited for below.
-        unsafe {
-            device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()).unwrap();
-            device.end_command_buffer(command).unwrap();
-            let signals = [5u64];
-            let signaled = [released];
-            let command_buffers = [command];
-            let mut values = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
-            let mut submit = vk::SubmitInfo::default().command_buffers(&command_buffers).signal_semaphores(&signaled);
-            submit = submit.push_next(&mut values);
-            let submits = [submit];
-            device.reset_fences(&[consumer_fence]).unwrap();
-            device.queue_submit(consumer_queue, &submits, consumer_fence).unwrap();
-            device.wait_for_fences(&[consumer_fence], true, u64::MAX).unwrap();
-        }
+        // The consumer signals the timeline the frame waits on: now the frame is ready.
+        // SAFETY: the timeline is live on this device, and this test is the consumer.
+        unsafe { device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(released).value(5)) }.unwrap();
         pool.retire();
-        while !pool.fence_done(0).unwrap() {
-            std::thread::yield_now();
-        }
+        assert!(pool.wait_submitted(Duration::from_secs(5)), "the frame is ready once its waits went by");
         assert_eq!(pool.reclaim(true), Ok(()));
         // SAFETY: nothing of the test is in use.
-        unsafe {
-            device.destroy_fence(consumer_fence, None);
-            device.destroy_command_pool(cp, None);
-        };
+        unsafe { device.destroy_command_pool(cp, None) };
     }
 
     /// A driver that will not answer shows as an `Err` from `acquire`/`reclaim`, never as a slow
